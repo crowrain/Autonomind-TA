@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "moves": [
+    {"chunk": 0, "dx": 100, "dz": 0},
+    {"chunk": 1, "dx": 0, "dz": 100},
+    {"chunk": 2, "dx": -100, "dz": 0}
+  ]
+}

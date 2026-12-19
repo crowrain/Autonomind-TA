@@ -1,4 +1,4 @@
-"""Record and replay a fixed stepped OA experiment with player-view observations."""
+"""Record and replay stepped OA experiments with player-view observations."""
 
 from __future__ import annotations
 
@@ -14,6 +14,27 @@ from .__main__ import fingerprint, start_skirmish
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, OAClient
 from .visibility import VisibilityError, player_events, player_observation
+
+
+def parse_scenario(value: Any, chunks: int) -> dict[str, Any]:
+    """Validate the supported, deliberately small scenario language."""
+    if not isinstance(value, dict) or set(value) != {"version", "moves"} or value["version"] != 1 or type(value["version"]) is not int:
+        raise ValueError("Scenario must contain version 1 and moves")
+    moves = value["moves"]
+    if not isinstance(moves, list) or len(moves) > chunks:
+        raise ValueError("Scenario moves must be a list with at most one move per chunk")
+    last_chunk = -1
+    for move in moves:
+        if not isinstance(move, dict) or set(move) != {"chunk", "dx", "dz"}:
+            raise ValueError("Each move must contain chunk, dx and dz")
+        chunk, dx, dz = move["chunk"], move["dx"], move["dz"]
+        if (any(type(item) is not int for item in (chunk, dx, dz))
+                or not last_chunk < chunk < chunks
+                or not (-4096 <= dx <= 4096 and -4096 <= dz <= 4096)
+                or (dx == 0 and dz == 0)):
+            raise ValueError("Invalid, duplicate or unordered move")
+        last_chunk = chunk
+    return {"version": 1, "moves": moves}
 
 
 async def observe(client: OAClient) -> dict[str, Any]:
@@ -39,11 +60,29 @@ async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, 
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
     try:
+        supplied = None
+        if args.scenario is not None:
+            supplied = parse_scenario(json.loads(args.scenario.read_text(encoding="utf-8")), args.chunks)
+        recorded = expected[0]["data"] if expected is not None else None
+        if recorded is not None and recorded.get("format") not in (1, 2):
+            raise JournalError("Unsupported journal format")
+        if recorded is not None and recorded["format"] == 1:
+            if supplied is not None:
+                raise JournalError("A legacy replay does not accept a scenario")
+            scenario = None
+        elif recorded is not None:
+            scenario = parse_scenario(recorded.get("scenario"), args.chunks)
+            if supplied is not None and supplied != scenario:
+                raise JournalError("Scenario differs from the original recording")
+        else:
+            scenario = supplied
         exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
         data_hash = fingerprint(args.game_dir.resolve())
-        config = {"format": 1, "seed": args.seed, "expected_map": args.expected_map,
+        config = {"format": 2 if scenario is not None else 1, "seed": args.seed, "expected_map": args.expected_map,
                   "ticks": args.ticks, "chunks": args.chunks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
+        if scenario is not None:
+            config["scenario"] = scenario
         if expected is not None and expected[0]["data"] != config:
             raise JournalError("Replay settings, engine or game-data fingerprint differ")
         journal.append("run_started", config)
@@ -66,12 +105,21 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             if len(commanders) != 1:
                 raise MCPError("Expected one local commander")
             commander = commanders[0]
-            x, _, z = commander["position"]
-            command = {"units": [commander["id"]], "kind": "move", "point": [x + 100, z]}
-            journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
+            moves = scenario["moves"] if scenario is not None else [{"chunk": 0, "dx": 100, "dz": 0}]
+            moves_by_chunk = {move["chunk"]: move for move in moves}
             for index in range(args.chunks):
+                move = moves_by_chunk.get(index)
+                if move is not None:
+                    current = next((u for u in observation["units"]
+                                    if u.get("id") == commander["id"] and u.get("owner") == player), None)
+                    if current is None:
+                        raise MCPError("Local commander is unavailable for a scenario move")
+                    x, _, z = current["position"]
+                    command = {"units": [commander["id"]], "kind": "move",
+                               "point": [x + move["dx"], z + move["dz"]]}
+                    journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
                 journal.append("step_intent", {"from_tick": observation["tick"], "ticks": args.ticks})
-                if index == 0:
+                if move is not None:
                     order_task = asyncio.create_task(client.tool("orders.issue", command))
                     await asyncio.sleep(0)
                     step_task = asyncio.create_task(client.tool("clock.step", {"ticks": args.ticks}))
@@ -92,7 +140,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     journal.append("event", event)
                 journal.append("observation", observation)
             final = next((u for u in observation["units"] if u.get("id") == commander["id"]), None)
-            if final is None or final.get("position") == commander["position"]:
+            if scenario is None and (final is None or final.get("position") == commander["position"]):
                 raise MCPError("Commander did not move")
             journal.append("run_finished", {"tick": observation["tick"]})
         journal.close()
@@ -112,6 +160,7 @@ def main() -> int:
     parser.add_argument("--game-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file; never overwritten")
     parser.add_argument("--source", type=Path, help="Complete JSONL journal to replay")
+    parser.add_argument("--scenario", type=Path, help="JSON move scenario; replay uses the recorded scenario by default")
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--expected-map", default="Canal Crossing")
     parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
