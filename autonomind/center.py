@@ -45,7 +45,7 @@ def run_parameters(data: Any) -> dict[str, Any]:
             or not 0 <= seed <= 2_147_483_647 or not 30 <= ticks <= 100_000
             or not 1 <= chunks <= 100):
         raise CenterError("Invalid seed, ticks or chunks")
-    if data["scenario"] not in ("default", "commander-moves", "baseline"):
+    if data["scenario"] not in ("default", "commander-moves", "baseline", "first-battle"):
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
@@ -93,7 +93,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
 
 def journal_view(path: Path) -> dict[str, Any]:
     view: dict[str, Any] = {"last_sequence": 0, "observation": None, "events": [],
-                            "terminal": None, "failure": None}
+                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None}
     if not path.exists():
         return view
     if path.stat().st_size > MAX_JOURNAL_BYTES:
@@ -117,7 +117,10 @@ def journal_view(path: Path) -> dict[str, Any]:
                 view["observation"] = data
             elif kind == "event":
                 events.append(data)
+            elif kind == "battle_decision":
+                view["battle_decision"] = data
             elif kind in ("run_finished", "run_failed"):
+                view["terminal_data"] = data
                 view["terminal"] = kind
                 if kind == "run_failed":
                     view["failure"] = data.get("error")
@@ -159,8 +162,10 @@ class Center:
             state_path = prefix.with_suffix(".state.json")
             if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path)):
                 raise CenterError("A run with this request_id already exists on disk")
-            module = "autonomind.baseline" if params["scenario"] == "baseline" else "autonomind.experiment"
-            command = [sys.executable, "-m", module, "record",
+            module = (["autonomind.battle"] if params["scenario"] == "first-battle" else
+                      ["autonomind.baseline", "record"] if params["scenario"] == "baseline" else
+                      ["autonomind.experiment", "record"])
+            command = [sys.executable, "-m", *module,
                        "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
                        "--output", str(journal), "--seed", str(params["seed"]),
                        "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"]),
@@ -192,7 +197,7 @@ class Center:
                 view_error = None
             except (OSError, UnicodeError, CenterError) as error:
                 view = {"last_sequence": 0, "observation": None, "events": [],
-                        "terminal": None, "failure": None}
+                        "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None}
                 view_error = str(error)
             try:
                 control = self._control_status()

@@ -115,7 +115,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
             setup = await start_skirmish(client, args.expected_map)
-            map_info = await client.tool("map.info")
+            map_info = await client.tool("map.info", {"cell": 64})
             catalog = await client.tool("units.types")
             policy = BaselinePolicy(catalog, map_info, supplied)
             config["policy"] = policy.config

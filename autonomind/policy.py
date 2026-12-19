@@ -106,6 +106,9 @@ class BaselinePolicy:
             if not isinstance(spot, dict):
                 continue
             x, z = spot.get("x"), spot.get("z")
+            cell = map_info.get("cell")
+            if type(cell) is int and cell > 0 and type(x) is int and type(z) is int:
+                x, z = x * cell + cell // 2, z * cell + cell // 2
             if type(x) is int and type(z) is int and 0 <= x < self.width and 0 <= z < self.height:
                 self.metal.append((x, z))
         self.metal = sorted(set(self.metal))
@@ -289,7 +292,7 @@ class BaselinePolicy:
                 return point
             return None
         assert self.base is not None
-        offsets = [(96, 0), (0, 96), (-96, 0), (0, -96), (96, 96), (-96, 96),
+        offsets = [(150, 0), (250, 200), (0, 160), (250, 0), (0, 250), (96, 0), (0, 96), (-96, 0), (0, -96), (96, 96), (-96, 96),
                    (96, -96), (-96, -96), (192, 0), (0, 192), (-192, 0), (0, -192),
                    (192, 96), (96, 192), (-192, 96), (-96, 192), (192, -96),
                    (96, -192), (-192, -96), (-96, -192)]
@@ -299,7 +302,10 @@ class BaselinePolicy:
                 continue
             if point in self.blocked_points:
                 continue
-            if any(self._distance(point, other) <= 48 ** 2 for other in reserved):
+            if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
+                continue
+            if any(unit.get("id") != builder.get("id") and self._distance(point, self._position(unit)) <= 160 ** 2
+                   for unit in own):
                 continue
             return point
         return None
@@ -490,10 +496,14 @@ class BaselinePolicy:
                 builder_id = task.builder_id
                 assert builder_id is not None
                 if not self._has_build(self._queue(queues, builder_id), task.unit_type):
-                    action = self._issue_build(task, builder_id, tick)
-                    if action is not None:
-                        actions.append(action)
-                        notes.append(f"{task.task_id}: restored missing build order")
+                    if task.point is not None:
+                        self.blocked_points.add(task.point)
+                    task.point, task.builder_id = None, None
+                    task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
+                    task.last_error = "missing_build_order"
+                    task.updated_tick = tick
+                    assigned_builders.discard(builder_id)
+                    notes.append(f"{task.task_id}: missing build order; retry another site")
             elif task.status == "pending":
                 available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
                 if not available:

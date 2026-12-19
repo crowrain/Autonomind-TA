@@ -1,0 +1,61 @@
+import unittest
+
+from autonomind.battle import BattleError, FirstBattlePolicy, verify_catalog
+
+
+def unit(ident, typ, owner=0, **extra):
+    return {"id": ident, "type": typ, "owner": owner, "build": 100, "health": 1000, **extra}
+
+
+class FirstBattleTests(unittest.TestCase):
+    def setUp(self):
+        self.commander = unit(1, "ARMCOM", position=[304, 86, 1744])
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704)
+        self.own = [self.commander]
+
+    def decide(self, tick, *others):
+        return self.policy.decide({"tick": tick, "player": 0, "units": self.own + list(others)})
+
+    def launch(self):
+        for tick, typ in enumerate(("ARMSOLAR", "ARMMEX", "ARMAP")):
+            phase, command, terminal = self.decide(tick * 100)
+            self.assertEqual(command["type"], typ)
+            self.assertIsNone(self.decide(tick * 100 + 1)[1])
+            self.own.append(unit(10 + tick, typ))
+        _, command, _ = self.decide(400)
+        self.assertEqual((command["kind"], command["type"], command["count"]), ("factory", "ARMTHUND", 2))
+        self.own += [unit(20, "ARMTHUND"), unit(21, "ARMTHUND")]
+        _, command, _ = self.decide(500)
+        self.assertEqual(command["kind"], "move")
+
+    def test_build_produce_and_only_attack_visible_enemy(self):
+        self.launch()
+        enemy = unit(30, "CORCOM", owner=1)
+        _, command, _ = self.decide(600, enemy)
+        self.assertEqual((command["kind"], command["target"]), ("attack", 30))
+        self.assertIsNone(self.decide(700)[1])
+        self.assertIsNone(self.decide(800, unit(31, "CORAK", owner=1))[1])
+        _, command, _ = self.decide(2400, unit(31, "CORAK", owner=1))
+        self.assertEqual(command["target"], 31)
+
+    def test_commander_loss_and_timeout(self):
+        self.decide(0)
+        self.assertEqual(self.decide(6000)[2], "construction_timeout:ARMSOLAR")
+        self.own.clear()
+        self.assertEqual(self.decide(6001)[2], "commander_lost")
+
+    def test_aircraft_loss(self):
+        self.launch()
+        self.own = [u for u in self.own if u["type"] != "ARMTHUND"]
+        self.assertEqual(self.decide(600)[2], "aircraft_lost")
+
+    def test_catalog_validation(self):
+        commander = {"types": [{"type": "ARMCOM", "builds": ["ARMSOLAR", "ARMMEX", "ARMAP"]}]}
+        factory = {"types": [{"type": "ARMAP", "builds": ["ARMTHUND"]}]}
+        verify_catalog(commander, factory)
+        with self.assertRaises(BattleError):
+            verify_catalog(commander, {"types": []})
+
+
+if __name__ == "__main__":
+    unittest.main()
