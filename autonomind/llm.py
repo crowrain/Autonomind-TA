@@ -1,0 +1,140 @@
+"""Bounded local LLM profile, client and strategic plan validation."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from typing import Any
+from urllib.parse import urlsplit
+
+
+class LLMError(ValueError):
+    pass
+
+
+DEFAULT_PROFILE = {"base_url": "http://127.0.0.1:8080/v1", "model": "qwen3-vl-8b-instruct-q8_0",
+                   "timeout": 60, "interval_ticks": 1800, "valid_ticks": 3600, "version": 1}
+
+
+def validate_profile(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != set(DEFAULT_PROFILE):
+        raise LLMError("Invalid LLM profile fields")
+    base, model = value["base_url"], value["model"]
+    if not isinstance(base, str) or len(base) > 200:
+        raise LLMError("Invalid LLM address")
+    try:
+        parsed = urlsplit(base)
+        ip = ipaddress.ip_address(parsed.hostname or "")
+        port = parsed.port
+    except ValueError as error:
+        raise LLMError("LLM address must use a numeric private IP") from error
+    if (parsed.scheme not in ("http", "https") or not (ip.is_private or ip.is_loopback)
+            or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+            or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.path.rstrip("/") != "/v1" or port is None or not 1 <= port <= 65535):
+        raise LLMError("LLM address must be a private IP and port ending in /v1")
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,160}", model):
+        raise LLMError("Invalid model ID")
+    for key, low, high in (("timeout", 2, 180), ("interval_ticks", 120, 100000),
+                           ("valid_ticks", 120, 100000), ("version", 1, 2147483647)):
+        if type(value[key]) is not int or not low <= value[key] <= high:
+            raise LLMError(f"Invalid {key}")
+    if value["valid_ticks"] < value["interval_ticks"]:
+        raise LLMError("Plan validity must cover the planning interval")
+    return {**value, "base_url": base.rstrip("/")}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def request(profile: dict[str, Any], endpoint: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    profile = validate_profile(profile)
+    if endpoint not in ("/models", "/chat/completions"):
+        raise LLMError("Unsupported LLM operation")
+    headers = {"Accept": "application/json"}
+    token = os.environ.get("AUTONOMIND_LLM_API_KEY", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(profile["base_url"] + endpoint, data=data, headers=headers)
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(req, timeout=profile["timeout"]) as response:
+            payload = response.read(1048577)
+        if len(payload) > 1048576:
+            raise LLMError("LLM response is too large")
+        result = json.loads(payload)
+        if not isinstance(result, dict):
+            raise LLMError("LLM response is not an object")
+        return result
+    except urllib.error.HTTPError as error:
+        raise LLMError(f"LLM server returned HTTP {error.code}") from error
+    except (OSError, UnicodeError, json.JSONDecodeError, urllib.error.URLError) as error:
+        raise LLMError(f"LLM request failed ({type(error).__name__})") from error
+
+
+def models(profile: dict[str, Any]) -> list[str]:
+    data = request(profile, "/models").get("data")
+    if not isinstance(data, list):
+        raise LLMError("Invalid models response")
+    return [item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)
+            and re.fullmatch(r"[A-Za-z0-9._:/-]{1,160}", item["id"])][:200]
+
+
+def context(observation: dict[str, Any], policy: Any) -> dict[str, Any]:
+    player = observation["player"]
+    own = [u for u in observation["units"] if u.get("owner") == player]
+    visible = [u for u in observation["units"] if u.get("owner") != player]
+    return {"tick": observation["tick"], "economy": observation.get("economy", {}),
+            "own_types": dict(sorted(Counter(str(u.get("type") or "unknown") for u in own).items())),
+            "visible_enemy_types": dict(sorted(Counter(str(u.get("type") or "unknown") for u in visible).items())),
+            "radar_contacts": len(observation.get("radar_contacts") or []),
+            "tasks": policy.summary().get("tasks", {}),
+            "current": {k: policy.config[k] for k in ("attack_group", "factory_queue", "max_builders")}}
+
+
+def validate_plan(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) != {"attack_group", "factory_queue", "max_builders", "risk"}:
+        raise LLMError("Plan must contain exactly attack_group, factory_queue, max_builders and risk")
+    for key, low, high in (("attack_group", 2, 8), ("factory_queue", 1, 5), ("max_builders", 1, 3)):
+        if type(raw[key]) is not int or not low <= raw[key] <= high:
+            raise LLMError(f"Plan has invalid {key}")
+    if type(raw["risk"]) is not bool:
+        raise LLMError("Plan has invalid risk")
+    return raw
+
+
+def plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    profile = validate_profile(profile)
+    instruction = ("You are an RTS strategic planner. Given the player-view JSON, return ONLY a JSON object "
+                   "with exactly these fields: attack_group integer 2..8 (minimum combat units to attack), "
+                   "factory_queue integer 1..5, max_builders integer 1..3 including commander, "
+                   "risk boolean (true allows scouting and new attacks; false permits defense and economy). "
+                   "Never invent hidden enemies. Do not output orders or other fields. /no_think")
+    body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
+            {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],
+            "temperature": 0, "max_tokens": 256, "response_format": {"type": "json_object"}}
+    start = time.monotonic()
+    result = request(profile, "/chat/completions", body)
+    try:
+        content = result["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or len(content) > 8192:
+            raise LLMError("Invalid plan content")
+        parsed = json.loads(content)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
+        raise LLMError("LLM did not return JSON plan") from error
+    validated = validate_plan(parsed)
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    metrics = {"latency_ms": round((time.monotonic() - start) * 1000),
+               "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens")}
+    return validated, metrics

@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .control import read_control, write_atomic
+from .llm import DEFAULT_PROFILE, models as llm_models, plan as llm_plan, validate_profile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,7 +46,7 @@ def run_parameters(data: Any) -> dict[str, Any]:
             or not 0 <= seed <= 2_147_483_647 or not 30 <= ticks <= 100_000
             or not 1 <= chunks <= 100):
         raise CenterError("Invalid seed, ticks or chunks")
-    if data["scenario"] not in ("default", "commander-moves", "baseline", "first-battle"):
+    if data["scenario"] not in ("default", "commander-moves", "baseline", "first-battle", "llm-baseline"):
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
@@ -93,7 +94,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
 
 def journal_view(path: Path) -> dict[str, Any]:
     view: dict[str, Any] = {"last_sequence": 0, "observation": None, "events": [],
-                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None}
+                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None}
     if not path.exists():
         return view
     if path.stat().st_size > MAX_JOURNAL_BYTES:
@@ -119,6 +120,8 @@ def journal_view(path: Path) -> dict[str, Any]:
                 events.append(data)
             elif kind == "battle_decision":
                 view["battle_decision"] = data
+            elif kind == "llm_decision":
+                view["llm_decision"] = data
             elif kind in ("run_finished", "run_failed"):
                 view["terminal_data"] = data
                 view["terminal"] = kind
@@ -141,6 +144,23 @@ class Center:
         self.control_requests: dict[str, tuple[str, str]] = {}
         self.stopped = False
 
+    def llm_profile(self) -> dict[str, Any]:
+        path = self.runs_dir / "llm-profile.json"
+        if not path.exists():
+            return dict(DEFAULT_PROFILE)
+        if path.is_symlink() or path.stat().st_size > 4096:
+            raise CenterError("Invalid LLM profile file")
+        return validate_profile(json.loads(path.read_text(encoding="utf-8")))
+
+    def set_llm_profile(self, data: Any) -> dict[str, Any]:
+        with self.lock:
+            previous = self.llm_profile()
+            if not isinstance(data, dict):
+                raise CenterError("Expected LLM profile")
+            candidate = validate_profile({**data, "version": previous["version"] + 1})
+            write_atomic(self.runs_dir / "llm-profile.json", candidate)
+            return candidate
+
     def start(self, data: Any) -> dict[str, Any]:
         params = run_parameters(data)
         with self.lock:
@@ -160,10 +180,11 @@ class Center:
             prefix = self.runs_dir / params["request_id"]
             command_path = prefix.with_suffix(".command.json")
             state_path = prefix.with_suffix(".state.json")
-            if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path)):
+            llm_snapshot = prefix.with_suffix(".llm.json")
+            if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path, llm_snapshot)):
                 raise CenterError("A run with this request_id already exists on disk")
             module = (["autonomind.battle"] if params["scenario"] == "first-battle" else
-                      ["autonomind.baseline", "record"] if params["scenario"] == "baseline" else
+                      ["autonomind.baseline", "record"] if params["scenario"] in ("baseline", "llm-baseline") else
                       ["autonomind.experiment", "record"])
             command = [sys.executable, "-m", *module,
                        "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
@@ -174,6 +195,12 @@ class Center:
                 command.extend(("--sample-ticks", str(params["sample_ticks"])))
             if params["pace_ms"]:
                 command.extend(("--pace-ms", str(params["pace_ms"])))
+            if params["scenario"] == "llm-baseline":
+                profile = self.llm_profile()
+                descriptor = os.open(llm_snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                    json.dump(profile, target)
+                command.extend(("--llm-profile", str(llm_snapshot)))
             if params["scenario"] == "commander-moves":
                 command.extend(("--scenario", str(ROOT / "examples" / "commander-moves.json")))
             with log.open("xb") as output:
@@ -197,7 +224,7 @@ class Center:
                 view_error = None
             except (OSError, UnicodeError, CenterError) as error:
                 view = {"last_sequence": 0, "observation": None, "events": [],
-                        "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None}
+                        "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None}
                 view_error = str(error)
             try:
                 control = self._control_status()
@@ -368,6 +395,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.center.status()
             elif self.path == "/api/v1/runs":
                 result = {"runs": self.server.center.list_runs()}
+            elif self.path == "/api/v1/llm/profile":
+                result = self.server.center.llm_profile()
             elif parsed.path == "/api/v1/history":
                 query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
                 if set(query) != {"run_id", "after"} or any(len(value) != 1 for value in query.values()):
@@ -383,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.authorized():
             return
-        if self.path not in ("/api/v1/runs", "/api/v1/stop", "/api/v1/control"):
+        if self.path not in ("/api/v1/runs", "/api/v1/stop", "/api/v1/control", "/api/v1/llm/profile", "/api/v1/llm/models", "/api/v1/llm/probe"):
             self.send_json(404, {"error": "Not found"})
             return
         try:
@@ -397,6 +426,16 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.center.start(data)
             elif self.path == "/api/v1/control":
                 result = self.server.center.control(data)
+            elif self.path == "/api/v1/llm/profile":
+                result = self.server.center.set_llm_profile(data)
+            elif self.path == "/api/v1/llm/models":
+                result = {"models": llm_models(validate_profile(data))}
+            elif self.path == "/api/v1/llm/probe":
+                profile = validate_profile(data)
+                result_plan, metrics = llm_plan(profile, {"tick": 0, "economy": {}, "own_types": {"ARMCOM": 1},
+                                                         "visible_enemy_types": {}, "radar_contacts": 0,
+                                                         "tasks": {}, "current": {"attack_group": 3, "factory_queue": 3, "max_builders": 2}})
+                result = {"plan": result_plan, "metrics": metrics}
             else:
                 if data != {}:
                     raise CenterError("Stop takes an empty JSON object")

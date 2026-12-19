@@ -1,4 +1,4 @@
-"""Run or replay the deterministic stage-2 baseline without an LLM."""
+"""Run the deterministic baseline, optionally with a bounded LLM planner."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
+from .battle import step_reports_game_over
+from .llm import LLMError, context as llm_context, plan as llm_plan, validate_profile
 from .experiment import observe, read_events
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, MCPToolError, OAClient
-from .policy import Action, BaselineError, BaselinePolicy
+from .policy import Action, BaselineError, BaselinePolicy, DEFAULT_CONFIG
 from .visibility import VisibilityError
 
 
@@ -85,6 +87,12 @@ async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journ
     return step
 
 
+def apply_llm_fallback(policy: BaselinePolicy) -> None:
+    for key in ("attack_group", "factory_queue", "max_builders"):
+        policy.config[key] = DEFAULT_CONFIG[key]
+    policy.allow_risky_actions = False
+
+
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
     gate: StepGate | None = None
@@ -92,8 +100,11 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         if args.control_prefix is not None:
             gate = StepGate(args.control_prefix)
         supplied = load_settings(args.config)
+        profile = validate_profile(json.loads(args.llm_profile.read_text(encoding="utf-8"))) if args.llm_profile else None
+        if profile and expected is not None:
+            raise JournalError("LLM runs cannot be replayed as deterministic baselines")
         recorded = expected[0]["data"] if expected is not None else None
-        if recorded is not None and recorded.get("format") != 4:
+        if recorded is not None and (recorded.get("format") != 4 or recorded.get("mode") != "baseline"):
             raise JournalError("Unsupported baseline journal format")
         if recorded is not None:
             recorded_settings = recorded.get("policy")
@@ -106,7 +117,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         data_hash = fingerprint(args.game_dir.resolve())
         if args.sample_ticks is not None and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
             raise ValueError("Baseline exceeds the limit of 5000 decision steps")
-        config = {"format": 4, "mode": "baseline", "seed": args.seed,
+        config = {"format": 4, "mode": "llm-baseline" if profile else "baseline", "seed": args.seed,
                   "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
@@ -118,7 +129,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             map_info = await client.tool("map.info", {"cell": 64})
             catalog = await client.tool("units.types")
             policy = BaselinePolicy(catalog, map_info, supplied)
-            config["policy"] = policy.config
+            config["policy"] = dict(policy.config)
+            if profile:
+                config["llm"] = profile
+                apply_llm_fallback(policy)
             if expected is not None and recorded != config:
                 raise JournalError("Replay settings, policy, engine or game-data fingerprint differ")
             journal.append("run_started", config)
@@ -131,6 +145,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                 journal.append("event", event)
 
             finished = False
+            final_tick = observation["tick"]
+            terminal_event = False
+            next_plan_tick = observation["tick"]
+            plan_valid_until = -1
             for _ in range(args.chunks):
                 remaining = args.ticks
                 while remaining:
@@ -142,6 +160,31 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                             await gate.checkpoint(observation["tick"])
                     elif args.pace_ms:
                         await asyncio.sleep(args.pace_ms / 1000)
+                    if profile and observation["tick"] >= next_plan_tick:
+                        tick = observation["tick"]
+                        state = llm_context(observation, policy)
+                        journal.append("llm_request", {"tick": tick, "profile_version": profile["version"], "context": state})
+                        next_plan_tick = tick + profile["interval_ticks"]
+                        try:
+                            proposed, metrics = await asyncio.to_thread(llm_plan, profile, state)
+                            for key in ("attack_group", "factory_queue", "max_builders"):
+                                policy.config[key] = proposed[key]
+                            policy.allow_risky_actions = proposed["risk"]
+                            plan_valid_until = tick + profile["valid_ticks"]
+                            journal.append("llm_decision", {"tick": tick, "status": "accepted", "plan": proposed,
+                                                             "valid_until": plan_valid_until, "metrics": metrics})
+                        except LLMError as error:
+                            status = "retained" if tick < plan_valid_until else "fallback"
+                            if status == "fallback":
+                                apply_llm_fallback(policy)
+                            journal.append("llm_decision", {"tick": tick, "status": status, "error": str(error),
+                                                             "valid_until": plan_valid_until})
+                            if status == "fallback":
+                                plan_valid_until = -1
+                    if profile and plan_valid_until >= 0 and observation["tick"] >= plan_valid_until:
+                        apply_llm_fallback(policy)
+                        plan_valid_until = -1
+                        journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback", "error": "plan_expired"})
                     queues = await own_queues(client, observation)
                     decision = policy.decide(observation, queues)
                     journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
@@ -150,6 +193,12 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                                                observation["tick"], step_ticks)
                     ran = validate_step(step, observation["tick"], step_ticks)
                     journal.append("step_result", {"tick": step["tick"], "ran": ran})
+                    final_tick = step["tick"]
+                    if step_reports_game_over(step):
+                        journal.append("terminal_event", {"tick": final_tick, "event": "game_over"})
+                        terminal_event = True
+                        finished = True
+                        break
                     observation = await observe(client)
                     if observation["tick"] != step["tick"]:
                         raise MCPError("Observation does not match the baseline step")
@@ -165,9 +214,9 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                         break
                 if finished:
                     break
-            journal.append("run_finished", {"tick": observation["tick"],
-                "game_over": bool(observation["game"].get("game_over")),
-                "outcome": observation["game"].get("outcome"), "baseline": policy.summary()})
+            journal.append("run_finished", {"tick": final_tick,
+                "game_over": terminal_event or bool(observation["game"].get("game_over")),
+                "outcome": None if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary()})
         journal.close()
         if gate:
             try:
@@ -203,10 +252,11 @@ def main() -> int:
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000",
                         help="Maximum ticks between baseline decisions")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
+    parser.add_argument("--llm-profile", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
-    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None):
+    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record"):
         parser.error("--timeout must be positive; --source is required only for replay")
     try:
         expected = load_journal(args.source) if args.source else None
