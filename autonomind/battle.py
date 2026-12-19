@@ -171,8 +171,9 @@ async def execute(args: argparse.Namespace) -> None:
             gate = StepGate(args.control_prefix)
         if args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
             raise BattleError("Scenario exceeds the limit of 5000 observation steps")
+        expected_map = args.map_name or args.expected_map
         config = {"format": 4, "scenario": "llm-air-battle" if profile else "first-battle", "seed": args.seed,
-                  "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
+                  "expected_map": expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
@@ -185,9 +186,9 @@ async def execute(args: argparse.Namespace) -> None:
             missing = required - client.tools.keys()
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
-            setup = await start_skirmish(client, args.expected_map)
-            if setup.get("MapName") != "Canal Crossing" or setup.get("Side0") != "Arm" or setup.get("StartLocation") != "Fixed":
-                raise BattleError("First battle requires ARM on Canal Crossing with fixed start")
+            setup = await start_skirmish(client, expected_map, select_map=bool(args.map_name))
+            if setup.get("MapName") != expected_map or setup.get("Side0") != "Arm" or setup.get("StartLocation") != "Fixed":
+                raise BattleError("Air battle requires the requested map, ARM and fixed start")
             verify_catalog(await client.tool("units.types", {"type": "ARMCOM"}),
                            await client.tool("units.types", {"type": "ARMAP"}))
             map_info = await client.tool("map.info", {"cell": 64})
@@ -324,6 +325,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--map", dest="map_name", help="Select a map from OA's skirmish map list")
     parser.add_argument("--ticks", type=int, default=240, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=100, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--sample-ticks", type=int, default=120, choices=range(1, 100001), metavar="1..100000")
