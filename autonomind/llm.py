@@ -12,6 +12,8 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlsplit
 
+from .knowledge import relevant_rules
+
 
 class LLMError(ValueError):
     pass
@@ -176,7 +178,8 @@ def battle_context(observation: dict[str, Any], policy: Any,
             "current": {"attack_group": policy.group_size, "risk": policy.allow_risky_actions,
                         "energy_target": getattr(policy, "energy_target", 1)},
             "extra_solar_pending": getattr(policy, "extra_solar_pending", None) is not None,
-            "extra_solar_failed": getattr(policy, "extra_solar_failed", False)}
+            "extra_solar_failed": getattr(policy, "extra_solar_failed", False),
+            "knowledge": relevant_rules(observation, policy)}
 
 
 def validate_battle_plan(raw: Any) -> dict[str, Any]:
@@ -198,7 +201,9 @@ def battle_plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[st
                    "1..3 (target completed solar collectors including the starting one), and risk boolean "
                    "(true allows scouting and new attacks against currently visible enemies; false stops issuing "
                    "new scouting and attack orders). Economy changes are differences since the previous planning tick, "
-                   "not income rates. An applied order is not necessarily complete. Never infer hidden enemy positions "
+                   "not income rates. Use the included sourced game-mechanics facts when relevant, but distinguish "
+                   "them from this match's observations and do not infer unavailable placement quality or progress. "
+                   "An applied order is not necessarily complete. Never infer hidden enemy positions "
                    "or invent units/orders. /no_think")
     body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],
