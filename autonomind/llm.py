@@ -203,6 +203,7 @@ def battle_context(observation: dict[str, Any], policy: Any,
                         "energy_target": getattr(policy, "energy_target", 1)},
             "extra_solar_pending": getattr(policy, "extra_solar_pending", None) is not None,
             "extra_solar_failed": getattr(policy, "extra_solar_failed", False),
+            "opening_metal_site": policy.metal_site() if hasattr(policy, "metal_site") else None,
             "knowledge": relevant_rules(observation, policy, enabled=knowledge_enabled)}
 
 

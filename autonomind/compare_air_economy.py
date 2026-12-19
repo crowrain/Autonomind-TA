@@ -19,9 +19,11 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--map", default="Canal Crossing")
     parser.add_argument("--ticks", type=int, default=12000)
+    parser.add_argument("--compare", choices=("coordination", "metal-sites"), default="coordination")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    outputs = [args.output_dir / f"coordination-fixed-{mode}.jsonl" for mode in ("baseline", "coordinated")]
+    prefix = "coordination" if args.compare == "coordination" else "metal-sites"
+    outputs = [args.output_dir / f"{prefix}-fixed-{mode}.jsonl" for mode in ("baseline", "coordinated")]
     if any(path.exists() for path in outputs):
         parser.error("output journals already exist; select a new output directory")
 
@@ -41,7 +43,9 @@ def main() -> int:
             for enabled, output in zip((False, True), outputs):
                 class ExperimentPolicy(original_policy):
                     def __init__(self, *positional: object, **keyword: object):
-                        keyword["coordinate_economy"] = enabled
+                        keyword["coordinate_economy"] = enabled if args.compare == "coordination" else True
+                        if args.compare == "coordination" or not enabled:
+                            keyword["metal_map"] = None
                         super().__init__(*positional, **keyword)
 
                 battle.FirstBattlePolicy = ExperimentPolicy

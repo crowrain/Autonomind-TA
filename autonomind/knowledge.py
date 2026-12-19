@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 
-KNOWLEDGE_VERSION = "coreprime-ta-economy-2"
+KNOWLEDGE_VERSION = "coreprime-ta-economy-3"
 KNOWLEDGE_CHECKED = "2026-12-19"
 
 RULES: tuple[dict[str, Any], ...] = (
@@ -23,7 +23,7 @@ RULES: tuple[dict[str, Any], ...] = (
     {
         "id": "cp-ta-metal-extractor-placement",
         "tags": ("economy", "metal", "placement"),
-        "text": "Доход металлоэкстрактора зависит от клеток под его основанием и рассчитывается при установке. Данные этого матча не содержат оценку металла под каждой возможной точкой: не утверждай, что место богато или оптимально, без такого наблюдения.",
+        "text": "Доход металлоэкстрактора зависит от клеток под его основанием и рассчитывается при установке. Металл в ячейке map.info — приблизительный показатель выбранного участка, а не фактическая добыча и не гарантия оптимальности. Оценивай фактический доход по наблюдаемой экономике после строительства.",
         "source": "https://guide.coreprime.net/ru/ta/mechanics/metal-extractors/",
     },
     {

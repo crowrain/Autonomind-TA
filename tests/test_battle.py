@@ -1,6 +1,6 @@
 import unittest
 
-from autonomind.battle import BattleError, FirstBattlePolicy, step_reports_game_over, verify_catalog
+from autonomind.battle import BattleError, FirstBattlePolicy, opening_metal_sites, step_reports_game_over, verify_catalog
 
 
 def unit(ident, typ, owner=0, **extra):
@@ -94,6 +94,31 @@ class FirstBattleTests(unittest.TestCase):
         self.assertTrue(step_reports_game_over({"events": [{"event": "game_over"}]}))
         self.assertFalse(step_reports_game_over({"events": []}))
         self.assertFalse(step_reports_game_over({"events": None}))
+
+    def test_map_selects_rich_nearby_cell_away_from_other_planned_structures(self):
+        info = {'cell': 64, 'metal': [
+            {'x': 2, 'z': 27, 'amount': 2056}, {'x': 6, 'z': 25, 'amount': 1192},
+            {'x': 10, 'z': 10, 'amount': 5000}, {'x': 4, 'z': 27, 'amount': 112},
+            {'x': 5, 'z': 27, 'amount': 112}, {'x': 4, 'z': 28, 'amount': 112},
+            {'x': 3, 'z': 26, 'amount': 112}, {'x': 3, 'z': 25, 'amount': 112}]}
+        candidates = opening_metal_sites(info, (304, 1744), 8192, 8704)
+        self.assertEqual(candidates[0]['point'], [160, 1760])
+        self.assertEqual(candidates[0]['cell_metal'], 2056)
+        self.assertTrue(all(c['point'] != [416, 1632] for c in candidates))
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, coordinate_economy=True, metal_map=info)
+        self.policy.index = 1
+        self.assertEqual(self.decide(0)[1]['point'], [160, 1760])
+
+    def test_map_fallback_and_metal_site_retry_are_bounded(self):
+        info = {'cell': 64, 'metal': [{'x': 2, 'z': 27, 'amount': 500},
+                                     *({'x': x, 'z': 27, 'amount': 10} for x in range(3, 10))]}
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, metal_map=info)
+        self.policy.index = 1
+        self.assertEqual(self.decide(0)[1]['point'], [160, 1760])
+        self.assertIsNone(self.decide(6000)[1])
+        self.assertEqual(self.decide(6120)[1]['point'], [304, 1904])
+        self.assertEqual(self.decide(12120)[2], 'construction_timeout:ARMMEX')
+        self.assertEqual(opening_metal_sites({'cell': 64, 'metal': []}, (304, 1744), 8192, 8704), [])
 
     def test_coordinated_production_waits_for_existing_aircraft_then_solar(self):
         self.commander['order'] = 'Standby'

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,12 +25,50 @@ class BattleError(ValueError):
     pass
 
 
+def opening_metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
+                        width: int, height: int) -> list[dict[str, Any]]:
+    """Rank nearby metal-rich map cells; the cell total is not an extractor yield."""
+    if not isinstance(map_info, dict):
+        return []
+    cell, spots = map_info.get("cell"), map_info.get("metal")
+    if type(cell) is not int or cell <= 0 or not isinstance(spots, list):
+        return []
+    valid = [s for s in spots if isinstance(s, dict) and type(s.get("x")) is int
+             and type(s.get("z")) is int and type(s.get("amount")) is int and s["amount"] > 0]
+    if not valid:
+        return []
+    background = statistics.median(s["amount"] for s in valid)
+    bx, bz = origin
+    reserved = [(bx + 150, bz), (bx + 250, bz + 200)]
+    ranked = []
+    for spot in valid:
+        x, z = spot["x"] * cell + cell // 2, spot["z"] * cell + cell // 2
+        distance = (x - bx) ** 2 + (z - bz) ** 2
+        if (spot["amount"] <= 2 * background or not (64 <= x < width - 64 and 64 <= z < height - 64)
+                or not 100 ** 2 <= distance <= 800 ** 2
+                or any((x - rx) ** 2 + (z - rz) ** 2 < 160 ** 2 for rx, rz in reserved)):
+            continue
+        ranked.append({"point": [x, z], "cell_metal": spot["amount"],
+                       "cell_size": cell, "background_median": background, "distance_squared": distance})
+    ranked.sort(key=lambda s: (-s["cell_metal"], s["distance_squared"], s["point"]))
+    selected = []
+    for candidate in ranked:
+        x, z = candidate["point"]
+        if all((x - other["point"][0]) ** 2 + (z - other["point"][1]) ** 2 >= 128 ** 2
+               for other in selected):
+            selected.append(candidate)
+            if len(selected) == 3:
+                break
+    return selected
+
+
 class FirstBattlePolicy:
     """Fixed ARM air strategy; only current player-view enemies can be targeted."""
 
     buildings = (("ARMSOLAR", 150, 0), ("ARMMEX", 0, 160), ("ARMAP", 250, 200))
 
-    def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False):
+    def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False,
+                 metal_map: dict[str, Any] | None = None):
         if commander.get("type") != "ARMCOM" or not isinstance(commander.get("position"), list):
             raise BattleError("First battle requires the ARM commander")
         if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
@@ -41,6 +80,9 @@ class FirstBattlePolicy:
         if any(not (0 <= x + dx < width and 0 <= z + dz < height) for _, dx, dz in self.buildings):
             raise BattleError("Planned buildings are outside the map")
         self.origin = (x, z)
+        self.metal_sites = opening_metal_sites(metal_map, self.origin, width, height)
+        self.metal_site_index = 0
+        self.metal_fallback = [x, z + 160]
         self.destination = [max(0, min(width - 1, width - x - 300)),
                             max(0, min(height - 1, height - z - 300))]
         self.index = 0
@@ -62,6 +104,19 @@ class FirstBattlePolicy:
         self.wave_started = False
         self.width, self.height = width, height
 
+    def metal_site(self) -> dict[str, Any]:
+        if self.metal_site_index < len(self.metal_sites):
+            return {**self.metal_sites[self.metal_site_index], "source": "map.info"}
+        return {"point": self.metal_fallback, "source": "opening_fallback"}
+
+    def retry_metal_site(self) -> bool:
+        """Advance to another candidate (then the original fixed site) after a failed placement."""
+        if self.metal_site_index < len(self.metal_sites):
+            self.metal_site_index += 1
+            self.pending_tick = None
+            return True
+        return False
+
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
         tick, player = observation["tick"], observation["player"]
         units = observation["units"]
@@ -79,9 +134,13 @@ class FirstBattlePolicy:
                 continue
             if self.pending_tick is None:
                 self.pending_tick = tick
+                point = self.metal_site()["point"] if typ == "ARMMEX" else [self.origin[0] + dx, self.origin[1] + dz]
                 return self.phase, {"units": [self.commander_id], "kind": "build", "type": typ,
-                                    "point": [self.origin[0] + dx, self.origin[1] + dz]}, None
+                                    "point": point}, None
             if tick - self.pending_tick >= 6000:
+                unfinished_mex = any(u.get("type") == "ARMMEX" and u.get("build") != 100 for u in own)
+                if typ == "ARMMEX" and not unfinished_mex and self.retry_metal_site():
+                    return self.phase, None, None
                 return self.phase, None, f"construction_timeout:{typ}"
             return self.phase, None, None
         # Additional economy never interrupts the opening or an existing commander order.
@@ -307,7 +366,7 @@ async def execute(args: argparse.Namespace) -> None:
             if len(commanders) != 1:
                 raise BattleError("Expected one local ARM commander")
             policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"),
-                                       coordinate_economy=bool(profile))
+                                       coordinate_economy=bool(profile), metal_map=map_info if profile else None)
             cursor, events = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
@@ -393,6 +452,8 @@ async def execute(args: argparse.Namespace) -> None:
                     break
                 step_ticks = min(args.sample_ticks, end_tick - observation["tick"])
                 if command is not None:
+                    if phase == "build_armmex":
+                        journal.append("metal_site", {"tick": observation["tick"], **policy.metal_site()})
                     journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
                 journal.append("step_intent", {"from_tick": observation["tick"], "ticks": step_ticks})
                 if command is not None:
@@ -406,6 +467,9 @@ async def execute(args: argparse.Namespace) -> None:
                         policy.extra_solar_pending = None
                         policy.extra_solar_failed = True
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
+                    elif isinstance(order, MCPToolError) and phase == "build_armmex" and policy.retry_metal_site():
+                        journal.append("order_rejected", {"tick": observation["tick"], "error": str(order),
+                                                          "next_metal_site": policy.metal_site()})
                     elif isinstance(order, BaseException):
                         raise order
                     else:
