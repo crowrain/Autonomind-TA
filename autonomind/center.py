@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import secrets
 import signal
+import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -185,12 +188,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def valid_host_and_origin(self) -> bool:
         host = self.headers.get("Host", "")
-        port = self.server.server_address[1]
-        if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        if host not in self.server.allowed_hosts:
             self.send_json(400, {"error": "Invalid Host"})
             return False
         origin = self.headers.get("Origin")
-        if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+        if origin is not None and origin not in self.server.allowed_origins:
             self.send_json(403, {"error": "Invalid Origin"})
             return False
         return True
@@ -262,10 +264,38 @@ class Handler(BaseHTTPRequestHandler):
 class CenterServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port: int, center: Center):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, host: str, port: int, center: Center, token: str,
+                 tls_cert: Path | None, tls_key: Path | None):
+        super().__init__((host, port), Handler)
         self.center = center
-        self.token = secrets.token_urlsafe(32)
+        self.token = token
+        self.scheme = "https" if tls_cert is not None else "http"
+        self.allowed_hosts = {f"{host}:{port}"}
+        if host == "127.0.0.1":
+            self.allowed_hosts.add(f"localhost:{port}")
+        self.allowed_origins = {f"{self.scheme}://{name}" for name in self.allowed_hosts}
+        if tls_cert is not None and tls_key is not None:
+            try:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.load_cert_chain(str(tls_cert), str(tls_key))
+                self.socket = context.wrap_socket(self.socket, server_side=True)
+            except BaseException:
+                self.server_close()
+                raise
+
+
+def load_token(path: Path) -> str:
+    if stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise CenterError("Token file permissions must disallow group and other access")
+    token = path.read_text(encoding="ascii").strip()
+    if not 32 <= len(token) <= 256 or any(not (c.isalnum() or c in "-_") for c in token):
+        raise CenterError("Token must contain 32–256 ASCII letters, digits, hyphens or underscores")
+    return token
+
+
+def terminate_server(_signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt
 
 
 def main() -> int:
@@ -273,15 +303,32 @@ def main() -> int:
     parser.add_argument("--oa-bin", type=Path, required=True)
     parser.add_argument("--game-dir", type=Path, required=True)
     parser.add_argument("--runs-dir", type=Path, default=Path("runs/center"))
+    parser.add_argument("--host", default="127.0.0.1", help="IPv4 bind address; non-loopback requires HTTPS and a token file")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
+    parser.add_argument("--token-file", type=Path, help="Private file containing the API token")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
+        host = ipaddress.IPv4Address(args.host)
+    except ipaddress.AddressValueError:
+        parser.error("--host must be a specific IPv4 address")
+    if host.is_unspecified or host.is_multicast:
+        parser.error("--host must be a specific unicast IPv4 address")
+    if (args.tls_cert is None) != (args.tls_key is None):
+        parser.error("--tls-cert and --tls-key must be supplied together")
+    if not host.is_loopback and (not args.tls_cert or not args.token_file):
+        parser.error("A non-loopback host requires HTTPS and --token-file")
+    try:
         center = Center(args.oa_bin, args.game_dir, args.runs_dir)
-        server = CenterServer(args.port, center)
-        print(f"Command center: http://127.0.0.1:{server.server_address[1]}/", flush=True)
-        print(f"X-Autonomind-Token: {server.token}", flush=True)
+        token = load_token(args.token_file) if args.token_file else secrets.token_urlsafe(32)
+        server = CenterServer(str(host), args.port, center, token, args.tls_cert, args.tls_key)
+        print(f"Command center: {server.scheme}://{host}:{server.server_address[1]}/", flush=True)
+        if args.token_file is None:
+            print(f"X-Autonomind-Token: {server.token}", flush=True)
+        previous_sigterm = signal.signal(signal.SIGTERM, terminate_server)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -289,8 +336,9 @@ def main() -> int:
         finally:
             server.server_close()
             center.stop()
+            signal.signal(signal.SIGTERM, previous_sigterm)
         return 0
-    except OSError as error:
+    except (OSError, UnicodeError, CenterError) as error:
         print(f"center: failed: {error}", file=sys.stderr)
         return 1
 
