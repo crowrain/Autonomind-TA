@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Autonomind TA — Командный центр</title>
+  <link rel="stylesheet" href="/center.css">
+  <script src="/center.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Разделы">
+      <div class="mark" aria-label="Autonomind TA">A</div>
+      <a class="rail-item active" href="#overview" aria-label="Обзор">▦</a>
+      <a class="rail-item" href="#scenario" aria-label="Сценарий">▷</a>
+      <a class="rail-item" href="#events" aria-label="События">≡</a>
+      <div class="rail-foot">TA</div>
+    </aside>
+    <div class="workspace" id="overview">
+      <header class="topbar">
+        <div><h1>Командный центр</h1><span class="tag">ПРОТОТИП</span></div>
+        <div class="top-status">
+          <span class="mono muted">ТИК: <strong id="tick">—</strong></span>
+          <span class="badge" id="connection">API: нет подключения</span>
+          <span class="badge muted" title="Планировщик LLM ещё не подключён">LLM: недоступна</span>
+          <a class="button primary" href="#scenario">Запуск сценария</a>
+        </div>
+      </header>
+      <div class="message" id="message" role="status" aria-live="polite">Введите токен сервера для подключения.</div>
+      <main class="content">
+        <div class="main-column">
+          <section class="resources" aria-label="Ресурсы">
+            <article class="card resource"><div class="row"><span class="muted">◇ Металл</span><span id="metal-flow" class="mono muted">—</span></div><div><strong id="metal-amount" class="value mono">—</strong><span id="metal-storage" class="mono muted"> / —</span></div><div class="meter"><div id="metal-bar"></div></div></article>
+            <article class="card resource"><div class="row"><span class="muted">ϟ Энергия</span><span id="energy-flow" class="mono muted">—</span></div><div><strong id="energy-amount" class="value mono">—</strong><span id="energy-storage" class="mono muted"> / —</span></div><div class="meter energy"><div id="energy-bar"></div></div></article>
+          </section>
+          <section class="card map-card"><div class="card-head"><h2>ТАКТИЧЕСКАЯ КАРТА</h2><span class="mono muted" id="map-tick">ТИК: —</span></div><div class="map-wrap"><canvas id="map" width="800" height="500" aria-label="Наблюдаемая карта и юниты"></canvas><p class="map-empty" id="map-empty">Ожидание наблюдения игрока</p></div><div class="legend"><span><i class="dot own"></i>Свои</span><span><i class="dot enemy"></i>Видимые противники</span><span><i class="dot radar"></i>Радар</span><span>Фон карты недоступен</span></div></section>
+          <section class="card events" id="events"><div class="card-head"><h2>ПОСЛЕДНИЕ СОБЫТИЯ</h2><span class="muted">Только события игрока</span></div><div id="event-list" class="event-list"><p class="empty">Событий пока нет</p></div></section>
+        </div>
+        <aside class="side-column">
+          <section class="card panel" id="scenario"><h2>ПОДКЛЮЧЕНИЕ И СЦЕНАРИЙ</h2>
+            <form id="token-form" class="stack"><label for="token">Токен командного центра</label><div class="token-row"><input id="token" type="password" autocomplete="off" required placeholder="Токен из терминала"><button type="submit">Подключить</button></div><p class="hint">Токен хранится только в текущей вкладке.</p></form>
+            <form id="run-form" class="stack"><label for="scenario-select">Сценарий</label><select id="scenario-select"><option value="default">Перемещение командира</option><option value="commander-moves">Три перемещения</option></select><div class="form-grid"><label>Seed<input id="seed" type="number" min="0" max="2147483647" value="4242" required></label><label>Тиков / шаг<input id="ticks" type="number" min="30" max="100000" value="120" required></label><label>Шагов<input id="chunks" type="number" min="1" max="100" value="3" required></label></div><div class="actions"><button class="primary" id="run-button" type="submit" disabled>Запустить</button><button id="stop-button" type="button" disabled>Остановить</button></div></form>
+          </section>
+          <section class="card panel"><div class="row"><h2>СТАТУС КОМАНДИРА</h2><span class="muted" id="commander-state">—</span></div><dl class="stats"><div><dt>Тип</dt><dd id="commander-type">—</dd></div><div><dt>Прочность</dt><dd id="commander-health">—</dd></div><div><dt>Приказ</dt><dd id="commander-order">—</dd></div><div><dt>Координаты</dt><dd id="commander-position">—</dd></div></dl></section>
+          <section class="card panel"><div class="row"><h2>СТАТИСТИКА МАТЧА</h2><div class="switch" role="group" aria-label="Режим статистики"><button id="compact" class="selected" type="button" aria-pressed="true">Краткая</button><button id="details" type="button" aria-pressed="false">Подробная</button></div></div><dl class="stats"><div><dt>Состояние</dt><dd id="match-state">—</dd></div><div><dt>Свои юниты</dt><dd id="own-count">—</dd></div><div><dt>Видимые противники</dt><dd id="enemy-count">—</dd></div><div><dt>Радиоконтакты</dt><dd id="radar-count">—</dd></div><div><dt>Номер записи</dt><dd id="sequence">—</dd></div></dl><div id="details-panel" hidden><h3>ТЕКУЩИЕ ПОТОКИ</h3><dl class="stats"><div><dt>Доход / расход металла</dt><dd id="metal-detail">—</dd></div><div><dt>Доход / расход энергии</dt><dd id="energy-detail">—</dd></div><div><dt>Событий в сводке</dt><dd id="event-count">—</dd></div><div><dt>Решения LLM</dt><dd>Недоступно</dd></div></dl><p class="hint">История, потери и агрегаты ещё не рассчитываются.</p></div></section>
+        </aside>
+      </main>
+      <footer>Данные — последнее доступное наблюдение игрока. При разрыве связи снимок может устареть.</footer>
+    </div>
+  </div>
+</body>
+</html>
