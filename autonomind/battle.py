@@ -16,7 +16,7 @@ from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, OAClient
-from .visibility import VisibilityError
+from .visibility import VisibilityError, player_events
 
 
 class BattleError(ValueError):
@@ -162,6 +162,30 @@ def step_reports_game_over(step: dict[str, Any]) -> bool:
     )
 
 
+async def terminal_match_result(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    """Read the final result event, which remains available after OA tears down the match."""
+    response = await client.tool("events.read", {"after": cursor})
+    oldest, newest, events = response.get("oldest"), response.get("next"), response.get("events")
+    if (type(oldest) is not int or type(newest) is not int or not isinstance(events, list)
+            or newest < cursor or (newest > cursor and oldest > cursor + 1)):
+        raise MCPError("OA event buffer lost terminal events")
+    sequence = [event.get("seq") if isinstance(event, dict) else None for event in events]
+    if sequence != list(range(cursor + 1, newest + 1)):
+        raise MCPError("OA event buffer returned an incomplete terminal event sequence")
+    ended = next((event for event in reversed(events)
+                  if event.get("event") == "match" and event.get("change") == "ended"), None)
+    if ended is None:
+        return newest, player_events(events, player), None
+    results = ended.get("results")
+    local_result = next((result for result in results if isinstance(result, dict)
+                         and result.get("slot") == player), None) if isinstance(results, list) else None
+    outcome = local_result.get("outcome") if local_result else None
+    if outcome not in ("won", "lost", "draw"):
+        outcome = None
+    winner = ended.get("winner") if isinstance(ended.get("winner"), str) else None
+    return newest, player_events(events, player), {"winner": winner, "player_outcome": outcome}
+
+
 async def execute(args: argparse.Namespace) -> None:
     journal = Journal(args.output)
     gate: StepGate | None = None
@@ -275,9 +299,19 @@ async def execute(args: argparse.Namespace) -> None:
                 journal.append("step_result", {"tick": tick, "ran": ran})
                 final_tick = tick
                 if step_reports_game_over(step):
-                    # OA 0.9.7 may tear down the match before units.list can run.
-                    # The step event confirms the end, but does not identify a winner.
-                    journal.append("terminal_event", {"tick": tick, "event": "game_over"})
+                    # The match status and units are gone after game_over, but OA keeps
+                    # the public match-ended result in its event buffer.
+                    try:
+                        cursor, final_events, result = await terminal_match_result(client, cursor, player)
+                        for event in final_events:
+                            journal.append("event", event)
+                        if result is not None:
+                            final_outcome = result["player_outcome"]
+                            journal.append("match_result", result)
+                    except MCPError as error:
+                        journal.append("match_result_unavailable", {"error": str(error)})
+                    journal.append("terminal_event", {"tick": tick, "event": "game_over",
+                                                        "outcome": final_outcome})
                     reason = "game_over"
                     break
                 observation = await observe(client)
