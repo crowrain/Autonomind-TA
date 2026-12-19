@@ -18,6 +18,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,8 +31,9 @@ class CenterError(ValueError):
 
 
 def run_parameters(data: Any) -> dict[str, Any]:
-    if not isinstance(data, dict) or set(data) != {"request_id", "seed", "ticks", "chunks", "scenario"}:
-        raise CenterError("Expected request_id, seed, ticks, chunks and scenario")
+    required = {"request_id", "seed", "ticks", "chunks", "scenario"}
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms"}:
+        raise CenterError("Expected request_id, seed, ticks, chunks, scenario and optional observation settings")
     try:
         request_id = str(uuid.UUID(data["request_id"]))
     except (ValueError, TypeError, AttributeError) as error:
@@ -45,8 +47,46 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
+    sample_ticks, pace_ms = data.get("sample_ticks"), data.get("pace_ms", 0)
+    if sample_ticks is not None and (type(sample_ticks) is not int or not 1 <= sample_ticks <= 100_000
+                                     or chunks * ((ticks + sample_ticks - 1) // sample_ticks) > 5000):
+        raise CenterError("Invalid sampling interval or more than 5000 observation steps")
+    if type(pace_ms) is not int or not 0 <= pace_ms <= 10_000:
+        raise CenterError("Invalid observation delay")
     return {"request_id": request_id, "seed": seed, "ticks": ticks,
-            "chunks": chunks, "scenario": data["scenario"]}
+            "chunks": chunks, "scenario": data["scenario"],
+            "sample_ticks": sample_ticks, "pace_ms": pace_ms}
+
+
+def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise CenterError("Journal not found")
+    if path.stat().st_size > MAX_JOURNAL_BYTES:
+        raise CenterError("Journal exceeds the history size limit")
+    observations: list[dict[str, Any]] = []
+    next_after = after
+    previous = 0
+    has_more = False
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.endswith("\n"):
+                break
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise CenterError("Invalid journal record") from error
+            if (not isinstance(record, dict) or type(record.get("seq")) is not int
+                    or record["seq"] != previous + 1 or not isinstance(record.get("data"), dict)):
+                raise CenterError("Invalid journal sequence")
+            previous = record["seq"]
+            if record.get("kind") != "observation" or previous <= after:
+                continue
+            if len(observations) == limit:
+                has_more = True
+                break
+            observations.append({"seq": previous, "observation": record["data"]})
+            next_after = previous
+    return {"observations": observations, "next_after": next_after, "has_more": has_more}
 
 
 def journal_view(path: Path) -> dict[str, Any]:
@@ -117,6 +157,10 @@ class Center:
                        "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
                        "--output", str(journal), "--seed", str(params["seed"]),
                        "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"])]
+            if params["sample_ticks"] is not None:
+                command.extend(("--sample-ticks", str(params["sample_ticks"])))
+            if params["pace_ms"]:
+                command.extend(("--pace-ms", str(params["pace_ms"])))
             if params["scenario"] == "commander-moves":
                 command.extend(("--scenario", str(ROOT / "examples" / "commander-moves.json")))
             with log.open("xb") as output:
@@ -152,6 +196,27 @@ class Center:
             return {"state": state, "run": {"request_id": self.current["request_id"],
                     "parameters": self.current["parameters"], "exit_code": returncode,
                     "journal": self.current["journal"].name, "view_error": view_error, **view}}
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        runs = []
+        for path in self.runs_dir.glob("*.jsonl"):
+            try:
+                run_id = str(uuid.UUID(path.stem))
+                if path.stem != run_id or path.is_symlink() or not path.is_file():
+                    continue
+                runs.append({"request_id": run_id, "modified": path.stat().st_mtime})
+            except (ValueError, OSError):
+                continue
+        return sorted(runs, key=lambda item: item["modified"], reverse=True)[:100]
+
+    def history(self, run_id: str, after: int) -> dict[str, Any]:
+        try:
+            run_id = str(uuid.UUID(run_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise CenterError("Invalid run ID") from error
+        if after < 0:
+            raise CenterError("Invalid sequence")
+        return {"request_id": run_id, **history_page(self.runs_dir / f"{run_id}.jsonl", after)}
 
     def stop(self) -> bool:
         with self.lock:
@@ -206,6 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
         assets = {"/": ("index.html", "text/html; charset=utf-8"),
                   "/center.css": ("center.css", "text/css; charset=utf-8"),
                   "/center.js": ("center.js", "text/javascript; charset=utf-8")}
@@ -229,12 +295,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.authorized():
             return
-        if self.path != "/api/v1/status":
-            self.send_json(404, {"error": "Not found"})
-            return
         try:
-            self.send_json(200, self.server.center.status())
-        except (OSError, UnicodeError, CenterError) as error:
+            if self.path == "/api/v1/status":
+                result = self.server.center.status()
+            elif self.path == "/api/v1/runs":
+                result = {"runs": self.server.center.list_runs()}
+            elif parsed.path == "/api/v1/history":
+                query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                if set(query) != {"run_id", "after"} or any(len(value) != 1 for value in query.values()):
+                    raise CenterError("Expected run_id and after")
+                result = self.server.center.history(query["run_id"][0], int(query["after"][0]))
+            else:
+                self.send_json(404, {"error": "Not found"})
+                return
+            self.send_json(200, result)
+        except (OSError, UnicodeError, ValueError) as error:
             self.send_json(500, {"error": str(error)})
 
     def do_POST(self) -> None:

@@ -64,25 +64,40 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         if args.scenario is not None:
             supplied = parse_scenario(json.loads(args.scenario.read_text(encoding="utf-8")), args.chunks)
         recorded = expected[0]["data"] if expected is not None else None
-        if recorded is not None and recorded.get("format") not in (1, 2):
+        if recorded is not None and recorded.get("format") not in (1, 2, 3):
             raise JournalError("Unsupported journal format")
         if recorded is not None and recorded["format"] == 1:
             if supplied is not None:
                 raise JournalError("A legacy replay does not accept a scenario")
             scenario = None
         elif recorded is not None:
-            scenario = parse_scenario(recorded.get("scenario"), args.chunks)
+            recorded_scenario = recorded.get("scenario")
+            scenario = parse_scenario(recorded_scenario, args.chunks) if recorded_scenario is not None else None
             if supplied is not None and supplied != scenario:
                 raise JournalError("Scenario differs from the original recording")
         else:
             scenario = supplied
+        sample_ticks = args.sample_ticks
+        if recorded is not None and recorded["format"] == 3:
+            recorded_sample = recorded.get("sample_ticks")
+            if type(recorded_sample) is not int or not 1 <= recorded_sample <= 100_000:
+                raise JournalError("Invalid recorded sampling interval")
+            if sample_ticks is not None and sample_ticks != recorded_sample:
+                raise JournalError("Sampling interval differs from the original recording")
+            sample_ticks = recorded_sample
+        elif recorded is not None and sample_ticks is not None:
+            raise JournalError("A legacy replay does not accept a sampling interval")
+        if sample_ticks is not None and args.chunks * ((args.ticks + sample_ticks - 1) // sample_ticks) > 5000:
+            raise ValueError("Scenario exceeds the limit of 5000 observation steps")
         exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
         data_hash = fingerprint(args.game_dir.resolve())
-        config = {"format": 2 if scenario is not None else 1, "seed": args.seed, "expected_map": args.expected_map,
+        config = {"format": 3 if sample_ticks is not None else (2 if scenario is not None else 1), "seed": args.seed, "expected_map": args.expected_map,
                   "ticks": args.ticks, "chunks": args.chunks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
         if scenario is not None:
             config["scenario"] = scenario
+        if sample_ticks is not None:
+            config["sample_ticks"] = sample_ticks
         if expected is not None and expected[0]["data"] != config:
             raise JournalError("Replay settings, engine or game-data fingerprint differ")
         journal.append("run_started", config)
@@ -118,27 +133,35 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     command = {"units": [commander["id"]], "kind": "move",
                                "point": [x + move["dx"], z + move["dz"]]}
                     journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
-                journal.append("step_intent", {"from_tick": observation["tick"], "ticks": args.ticks})
-                if move is not None:
-                    order_task = asyncio.create_task(client.tool("orders.issue", command))
-                    await asyncio.sleep(0)
-                    step_task = asyncio.create_task(client.tool("clock.step", {"ticks": args.ticks}))
-                    order, step = await asyncio.gather(order_task, step_task)
-                    if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + args.ticks):
-                        raise MCPError("Order was not applied during the requested step")
-                    journal.append("order_result", {"applied_tick": order["applied_tick"]})
-                else:
-                    step = await client.tool("clock.step", {"ticks": args.ticks})
-                if step.get("ran") != args.ticks or step.get("tick") != observation["tick"] + args.ticks:
-                    raise MCPError("Clock stopped before the end of the requested step")
-                journal.append("step_result", {"tick": step["tick"], "ran": step["ran"]})
-                observation = await observe(client)
-                if observation["tick"] != step["tick"]:
-                    raise MCPError("Observation does not match the step tick")
-                cursor, events = await read_events(client, cursor, player)
-                for event in events:
-                    journal.append("event", event)
-                journal.append("observation", observation)
+                remaining = args.ticks
+                first_step = True
+                while remaining:
+                    step_ticks = min(remaining, sample_ticks or args.ticks)
+                    if args.pace_ms:
+                        await asyncio.sleep(args.pace_ms / 1000)
+                    journal.append("step_intent", {"from_tick": observation["tick"], "ticks": step_ticks})
+                    if move is not None and first_step:
+                        order_task = asyncio.create_task(client.tool("orders.issue", command))
+                        await asyncio.sleep(0)
+                        step_task = asyncio.create_task(client.tool("clock.step", {"ticks": step_ticks}))
+                        order, step = await asyncio.gather(order_task, step_task)
+                        if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + step_ticks):
+                            raise MCPError("Order was not applied during the requested step")
+                        journal.append("order_result", {"applied_tick": order["applied_tick"]})
+                    else:
+                        step = await client.tool("clock.step", {"ticks": step_ticks})
+                    if step.get("ran") != step_ticks or step.get("tick") != observation["tick"] + step_ticks:
+                        raise MCPError("Clock stopped before the end of the requested step")
+                    journal.append("step_result", {"tick": step["tick"], "ran": step["ran"]})
+                    observation = await observe(client)
+                    if observation["tick"] != step["tick"]:
+                        raise MCPError("Observation does not match the step tick")
+                    cursor, events = await read_events(client, cursor, player)
+                    for event in events:
+                        journal.append("event", event)
+                    journal.append("observation", observation)
+                    remaining -= step_ticks
+                    first_step = False
             final = next((u for u in observation["units"] if u.get("id") == commander["id"]), None)
             if scenario is None and (final is None or final.get("position") == commander["position"]):
                 raise MCPError("Commander did not move")
@@ -165,6 +188,8 @@ def main() -> int:
     parser.add_argument("--expected-map", default="Canal Crossing")
     parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=3, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000", help="Maximum ticks between observations")
+    parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000", help="Wall-clock delay before each observation step")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None):

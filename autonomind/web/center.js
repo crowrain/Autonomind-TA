@@ -12,6 +12,14 @@ let running = false;
 let polling = false;
 let posting = false;
 let errorUntil = 0;
+let lastState = null;
+let selectedRun = '';
+let frames = [];
+let frameIndex = 0;
+let followLatest = true;
+let playbackTimer = null;
+let lastRunList = 0;
+let knownActiveId = '';
 
 function notice(message, error = false) {
   if (!error && Date.now() < errorUntil) return;
@@ -63,6 +71,66 @@ function renderEvents(events) {
     row.append(tick, description); list.append(row);
   }
 }
+function stopPlayback() {
+  if (playbackTimer !== null) clearInterval(playbackTimer);
+  playbackTimer = null;
+  text('history-play', 'Воспроизвести');
+}
+function chooseRun(runId, follow) {
+  if (selectedRun !== runId) {
+    selectedRun = runId;
+    frames = [];
+    frameIndex = 0;
+    lastRunList = 0;
+  }
+  followLatest = follow;
+  stopPlayback();
+}
+function timeline() {
+  const count = frames.length;
+  if (followLatest && count) frameIndex = count - 1;
+  frameIndex = Math.max(0, Math.min(frameIndex, Math.max(0, count - 1)));
+  const slider = el('history-slider');
+  slider.max = String(Math.max(0, count - 1)); slider.value = String(frameIndex); slider.disabled = count < 2;
+  el('history-prev').disabled = count < 2 || frameIndex === 0;
+  el('history-next').disabled = count < 2 || frameIndex === count - 1;
+  el('history-play').disabled = count < 2;
+  el('history-live').disabled = !count || followLatest;
+  text('history-label', count ? `${followLatest ? 'Последний снимок' : 'Просмотр записи'} · ${frameIndex + 1} / ${count} · тик ${number(frames[frameIndex].observation.tick)}` : 'Нет снимков');
+}
+async function updateRuns(activeId) {
+  if (Date.now() - lastRunList < 5000 && el('history-run').options.length > 1) return;
+  const result = await request('/api/v1/runs');
+  const ids = (result.runs || []).map(run => run.request_id);
+  if (activeId && !ids.includes(activeId)) ids.unshift(activeId);
+  if (selectedRun && !ids.includes(selectedRun)) ids.unshift(selectedRun);
+  const selector = el('history-run'); selector.replaceChildren();
+  if (!ids.length) {
+    const option = document.createElement('option'); option.value = ''; option.textContent = 'Нет записей'; selector.append(option);
+  }
+  for (const id of ids) {
+    const option = document.createElement('option'); option.value = id;
+    option.textContent = `${id === activeId ? 'Текущий' : 'Запись'} · ${id.slice(0, 8)}`; selector.append(option);
+  }
+  selector.value = selectedRun || ids[0] || '';
+  selector.disabled = ids.length === 0;
+  lastRunList = Date.now();
+}
+async function updateHistory() {
+  if (!selectedRun) return;
+  const requested = selectedRun;
+  let after = frames.length ? frames[frames.length - 1].seq : 0;
+  for (let page = 0; page < 5; page++) {
+    const data = await request(`/api/v1/history?run_id=${encodeURIComponent(requested)}&after=${after}`);
+    if (selectedRun !== requested) return;
+    for (const frame of data.observations || []) {
+      if (frames.length >= 5001) { notice('Показаны первые 5001 снимок журнала.', true); return; }
+      frames.push(frame);
+    }
+    if (!data.has_more || data.next_after <= after) break;
+    after = data.next_after;
+  }
+}
 function drawMap(observation) {
   const canvas = el('map'), ctx = canvas.getContext('2d');
   const grid = observation && observation.sight;
@@ -85,6 +153,18 @@ function drawMap(observation) {
     }
   }
   if (offset !== grid.w * grid.h) { el('map-empty').hidden = false; return; }
+  ctx.strokeStyle = '#a78b71'; ctx.lineWidth = 1.5; ctx.beginPath();
+  let hasPoint = false;
+  for (const frame of frames.slice(0, frameIndex + 1)) {
+    const snapshot = frame.observation;
+    const commander = (snapshot.units || []).find(unit => unit.owner === snapshot.player && ['ARMCOM', 'CORCOM'].includes(unit.type));
+    const pos = commander && commander.position;
+    if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[2]) || pos[0] < 0 || pos[2] < 0 || pos[0] >= grid.w * grid.cell || pos[2] >= grid.h * grid.cell) { hasPoint = false; continue; }
+    const x = pos[0] / grid.cell * sx, y = pos[2] / grid.cell * sy;
+    if (hasPoint) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    hasPoint = true;
+  }
+  ctx.stroke();
   function marker(x, z, color, size) {
     if (!Number.isFinite(x) || !Number.isFinite(z) || x < 0 || z < 0 || x >= grid.w * grid.cell || z >= grid.h * grid.cell) return;
     ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x / grid.cell * sx, z / grid.cell * sy, size, 0, Math.PI * 2); ctx.fill();
@@ -95,11 +175,16 @@ function drawMap(observation) {
   for (const contact of observation.radar_contacts || []) marker(contact.x, contact.z, '#d4bd73', 3);
 }
 function render(result) {
-  const run = result.run, observation = run && run.observation;
+  lastState = result;
+  timeline();
+  const run = result.run;
+  const activeId = run && run.request_id;
+  const frame = frames[frameIndex];
+  const observation = frame ? frame.observation : (selectedRun === activeId && run ? run.observation : null);
   running = result.state === 'running';
-  text('match-state', states[result.state] || result.state || '—');
-  text('connection', 'API: подключён');
-  text('sequence', run ? number(run.last_sequence) : '—');
+  text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : (states[result.state] || result.state || '—'));
+  text('connection', connected ? 'API: подключён' : 'API: нет подключения');
+  text('sequence', frame ? number(frame.seq) : (run ? number(run.last_sequence) : '—'));
   text('tick', observation ? number(observation.tick) : '—');
   text('map-tick', `ТИК: ${observation ? number(observation.tick) : '—'}`);
   const units = observation && Array.isArray(observation.units) ? observation.units : null;
@@ -113,18 +198,32 @@ function render(result) {
   text('commander-position', commander && Array.isArray(commander.position) ? commander.position.join(', ') : '—');
   renderResource('metal', observation && observation.economy && observation.economy.metal);
   renderResource('energy', observation && observation.economy && observation.economy.energy);
-  const events = run && Array.isArray(run.events) ? run.events : [];
+  const events = run && selectedRun === activeId && observation && Array.isArray(run.events) ? run.events.filter(event => typeof event.tick === 'number' && event.tick <= observation.tick) : [];
+  text('events-label', selectedRun && selectedRun !== activeId ? 'События архива пока недоступны' : 'До 50 последних событий текущего запуска');
   text('event-count', run ? number(events.length) : '—'); renderEvents(events); drawMap(observation);
-  if (run && run.view_error) notice(`Данные журнала недоступны: ${run.view_error}`, true);
+  if (!connected) notice('Нет связи с API. Последний снимок может устареть.', true);
+  else if (run && run.view_error) notice(`Данные журнала недоступны: ${run.view_error}`, true);
   else if (result.state === 'failed') notice(`Ошибка запуска: ${run && run.failure ? run.failure : 'подробности в журнале запуска'}`, true);
   else if (pending) notice('Предыдущий запрос не подтверждён. Повторите его, чтобы сохранить тот же идентификатор.');
+  else if (selectedRun && (selectedRun !== activeId || !followLatest)) notice('Просмотр записанного снимка. Состояние запуска и кнопки управления относятся к текущему процессу.');
   else notice(result.state === 'running' ? 'Сценарий выполняется. Данные обновляются по журналу.' : 'Сервер доступен. Данные показывают последнее наблюдение, если оно получено.');
   buttons();
 }
 async function refresh() {
   if (!token || polling) return;
   polling = true;
-  try { const state = await request('/api/v1/status'); connected = true; render(state); }
+  try {
+    const state = await request('/api/v1/status'); connected = true;
+    const activeId = (state.run && state.run.request_id) || '';
+    if (activeId && activeId !== knownActiveId && (!selectedRun || (followLatest && selectedRun === knownActiveId))) chooseRun(activeId, true);
+    knownActiveId = activeId;
+    try {
+      await updateRuns(activeId);
+      if (!selectedRun && el('history-run').value) chooseRun(el('history-run').value, true);
+      if (selectedRun && !(selectedRun === activeId && state.run.last_sequence === 0)) await updateHistory();
+    } catch (error) { notice(`История недоступна: ${error.message}`, true); }
+    render(state);
+  }
   catch (error) { connected = false; text('connection', 'API: нет подключения'); notice(`Нет связи с API: ${error.message}. Последний снимок может устареть.`, true); buttons(); }
   finally { polling = false; }
 }
@@ -136,11 +235,11 @@ el('token-form').addEventListener('submit', event => {
 el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
   if (!pending) {
-    pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value)};
+    pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value)};
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }
   posting = true; buttons();
-  try { await request('/api/v1/runs', 'POST', pending); pending = null; sessionStorage.removeItem('autonomind-pending'); notice('Запрос запуска принят.'); }
+  try { const result = await request('/api/v1/runs', 'POST', pending); chooseRun(result.request_id, true); lastRunList = 0; pending = null; sessionStorage.removeItem('autonomind-pending'); notice('Запрос запуска принят.'); }
   catch (error) { if (error.status === 400) { pending = null; sessionStorage.removeItem('autonomind-pending'); } notice(`Запуск не подтверждён: ${error.message}`, true); }
   finally { posting = false; buttons(); await refresh(); }
 });
@@ -157,5 +256,23 @@ function showDetails(show) {
 }
 el('compact').addEventListener('click', () => showDetails(false));
 el('details').addEventListener('click', () => showDetails(true));
+el('history-run').addEventListener('change', () => { chooseRun(el('history-run').value, false); if (lastState) render(lastState); refresh(); });
+el('history-slider').addEventListener('input', () => { stopPlayback(); followLatest = false; frameIndex = Number(el('history-slider').value); if (lastState) render(lastState); });
+el('history-prev').addEventListener('click', () => { stopPlayback(); followLatest = false; frameIndex = Math.max(0, frameIndex - 1); if (lastState) render(lastState); });
+el('history-next').addEventListener('click', () => { stopPlayback(); followLatest = false; frameIndex = Math.min(frames.length - 1, frameIndex + 1); if (lastState) render(lastState); });
+el('history-live').addEventListener('click', () => { stopPlayback(); followLatest = true; if (lastState) render(lastState); });
+el('history-play').addEventListener('click', () => {
+  if (playbackTimer !== null) { stopPlayback(); return; }
+  if (frames.length < 2) return;
+  followLatest = false;
+  if (frameIndex >= frames.length - 1) frameIndex = 0;
+  text('history-play', 'Пауза');
+  if (lastState) render(lastState);
+  playbackTimer = setInterval(() => {
+    if (frameIndex >= frames.length - 1) { stopPlayback(); return; }
+    frameIndex++;
+    if (lastState) render(lastState);
+  }, 750);
+});
 if (token) refresh();
-setInterval(refresh, 1500);
+setInterval(refresh, 1000);
