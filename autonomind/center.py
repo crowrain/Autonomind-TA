@@ -106,7 +106,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
 
 def journal_view(path: Path) -> dict[str, Any]:
     view: dict[str, Any] = {"last_sequence": 0, "observation": None, "events": [],
-                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None}
+                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None, "economy_task": None}
     if not path.exists():
         return view
     if path.stat().st_size > MAX_JOURNAL_BYTES:
@@ -134,6 +134,8 @@ def journal_view(path: Path) -> dict[str, Any]:
                 view["battle_decision"] = data
             elif kind == "llm_decision":
                 view["llm_decision"] = data
+            elif kind == "economy_task":
+                view["economy_task"] = data
             elif kind in ("run_finished", "run_failed"):
                 view["terminal_data"] = data
                 view["terminal"] = kind
@@ -249,7 +251,7 @@ class Center:
                 view_error = None
             except (OSError, UnicodeError, CenterError) as error:
                 view = {"last_sequence": 0, "observation": None, "events": [],
-                        "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None}
+                        "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None, "economy_task": None}
                 view_error = str(error)
             try:
                 control = self._control_status()

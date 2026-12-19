@@ -258,17 +258,19 @@ function render(result) {
   const llm = run && run.parameters && ['llm-baseline', 'llm-air-battle'].includes(run.parameters.scenario) ? run.llm_decision : null;
   const llmStates = {accepted: 'План принят', retained: 'Сохранён прежний план', fallback: 'Резервные правила'};
   const planSummary = llm && llm.plan ? (llm.plan.factory_queue === undefined
-    ? ` · волна ${llm.plan.attack_group}, разведка/атака ${llm.plan.risk ? 'разрешены' : 'запрещены'}`
+    ? ` · волна ${llm.plan.attack_group}${Number.isInteger(llm.plan.energy_target) ? `, солнечных станций: ${llm.plan.energy_target}` : ''}, разведка/атака ${llm.plan.risk ? 'разрешены' : 'запрещены'}`
     : ` · группа ${llm.plan.attack_group}, очередь ${llm.plan.factory_queue}, строители ${llm.plan.max_builders}, новая разведка/атака ${llm.plan.risk ? 'да' : 'нет'}`) : '';
   const llmText = llm ? `${llmStates[llm.status] || llm.status} · тик ${number(llm.tick)}${planSummary}${llm.metrics && Number.isFinite(llm.metrics.latency_ms) ? ` · ${number(llm.metrics.latency_ms)} мс` : ''}${llm.error ? ` · ${llm.error}` : ''}` : 'Нет решения LLM для текущего матча';
   text('llm-plan', llmText); text('llm-decision', llm ? (llmStates[llm.status] || llm.status) : '—');
   const battle = run && run.parameters && ['first-battle', 'llm-air-battle'].includes(run.parameters.scenario) ? run : null;
-  const battlePhases = {prepare: 'Подготовка', build_armsolar: 'Строительство электростанции', build_armmex: 'Добыча металла', build_armap: 'Строительство авиазавода', produce_aircraft: 'Производство авиации', scout: 'Разведка', engage: 'Атака', engage_last_order: 'Выполняется последний приказ', aircraft_lost: 'Авиация потеряна', commander_lost: 'Командир потерян'};
+  const battlePhases = {prepare: 'Подготовка', build_armsolar: 'Строительство электростанции', build_extra_solar: 'Строительство дополнительной электростанции', build_armmex: 'Добыча металла', build_armap: 'Строительство авиазавода', produce_aircraft: 'Производство авиации', scout: 'Разведка', engage: 'Атака', engage_last_order: 'Выполняется последний приказ', aircraft_lost: 'Авиация потеряна', commander_lost: 'Командир потерян'};
   const reasons = {tick_limit: 'достигнут лимит тиков', aircraft_lost: 'авиация потеряна', commander_lost: 'командир потерян', factory_lost: 'завод потерян', production_timeout: 'превышено время производства', game_over: 'игра завершена'};
   const outcomes = {won: 'Победа', lost: 'Поражение', draw: 'Ничья'};
   const decision = battle && battle.battle_decision;
   const terminal = battle && battle.terminal_data;
-  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${terminal && outcomes[terminal.outcome] ? ` · ${outcomes[terminal.outcome]}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}` : '');
+  const economyTask = battle && battle.economy_task;
+  const economyStates = {waiting: 'ожидание', building: 'строится', achieved: 'цель достигнута', failed: 'не выполнена'};
+  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${terminal && outcomes[terminal.outcome] ? ` · ${outcomes[terminal.outcome]}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные станции ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('connection', connected ? 'API: подключён' : 'API: нет подключения');

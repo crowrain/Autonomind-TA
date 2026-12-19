@@ -15,7 +15,7 @@ from .control import StepGate
 from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, battle_context, battle_plan, validate_profile
-from .mcp import MCPError, OAClient
+from .mcp import MCPError, MCPToolError, OAClient
 from .visibility import VisibilityError, player_events
 from .terrain import terrain_from_map
 
@@ -55,6 +55,10 @@ class FirstBattlePolicy:
         self.phase = "prepare"
         self.group_size = 3
         self.allow_risky_actions = True
+        self.energy_target = 1
+        self.extra_solar_pending: dict[str, Any] | None = None
+        self.extra_solar_failed = False
+        self.width, self.height = width, height
 
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
         tick, player = observation["tick"], observation["player"]
@@ -78,6 +82,35 @@ class FirstBattlePolicy:
             if tick - self.pending_tick >= 6000:
                 return self.phase, None, f"construction_timeout:{typ}"
             return self.phase, None, None
+        # Additional economy never interrupts the opening or an existing commander order.
+        solar_count = sum(u.get("type") == "ARMSOLAR" and u.get("build") == 100 for u in own)
+        if self.extra_solar_pending:
+            if solar_count > self.extra_solar_pending["completed_before"]:
+                self.extra_solar_pending = None
+            elif tick - self.extra_solar_pending["tick"] >= 6000:
+                self.extra_solar_pending = None
+                self.extra_solar_failed = True
+        pos = commander.get("position")
+        nearby_enemy = (isinstance(pos, list) and len(pos) == 3 and any(
+            u.get("owner") != player and isinstance(u.get("position"), list) and len(u["position"]) == 3
+            and all(type(v) is int for v in (pos[0], pos[2], u["position"][0], u["position"][2]))
+            and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 360 ** 2
+            for u in units))
+        if (self.energy_target > solar_count and not self.extra_solar_pending and not self.extra_solar_failed
+                and commander.get("order") == "Standby" and not nearby_enemy):
+            for dx, dz in ((-200, 0), (0, -200), (350, -200), (-200, 350), (500, 0), (0, 500)):
+                x, z = self.origin[0] + dx, self.origin[1] + dz
+                if not (0 <= x < self.width and 0 <= z < self.height):
+                    continue
+                occupied = any(isinstance(u.get("position"), list) and len(u["position"]) == 3
+                               and type(u["position"][0]) is int and type(u["position"][2]) is int
+                               and (u["position"][0] - x) ** 2 + (u["position"][2] - z) ** 2 < 160 ** 2
+                               for u in own if u.get("id") != self.commander_id)
+                if not occupied:
+                    self.extra_solar_pending = {"tick": tick, "completed_before": solar_count}
+                    return "build_extra_solar", {"units": [self.commander_id], "kind": "build",
+                                                  "type": "ARMSOLAR", "point": [x, z]}, None
+            self.extra_solar_failed = True
         aircraft = sorted((u for u in own if u.get("type") == "ARMTHUND" and u.get("build") == 100),
                           key=lambda u: u["id"])
         if not self.launched:
@@ -243,6 +276,7 @@ async def execute(args: argparse.Namespace) -> None:
             final_outcome = None
             previous_llm_observation = None
             last_applied_order = None
+            previous_economy_task = None
             while observation["tick"] < end_tick:
                 if observation["game"].get("game_over"):
                     reason = "game_over"
@@ -263,6 +297,7 @@ async def execute(args: argparse.Namespace) -> None:
                         proposed, metrics = battle_plan(profile, state)
                         policy.group_size = proposed["attack_group"]
                         policy.allow_risky_actions = proposed["risk"]
+                        policy.energy_target = proposed["energy_target"]
                         plan_valid_until = observation["tick"] + profile["valid_ticks"]
                         journal.append("llm_decision", {"tick": observation["tick"], "status": "accepted",
                                      "plan": proposed, "valid_until": plan_valid_until, "metrics": metrics})
@@ -271,6 +306,7 @@ async def execute(args: argparse.Namespace) -> None:
                         if status == "fallback":
                             policy.group_size = 3
                             policy.allow_risky_actions = True
+                            policy.energy_target = 1
                         journal.append("llm_decision", {"tick": observation["tick"], "status": status,
                                      "error": str(error), "valid_until": plan_valid_until})
                         if status == "fallback":
@@ -278,10 +314,23 @@ async def execute(args: argparse.Namespace) -> None:
                 if profile and plan_valid_until >= 0 and observation["tick"] >= plan_valid_until:
                     policy.group_size = 3
                     policy.allow_risky_actions = True
+                    policy.energy_target = 1
                     plan_valid_until = -1
                     journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback",
                                  "error": "plan_expired"})
                 phase, command, terminal = policy.decide(observation)
+                solar_count = sum(u.get("owner") == player and u.get("type") == "ARMSOLAR"
+                                  and u.get("build") == 100 for u in observation["units"])
+                economy_task = (policy.energy_target, bool(policy.extra_solar_pending),
+                                policy.extra_solar_failed, solar_count)
+                if profile and economy_task != previous_economy_task:
+                    journal.append("economy_task", {"tick": observation["tick"],
+                                   "energy_target": policy.energy_target,
+                                   "completed": solar_count,
+                                   "status": "failed" if policy.extra_solar_failed else
+                                             "building" if policy.extra_solar_pending else
+                                             "achieved" if solar_count >= policy.energy_target else "waiting"})
+                    previous_economy_task = economy_task
                 if phase != previous_phase or command is not None:
                     journal.append("battle_decision", {"tick": observation["tick"], "phase": phase,
                                                        "action": command.get("kind") if command else None,
@@ -299,13 +348,22 @@ async def execute(args: argparse.Namespace) -> None:
                     order_task = asyncio.create_task(client.tool("orders.issue", command))
                     await asyncio.sleep(0)
                     step_task = asyncio.create_task(client.tool("clock.step", {"ticks": step_ticks}))
-                    order, step = await asyncio.gather(order_task, step_task)
-                    if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + step_ticks):
-                        raise MCPError("Order was not applied during the requested step")
-                    journal.append("order_result", {"applied_tick": order["applied_tick"]})
-                    last_applied_order = {"kind": command["kind"], "applied_tick": order["applied_tick"]}
-                    if "type" in command:
-                        last_applied_order["type"] = command["type"]
+                    order, step = await asyncio.gather(order_task, step_task, return_exceptions=True)
+                    if isinstance(step, BaseException):
+                        raise step
+                    if isinstance(order, MCPToolError) and phase == "build_extra_solar":
+                        policy.extra_solar_pending = None
+                        policy.extra_solar_failed = True
+                        journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
+                    elif isinstance(order, BaseException):
+                        raise order
+                    else:
+                        if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + step_ticks):
+                            raise MCPError("Order was not applied during the requested step")
+                        journal.append("order_result", {"applied_tick": order["applied_tick"]})
+                        last_applied_order = {"kind": command["kind"], "applied_tick": order["applied_tick"]}
+                        if "type" in command:
+                            last_applied_order["type"] = command["type"]
                 else:
                     step = await client.tool("clock.step", {"ticks": step_ticks})
                 ran, tick = step.get("ran"), step.get("tick")

@@ -173,23 +173,29 @@ def battle_context(observation: dict[str, Any], policy: Any,
             "own_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in own).items())),
             "visible_enemy_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in visible).items())),
             "radar_contacts": len(observation.get("radar_contacts") or []), "phase": policy.phase,
-            "current": {"attack_group": policy.group_size, "risk": policy.allow_risky_actions}}
+            "current": {"attack_group": policy.group_size, "risk": policy.allow_risky_actions,
+                        "energy_target": getattr(policy, "energy_target", 1)},
+            "extra_solar_pending": getattr(policy, "extra_solar_pending", None) is not None,
+            "extra_solar_failed": getattr(policy, "extra_solar_failed", False)}
 
 
 def validate_battle_plan(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict) or set(raw) != {"attack_group", "risk"}:
-        raise LLMError("Air plan must contain exactly attack_group and risk")
+    if not isinstance(raw, dict) or set(raw) != {"attack_group", "risk", "energy_target"}:
+        raise LLMError("Air plan must contain exactly attack_group, risk and energy_target")
     if type(raw["attack_group"]) is not int or not 2 <= raw["attack_group"] <= 4:
         raise LLMError("Air plan has invalid attack_group")
     if type(raw["risk"]) is not bool:
         raise LLMError("Air plan has invalid risk")
+    if type(raw["energy_target"]) is not int or not 1 <= raw["energy_target"] <= 3:
+        raise LLMError("Air plan has invalid energy_target")
     return raw
 
 
 def battle_plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     profile = validate_profile(profile)
     instruction = ("You are an RTS air-battle planner. Use only this player-visible JSON. Return ONLY a JSON object "
-                   "with exactly attack_group integer 2..4 (aircraft per production wave) and risk boolean "
+                   "with exactly attack_group integer 2..4 (aircraft per production wave), energy_target integer "
+                   "1..3 (target completed solar collectors including the starting one), and risk boolean "
                    "(true allows scouting and new attacks against currently visible enemies; false stops issuing "
                    "new scouting and attack orders). Economy changes are differences since the previous planning tick, "
                    "not income rates. An applied order is not necessarily complete. Never infer hidden enemy positions "

@@ -61,6 +61,34 @@ class FirstBattleTests(unittest.TestCase):
         self.own = [u for u in self.own if u["type"] not in ("ARMTHUND", "ARMAP")]
         self.assertEqual(self.decide(600)[2], "factory_lost")
 
+    def test_energy_goal_builds_once_after_opening_and_respects_existing_order(self):
+        self.commander['order'] = 'Standby'
+        self.policy.energy_target = 2
+        for tick, typ in enumerate(('ARMSOLAR', 'ARMMEX', 'ARMAP')):
+            self.decide(tick * 100)
+            self.own.append(unit(10 + tick, typ))
+        self.commander['order'] = 'MobileBuild'
+        self.assertEqual(self.decide(400)[1]['kind'], 'factory')
+        self.commander['order'] = 'Standby'
+        phase, command, _ = self.decide(500)
+        self.assertEqual((phase, command['kind'], command['type']), ('build_extra_solar', 'build', 'ARMSOLAR'))
+        self.assertIsNone(self.decide(600)[1])
+        self.own.append(unit(40, 'ARMSOLAR'))
+        self.decide(700)
+        self.assertIsNone(self.policy.extra_solar_pending)
+
+    def test_energy_goal_abandons_timed_out_order_and_respects_enemy(self):
+        self.commander['order'] = 'Standby'
+        self.policy.index = 3
+        self.policy.energy_target = 2
+        self.own += [unit(10, 'ARMSOLAR'), unit(12, 'ARMAP')]
+        enemy = unit(90, 'CORAK', owner=1, position=[310, 86, 1750])
+        self.assertEqual(self.decide(0, enemy)[1]['kind'], 'factory')
+        self.assertEqual(self.decide(120)[1]['type'], 'ARMSOLAR')
+        self.decide(6120)
+        self.assertTrue(self.policy.extra_solar_failed)
+        self.assertIsNone(self.policy.extra_solar_pending)
+
     def test_game_over_step_event(self):
         self.assertTrue(step_reports_game_over({"events": ["game_over"]}))
         self.assertTrue(step_reports_game_over({"events": [{"event": "game_over"}]}))

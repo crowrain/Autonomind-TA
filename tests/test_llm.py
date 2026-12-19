@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from autonomind.baseline import apply_llm_fallback
 from autonomind.center import Center
-from autonomind.llm import DEFAULT_PROFILE, LLMError, battle_context, context, plan, validate_plan, validate_profile
+from autonomind.llm import DEFAULT_PROFILE, LLMError, battle_context, context, plan, validate_battle_plan, validate_plan, validate_profile
 from test_baseline import catalog, map_info, observation, unit
 from autonomind.policy import BaselinePolicy
 
@@ -49,6 +49,14 @@ class LLMTests(unittest.TestCase):
                         {**good, 'factory_queue': True}, {**good, 'command': 'attack'}):
             with self.subTest(plan=invalid), self.assertRaises(LLMError):
                 validate_plan(invalid)
+
+    def test_air_plan_bounds_energy_target(self):
+        good = {'attack_group': 3, 'risk': True, 'energy_target': 2}
+        self.assertEqual(validate_battle_plan(good), good)
+        for invalid in ({**good, 'energy_target': 0}, {**good, 'energy_target': 4},
+                        {**good, 'energy_target': True}, {'attack_group': 3, 'risk': True}):
+            with self.subTest(plan=invalid), self.assertRaises(LLMError):
+                validate_battle_plan(invalid)
 
     def test_context_contains_only_supplied_player_view(self):
         policy = BaselinePolicy(catalog(), map_info())
