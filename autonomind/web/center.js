@@ -206,6 +206,12 @@ function render(result) {
   else if (running && pendingControl) controlLabel = 'Ожидание подтверждения запроса';
   if (running && controlState && typeof controlState.tick === 'number') controlLabel += ` · тик ${number(controlState.tick)}`;
   text('control-state', controlLabel);
+  const battle = run && run.parameters && run.parameters.scenario === 'first-battle' ? run : null;
+  const battlePhases = {prepare: 'Подготовка', build_armsolar: 'Строительство электростанции', build_armmex: 'Добыча металла', build_armap: 'Строительство авиазавода', produce_aircraft: 'Производство авиации', scout: 'Разведка', engage: 'Атака', engage_last_order: 'Выполняется последний приказ', aircraft_lost: 'Авиация потеряна', commander_lost: 'Командир потерян'};
+  const reasons = {tick_limit: 'достигнут лимит тиков', aircraft_lost: 'авиация потеряна', commander_lost: 'командир потерян', factory_lost: 'завод потерян', production_timeout: 'превышено время производства', game_over: 'игра завершена'};
+  const decision = battle && battle.battle_decision;
+  const terminal = battle && battle.terminal_data;
+  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}` : ''}${terminal && Number.isInteger(terminal.attack_orders) ? ` · приказов атаки: ${terminal.attack_orders}` : ''}` : '');
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('connection', connected ? 'API: подключён' : 'API: нет подключения');
@@ -257,8 +263,13 @@ el('token-form').addEventListener('submit', event => {
   if (!token) return;
   sessionStorage.setItem('autonomind-token', token); el('token').value = ''; refresh();
 });
-el('scenario-select').addEventListener('change', event => {
-  el('chunks').value = event.target.value === 'baseline' ? 50 : 3;
+el('scenario-select').addEventListener('change', () => {
+  const scenario = el('scenario-select').value;
+  const battle = scenario === 'first-battle';
+  el('ticks').value = battle ? 240 : 120;
+  el('chunks').value = battle ? 100 : scenario === 'baseline' ? 50 : 3;
+  el('sample-ticks').value = battle ? 120 : 30;
+  el('pace-ms').value = battle ? '250' : '1500';
 });
 el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;

@@ -1,0 +1,280 @@
+"""A deterministic, player-view first battle on Canal Crossing."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import sys
+from pathlib import Path
+from typing import Any
+
+from .__main__ import fingerprint, start_skirmish
+from .control import StepGate
+from .experiment import observe, read_events
+from .journal import Journal, JournalError
+from .mcp import MCPError, OAClient
+from .visibility import VisibilityError
+
+
+class BattleError(ValueError):
+    pass
+
+
+class FirstBattlePolicy:
+    """Fixed ARM air strategy; only current player-view enemies can be targeted."""
+
+    buildings = (("ARMSOLAR", 150, 0), ("ARMMEX", 0, 160), ("ARMAP", 250, 200))
+
+    def __init__(self, commander: dict[str, Any], width: int, height: int):
+        if commander.get("type") != "ARMCOM" or not isinstance(commander.get("position"), list):
+            raise BattleError("First battle requires the ARM commander")
+        if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
+                or len(commander["position"]) != 3
+                or any(type(value) is not int for value in commander["position"])):
+            raise BattleError("Invalid map dimensions or commander position")
+        self.commander_id = commander["id"]
+        x, _, z = commander["position"]
+        if any(not (0 <= x + dx < width and 0 <= z + dz < height) for _, dx, dz in self.buildings):
+            raise BattleError("Planned buildings are outside the map")
+        self.origin = (x, z)
+        self.destination = [max(0, min(width - 1, width - x - 300)),
+                            max(0, min(height - 1, height - z - 300))]
+        self.index = 0
+        self.pending_tick: int | None = None
+        self.launched = False
+        self.current_target: int | None = None
+        self.last_seen_tick: int | None = None
+        self.assigned_units: tuple[int, ...] = ()
+        self.observed_targets: set[int] = set()
+        self.attack_orders = 0
+        self.phase = "prepare"
+
+    def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
+        tick, player = observation["tick"], observation["player"]
+        units = observation["units"]
+        own = [u for u in units if u.get("owner") == player]
+        commander = next((u for u in own if u.get("id") == self.commander_id and u.get("type") == "ARMCOM"), None)
+        if commander is None:
+            self.phase = "commander_lost"
+            return self.phase, None, "commander_lost"
+        while self.index < len(self.buildings):
+            typ, dx, dz = self.buildings[self.index]
+            self.phase = f"build_{typ.lower()}"
+            if any(u.get("type") == typ and u.get("build") == 100 for u in own):
+                self.index += 1
+                self.pending_tick = None
+                continue
+            if self.pending_tick is None:
+                self.pending_tick = tick
+                return self.phase, {"units": [self.commander_id], "kind": "build", "type": typ,
+                                    "point": [self.origin[0] + dx, self.origin[1] + dz]}, None
+            if tick - self.pending_tick >= 6000:
+                return self.phase, None, f"construction_timeout:{typ}"
+            return self.phase, None, None
+        aircraft = sorted((u for u in own if u.get("type") == "ARMTHUND" and u.get("build") == 100),
+                          key=lambda u: u["id"])
+        if not self.launched:
+            self.phase = "produce_aircraft"
+            if len(aircraft) < 2:
+                if self.pending_tick is None:
+                    factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
+                    if factory is None:
+                        return self.phase, None, "factory_lost"
+                    self.pending_tick = tick
+                    return self.phase, {"units": [factory["id"]], "kind": "factory",
+                                        "type": "ARMTHUND", "count": 2}, None
+                if tick - self.pending_tick >= 18000:
+                    return self.phase, None, "production_timeout"
+                return self.phase, None, None
+            self.launched = True
+            self.pending_tick = None
+        if not aircraft:
+            self.phase = "aircraft_lost"
+            return self.phase, None, "aircraft_lost"
+        unit_ids = tuple(u["id"] for u in aircraft[:64])
+        enemies = [u for u in units if u.get("owner") != player and type(u.get("id")) is int
+                   and type(u.get("health")) is int and u["health"] > 0]
+        self.observed_targets.update(u["id"] for u in enemies)
+        if self.current_target is not None:
+            if any(unit["id"] == self.current_target for unit in enemies):
+                self.last_seen_tick = tick
+                self.phase = "engage"
+                return self.phase, None, None
+            if self.last_seen_tick is not None and tick - self.last_seen_tick < 1800:
+                self.phase = "engage_last_order"
+                return self.phase, None, None
+            self.current_target = None
+            self.assigned_units = ()
+        if enemies:
+            target = min(enemies, key=lambda u: (0 if u.get("type") == "CORCOM" else 1, u["id"]))
+            self.phase = "engage"
+            self.current_target = target["id"]
+            self.assigned_units = unit_ids
+            self.last_seen_tick = tick
+            self.attack_orders += 1
+            return self.phase, {"units": list(unit_ids), "kind": "attack", "target": target["id"]}, None
+        self.phase = "scout"
+        if unit_ids != self.assigned_units:
+            self.assigned_units = unit_ids
+            return self.phase, {"units": list(unit_ids), "kind": "move", "point": self.destination}, None
+        return self.phase, None, None
+
+
+def verify_catalog(commander: dict[str, Any], factory: dict[str, Any]) -> None:
+    commander_types = commander.get("types")
+    factory_types = factory.get("types")
+    if not isinstance(commander_types, list) or not isinstance(factory_types, list):
+        raise BattleError("Unit catalogue is missing")
+    armcom = next((unit for unit in commander_types if unit.get("type") == "ARMCOM"), None)
+    armap = next((unit for unit in factory_types if unit.get("type") == "ARMAP"), None)
+    if (armcom is None or armap is None or
+            not {"ARMSOLAR", "ARMMEX", "ARMAP"}.issubset(set(armcom.get("builds", []))) or
+            "ARMTHUND" not in armap.get("builds", [])):
+        raise BattleError("Required build options are unavailable in this game content")
+
+
+async def execute(args: argparse.Namespace) -> None:
+    journal = Journal(args.output)
+    gate: StepGate | None = None
+    try:
+        if args.control_prefix is not None:
+            gate = StepGate(args.control_prefix)
+        if args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
+            raise BattleError("Scenario exceeds the limit of 5000 observation steps")
+        config = {"format": 4, "scenario": "first-battle", "seed": args.seed,
+                  "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
+                  "sample_ticks": args.sample_ticks,
+                  "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
+                  "game_data_sha256": fingerprint(args.game_dir.resolve())}
+        journal.append("run_started", config)
+        async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
+            required = {"game.status", "units.list", "units.types", "map.info", "map.visibility",
+                        "map.radar", "events.read", "orders.issue", "clock.step", "ui.wait", "ui.click", "ui.tree"}
+            missing = required - client.tools.keys()
+            if missing:
+                raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
+            setup = await start_skirmish(client, args.expected_map)
+            if setup.get("MapName") != "Canal Crossing" or setup.get("Side0") != "Arm" or setup.get("StartLocation") != "Fixed":
+                raise BattleError("First battle requires ARM on Canal Crossing with fixed start")
+            verify_catalog(await client.tool("units.types", {"type": "ARMCOM"}),
+                           await client.tool("units.types", {"type": "ARMAP"}))
+            map_info = await client.tool("map.info", {"cell": 64})
+            journal.append("match_started", {"setup": setup, "server": client.server,
+                                             "map": {"width": map_info.get("width"), "height": map_info.get("height")}})
+            observation = await observe(client)
+            player = observation["player"]
+            commanders = [u for u in observation["units"] if u.get("owner") == player and u.get("type") == "ARMCOM"]
+            if len(commanders) != 1:
+                raise BattleError("Expected one local ARM commander")
+            policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"))
+            cursor, events = await read_events(client, 0, player)
+            journal.append("observation", observation)
+            for event in events:
+                journal.append("event", event)
+            end_tick = observation["tick"] + args.ticks * args.chunks
+            previous_phase = None
+            reason = "tick_limit"
+            final_tick = observation["tick"]
+            while observation["tick"] < end_tick:
+                if observation["game"].get("game_over"):
+                    reason = "game_over"
+                    break
+                manual = await gate.checkpoint(observation["tick"]) if gate else False
+                if args.pace_ms and not manual:
+                    await asyncio.sleep(args.pace_ms / 1000)
+                    if gate:
+                        await gate.checkpoint(observation["tick"])
+                phase, command, terminal = policy.decide(observation)
+                if phase != previous_phase or command is not None:
+                    journal.append("battle_decision", {"tick": observation["tick"], "phase": phase,
+                                                       "action": command.get("kind") if command else None})
+                    previous_phase = phase
+                if terminal:
+                    reason = terminal
+                    break
+                step_ticks = min(args.sample_ticks, end_tick - observation["tick"])
+                if command is not None:
+                    journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
+                journal.append("step_intent", {"from_tick": observation["tick"], "ticks": step_ticks})
+                if command is not None:
+                    order_task = asyncio.create_task(client.tool("orders.issue", command))
+                    await asyncio.sleep(0)
+                    step_task = asyncio.create_task(client.tool("clock.step", {"ticks": step_ticks}))
+                    order, step = await asyncio.gather(order_task, step_task)
+                    if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + step_ticks):
+                        raise MCPError("Order was not applied during the requested step")
+                    journal.append("order_result", {"applied_tick": order["applied_tick"]})
+                else:
+                    step = await client.tool("clock.step", {"ticks": step_ticks})
+                ran, tick = step.get("ran"), step.get("tick")
+                if type(ran) is not int or type(tick) is not int or not 0 <= ran <= step_ticks or tick != observation["tick"] + ran:
+                    raise MCPError("Invalid clock step result")
+                journal.append("step_result", {"tick": tick, "ran": ran})
+                final_tick = tick
+                if ran != step_ticks:
+                    step_events = step.get("events", [])
+                    if isinstance(step_events, list) and any(event == "game_over" or
+                            (isinstance(event, dict) and (event.get("event") == "game_over" or event.get("kind") == "game_over"))
+                            for event in step_events):
+                        reason = "game_over"
+                        break
+                    raise MCPError("Clock stopped before the end of the requested step")
+                observation = await observe(client)
+                if observation["tick"] != tick:
+                    raise MCPError("Observation does not match the step tick")
+                cursor, events = await read_events(client, cursor, player)
+                for event in events:
+                    journal.append("event", event)
+                journal.append("observation", observation)
+            journal.append("run_finished", {"tick": final_tick,
+                                            "reason": reason, "outcome": observation["game"].get("outcome"),
+                                            "phase": policy.phase, "observed_targets": len(policy.observed_targets),
+                                            "attack_orders": policy.attack_orders})
+        journal.close()
+        if gate:
+            try:
+                gate.finish(True)
+            except OSError:
+                pass
+    except BaseException as error:
+        if not journal.file.closed:
+            try:
+                journal.append("run_failed", {"error": str(error)}, verify=False)
+            finally:
+                journal.close()
+        if gate:
+            try:
+                gate.finish(False)
+            except OSError:
+                pass
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oa-bin", type=Path, required=True)
+    parser.add_argument("--game-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=4242)
+    parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--ticks", type=int, default=240, choices=range(30, 100001), metavar="30..100000")
+    parser.add_argument("--chunks", type=int, default=100, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--sample-ticks", type=int, default=120, choices=range(1, 100001), metavar="1..100000")
+    parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
+    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    try:
+        asyncio.run(execute(args))
+        print(f"battle: OK; journal: {args.output}")
+        return 0
+    except (MCPError, VisibilityError, JournalError, BattleError, OSError, ValueError, KeyError) as error:
+        print(f"battle: failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

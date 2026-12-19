@@ -52,6 +52,23 @@ class PolicyTests(unittest.TestCase):
     def policy(self, config=None):
         return BaselinePolicy(catalog(), map_info(), config)
 
+    def test_metal_grid_cells_are_converted_to_world_coordinates(self):
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 4, "z": 6, "amount": 10}]}
+        policy = BaselinePolicy(catalog(), data)
+        self.assertEqual(policy.metal, [(288, 416)])
+
+    def test_factory_site_avoids_existing_building(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy._ensure_roles([commander])
+        from autonomind.policy import BuildTask
+        task = BuildTask("factory", "factory", "ARMLAB", 0)
+        occupied = unit(10, "ARMSOLAR", (250, 100))
+        point = policy._choose_point(task, commander, [commander, occupied])
+        self.assertIsNotNone(point)
+        self.assertGreater(policy._distance(point, (250, 100)), 160 ** 2)
+
     def test_build_sequence_and_progress(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
