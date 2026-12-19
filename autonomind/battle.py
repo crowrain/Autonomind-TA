@@ -102,6 +102,7 @@ class FirstBattlePolicy:
         self.assigned_units: tuple[int, ...] = ()
         self.observed_targets: set[int] = set()
         self.attack_orders = 0
+        self.combat_retry_after = 0
         self.waves_ordered = 0
         self.phase = "prepare"
         self.group_size = 3
@@ -298,6 +299,9 @@ class FirstBattlePolicy:
         enemies = [u for u in units if u.get("owner") != player and type(u.get("id")) is int
                    and type(u.get("health")) is int and u["health"] > 0]
         self.observed_targets.update(u["id"] for u in enemies)
+        if tick < self.combat_retry_after:
+            self.phase = "wait_for_combat_retry"
+            return self.phase, None, None
         if self.current_target is not None:
             if any(unit["id"] == self.current_target for unit in enemies):
                 self.last_seen_tick = tick
@@ -518,6 +522,16 @@ async def execute(args: argparse.Namespace) -> None:
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
                     elif (isinstance(order, MCPToolError) and phase in ("build_armsolar", "build_armmex", "build_armap")
                           and policy.retry_opening_site(phase.removeprefix("build_").upper())):
+                        journal.append("order_rejected", {"tick": observation["tick"], "error": str(order),
+                                                          "phase": phase})
+                    elif (isinstance(order, MCPToolError) and command["kind"] in ("attack", "move")
+                          and "the order was refused" in str(order)):
+                        if command["kind"] == "attack":
+                            policy.attack_orders -= 1
+                        policy.current_target = None
+                        policy.last_seen_tick = None
+                        policy.assigned_units = ()
+                        policy.combat_retry_after = observation["tick"] + 600
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order),
                                                           "phase": phase})
                     elif isinstance(order, BaseException):
