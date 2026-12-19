@@ -66,6 +66,14 @@ class FirstBattlePolicy:
     """Fixed ARM air strategy; only current player-view enemies can be targeted."""
 
     buildings = (("ARMSOLAR", 150, 0), ("ARMMEX", 0, 160), ("ARMAP", 250, 200))
+    opening_offsets = {
+        "ARMSOLAR": ((150, 0), (-150, 0), (0, 150), (0, -150),
+                     (150, 150), (-150, 150), (150, -150), (-150, -150),
+                     (250, 0), (-250, 0), (0, 250), (0, -250)),
+        "ARMAP": ((250, 200), (-250, 200), (250, -200), (-250, -200),
+                  (0, 250), (250, 0), (-250, 0), (0, -250),
+                  (350, 0), (-350, 0), (0, 350), (0, -350)),
+    }
 
     def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False,
                  metal_map: dict[str, Any] | None = None):
@@ -87,6 +95,7 @@ class FirstBattlePolicy:
                             max(0, min(height - 1, height - z - 300))]
         self.index = 0
         self.pending_tick: int | None = None
+        self.opening_site_index = {"ARMSOLAR": 0, "ARMAP": 0}
         self.launched = False
         self.current_target: int | None = None
         self.last_seen_tick: int | None = None
@@ -117,6 +126,16 @@ class FirstBattlePolicy:
             return True
         return False
 
+    def retry_opening_site(self, typ: str) -> bool:
+        if typ == "ARMMEX":
+            return self.retry_metal_site()
+        offsets = self.opening_offsets.get(typ, ())
+        if self.opening_site_index.get(typ, len(offsets)) + 1 < len(offsets):
+            self.opening_site_index[typ] += 1
+            self.pending_tick = None
+            return True
+        return False
+
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
         tick, player = observation["tick"], observation["player"]
         units = observation["units"]
@@ -134,12 +153,32 @@ class FirstBattlePolicy:
                 continue
             if self.pending_tick is None:
                 self.pending_tick = tick
-                point = self.metal_site()["point"] if typ == "ARMMEX" else [self.origin[0] + dx, self.origin[1] + dz]
+                if typ == "ARMMEX":
+                    point = self.metal_site()["point"]
+                else:
+                    offsets = self.opening_offsets[typ]
+                    while True:
+                        dx, dz = offsets[self.opening_site_index[typ]]
+                        point = [self.origin[0] + dx, self.origin[1] + dz]
+                        blocked = any(u.get("id") != self.commander_id and isinstance(u.get("position"), list)
+                                      and len(u["position"]) == 3
+                                      and type(u["position"][0]) is int and type(u["position"][2]) is int
+                                      and (u["position"][0] - point[0]) ** 2 + (u["position"][2] - point[1]) ** 2 < 128 ** 2
+                                      for u in own)
+                        if 32 <= point[0] < self.width - 32 and 32 <= point[1] < self.height - 32 and not blocked:
+                            break
+                        if not self.retry_opening_site(typ):
+                            return self.phase, None, f"construction_no_site:{typ}"
+                        self.pending_tick = tick
                 return self.phase, {"units": [self.commander_id], "kind": "build", "type": typ,
                                     "point": point}, None
+            unfinished = any(u.get("type") == typ and u.get("build") != 100 for u in own)
+            if tick - self.pending_tick >= 600 and commander.get("order") == "Standby" and not unfinished:
+                if self.retry_opening_site(typ):
+                    return self.phase, None, None
+                return self.phase, None, f"construction_no_site:{typ}"
             if tick - self.pending_tick >= 6000:
-                unfinished_mex = any(u.get("type") == "ARMMEX" and u.get("build") != 100 for u in own)
-                if typ == "ARMMEX" and not unfinished_mex and self.retry_metal_site():
+                if not unfinished and self.retry_opening_site(typ):
                     return self.phase, None, None
                 return self.phase, None, f"construction_timeout:{typ}"
             return self.phase, None, None
@@ -467,9 +506,10 @@ async def execute(args: argparse.Namespace) -> None:
                         policy.extra_solar_pending = None
                         policy.extra_solar_failed = True
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
-                    elif isinstance(order, MCPToolError) and phase == "build_armmex" and policy.retry_metal_site():
+                    elif (isinstance(order, MCPToolError) and phase in ("build_armsolar", "build_armmex", "build_armap")
+                          and policy.retry_opening_site(phase.removeprefix("build_").upper())):
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order),
-                                                          "next_metal_site": policy.metal_site()})
+                                                          "phase": phase})
                     elif isinstance(order, BaseException):
                         raise order
                     else:

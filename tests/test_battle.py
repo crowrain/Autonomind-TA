@@ -40,9 +40,26 @@ class FirstBattleTests(unittest.TestCase):
 
     def test_commander_loss_and_timeout(self):
         self.decide(0)
+        self.own.append(unit(10, "ARMSOLAR", build=20))
         self.assertEqual(self.decide(6000)[2], "construction_timeout:ARMSOLAR")
         self.own.clear()
         self.assertEqual(self.decide(6001)[2], "commander_lost")
+
+    def test_idle_commander_retries_opening_construction_at_another_site(self):
+        self.commander["order"] = "Standby"
+        first = self.decide(0)[1]["point"]
+        self.assertIsNone(self.decide(600)[1])
+        second = self.decide(720)[1]["point"]
+        self.assertNotEqual(first, second)
+        self.own.append(unit(10, "ARMSOLAR", build=20))
+        self.assertIsNone(self.decide(1320)[1])
+        self.assertEqual(self.policy.opening_site_index["ARMSOLAR"], 1)
+
+    def test_opening_site_retries_are_bounded(self):
+        self.commander["order"] = "Standby"
+        self.policy.opening_site_index["ARMSOLAR"] = len(self.policy.opening_offsets["ARMSOLAR"]) - 1
+        self.decide(0)
+        self.assertEqual(self.decide(600)[2], "construction_no_site:ARMSOLAR")
 
     def test_aircraft_loss_starts_a_new_wave(self):
         self.launch()
