@@ -29,7 +29,7 @@ class FirstBattlePolicy:
 
     buildings = (("ARMSOLAR", 150, 0), ("ARMMEX", 0, 160), ("ARMAP", 250, 200))
 
-    def __init__(self, commander: dict[str, Any], width: int, height: int):
+    def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False):
         if commander.get("type") != "ARMCOM" or not isinstance(commander.get("position"), list):
             raise BattleError("First battle requires the ARM commander")
         if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
@@ -58,6 +58,8 @@ class FirstBattlePolicy:
         self.energy_target = 1
         self.extra_solar_pending: dict[str, Any] | None = None
         self.extra_solar_failed = False
+        self.coordinate_economy = coordinate_economy
+        self.wave_started = False
         self.width, self.height = width, height
 
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
@@ -91,13 +93,23 @@ class FirstBattlePolicy:
                 self.extra_solar_pending = None
                 self.extra_solar_failed = True
         pos = commander.get("position")
+        factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
+        aircraft_in_progress = any(u.get("type") == "ARMTHUND" and type(u.get("build")) in (int, float)
+                                   and u["build"] < 100 for u in own)
+        factory_busy = factory is not None and factory.get("order") == "BuildingBuild"
+        energy = observation.get("economy", {}).get("energy", {})
+        amount, storage = energy.get("amount"), energy.get("storage")
+        critical_energy = (type(amount) in (int, float) and type(storage) in (int, float)
+                           and storage > 0 and amount / storage <= 0.1)
         nearby_enemy = (isinstance(pos, list) and len(pos) == 3 and any(
             u.get("owner") != player and isinstance(u.get("position"), list) and len(u["position"]) == 3
             and all(type(v) is int for v in (pos[0], pos[2], u["position"][0], u["position"][2]))
             and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 360 ** 2
             for u in units))
         if (self.energy_target > solar_count and not self.extra_solar_pending and not self.extra_solar_failed
-                and commander.get("order") == "Standby" and not nearby_enemy):
+                and commander.get("order") == "Standby" and not nearby_enemy
+                and (not self.coordinate_economy or critical_energy
+                     or not (aircraft_in_progress or factory_busy))):
             for dx, dz in ((-200, 0), (0, -200), (350, -200), (-200, 350), (500, 0), (0, 500)):
                 x, z = self.origin[0] + dx, self.origin[1] + dz
                 if not (0 <= x < self.width and 0 <= z < self.height):
@@ -113,9 +125,40 @@ class FirstBattlePolicy:
             self.extra_solar_failed = True
         aircraft = sorted((u for u in own if u.get("type") == "ARMTHUND" and u.get("build") == 100),
                           key=lambda u: u["id"])
+        if self.coordinate_economy and self.launched and not aircraft:
+            if factory is None:
+                self.phase = "factory_lost"
+                return self.phase, None, "factory_lost"
+            self.launched = False
+            self.pending_tick = None
+            self.wave_started = False
+            self.current_target = None
+            self.last_seen_tick = None
+            self.assigned_units = ()
         if not self.launched:
             self.phase = "produce_aircraft"
             if len(aircraft) < self.group_size:
+                if self.coordinate_economy:
+                    if factory is None:
+                        return self.phase, None, "factory_lost"
+                    if self.extra_solar_pending:
+                        self.pending_tick = None
+                        self.phase = "wait_for_energy_construction"
+                        return self.phase, None, None
+                    if aircraft_in_progress or factory_busy:
+                        if self.pending_tick is None:
+                            self.pending_tick = tick
+                        elif tick - self.pending_tick >= 18000:
+                            return self.phase, None, "production_timeout"
+                        return self.phase, None, None
+                    if factory.get("order") != "Standby":
+                        return self.phase, None, None
+                    self.pending_tick = tick
+                    if not self.wave_started:
+                        self.waves_ordered += 1
+                        self.wave_started = True
+                    return self.phase, {"units": [factory["id"]], "kind": "factory",
+                                        "type": "ARMTHUND", "count": 1}, None
                 if self.pending_tick is None:
                     factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
                     if factory is None:
@@ -263,7 +306,8 @@ async def execute(args: argparse.Namespace) -> None:
             commanders = [u for u in observation["units"] if u.get("owner") == player and u.get("type") == "ARMCOM"]
             if len(commanders) != 1:
                 raise BattleError("Expected one local ARM commander")
-            policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"))
+            policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"),
+                                       coordinate_economy=bool(profile))
             cursor, events = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:

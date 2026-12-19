@@ -95,6 +95,40 @@ class FirstBattleTests(unittest.TestCase):
         self.assertFalse(step_reports_game_over({"events": []}))
         self.assertFalse(step_reports_game_over({"events": None}))
 
+    def test_coordinated_production_waits_for_existing_aircraft_then_solar(self):
+        self.commander['order'] = 'Standby'
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, coordinate_economy=True)
+        self.policy.index = 3
+        self.own += [unit(10, 'ARMSOLAR'), unit(12, 'ARMAP', order='Standby')]
+        phase, command, _ = self.decide(0)
+        self.assertEqual((phase, command['kind'], command['count']), ('produce_aircraft', 'factory', 1))
+        self.policy.energy_target = 2
+        self.own[-1]['order'] = 'BuildingBuild'
+        self.own.append(unit(20, 'ARMTHUND', build=50))
+        self.assertIsNone(self.decide(120)[1])
+        self.own[-1]['build'] = 100
+        self.own[-2]['order'] = 'Standby'
+        phase, command, _ = self.decide(240)
+        self.assertEqual((phase, command['type']), ('build_extra_solar', 'ARMSOLAR'))
+        phase, command, _ = self.decide(360)
+        self.assertEqual((phase, command), ('wait_for_energy_construction', None))
+        self.own.append(unit(40, 'ARMSOLAR'))
+        phase, command, _ = self.decide(480)
+        self.assertEqual((phase, command['kind'], command['count']), ('produce_aircraft', 'factory', 1))
+        self.assertEqual(self.policy.waves_ordered, 1)
+
+    def test_critical_energy_does_not_wait_for_aircraft(self):
+        self.commander['order'] = 'Standby'
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, coordinate_economy=True)
+        self.policy.index = 3
+        self.policy.energy_target = 2
+        self.own += [unit(10, 'ARMSOLAR'), unit(12, 'ARMAP', order='BuildingBuild'),
+                     unit(20, 'ARMTHUND', build=50)]
+        obs = {'tick': 120, 'player': 0, 'units': self.own,
+               'economy': {'energy': {'amount': 10, 'storage': 1100}}}
+        phase, command, _ = self.policy.decide(obs)
+        self.assertEqual((phase, command['type']), ('build_extra_solar', 'ARMSOLAR'))
+
     def test_catalog_validation(self):
         commander = {"types": [{"type": "ARMCOM", "builds": ["ARMSOLAR", "ARMMEX", "ARMAP"]}]}
         factory = {"types": [{"type": "ARMAP", "builds": ["ARMTHUND"]}]}

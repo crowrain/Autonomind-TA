@@ -83,7 +83,9 @@ class LLMTests(unittest.TestCase):
         result = battle_context(state, Policy(), {'ARMCOM': ['ARMAP'], 'ARMAP': ['ARMTHUND']},
                                 previous, {'kind': 'factory', 'applied_tick': 120, 'type': 'ARMTHUND'})
         self.assertEqual(result['economy_indicators']['metal'],
-                         {'storage_fraction': 0.1, 'change_since_previous': -15})
+                         {'amount': 10, 'storage_fraction': 0.1, 'income_per_second': 2,
+                          'expense_per_second': 4, 'net_per_second': -2, 'change_since_previous': -15,
+                          'observed_change_per_second': -0.25, 'observation_interval_seconds': 60.0})
         self.assertEqual(result['previous_economy_tick'], 0)
         self.assertEqual(result['own_builders_and_factories']['ARMCOM']['orders'], {'Standby': 1})
         self.assertEqual(result['own_builders_and_factories']['ARMAP']['build_options'], ['ARMTHUND'])

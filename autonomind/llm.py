@@ -192,6 +192,7 @@ def battle_context(observation: dict[str, Any], policy: Any,
             "economy_guidance": {
                 "interpretation": "Income and expense are current rates per second; observed change is the stock delta divided by elapsed game seconds. Use both because spending during the interval can differ from current rates.",
                 "decision": "Choose the solar target by balancing energy risk against metal reserve and flow, construction opportunity cost, and current build progress. Avoid requesting another solar collector automatically when metal is scarce or falling; increase power when the observed energy deficit or falling reserve threatens construction or metal extraction and the metal cost is supportable.",
+                "production_coordination": "Aircraft are ordered one at a time. When extra solar power is requested, noncritical construction waits for the current aircraft to finish; the next aircraft waits for solar completion. At or below 10% energy storage, solar construction starts immediately even if an aircraft is being built.",
                 "critical_energy_guard": "If energy storage is at or below 10%, and both net energy flow and observed stock trend are negative, the executor will raise energy_target to at least 2 solar collectors. This safety floor takes priority because energy shortage can stop construction and metal extraction."
             },
             "own_builders_and_factories": roles, "last_applied_order": last_order,
