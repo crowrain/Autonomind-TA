@@ -25,9 +25,24 @@ let lastRunList = 0;
 let knownActiveId = '';
 let llmProfile = null;
 let llmBusy = false;
+let llmCheckRevision = 0;
 let mapsLoaded = false, mapsLoading = false;
 let terrain = null, terrainPicture = null, selectedMapName = null;
 let mapZoom = 1, mapX = 0, mapY = 0, drag = null;
+function statusBadge(id, label, status) {
+  text(id, label);
+  el(id).classList.toggle('is-ok', status === 'ok');
+  el(id).classList.toggle('is-error', status === 'error');
+}
+function resetLlmCheck() {
+  llmCheckRevision++;
+  statusBadge('llm-badge', 'LLM: не проверена', 'unknown');
+}
+function setApiConnection(value, known = true) {
+  if (connected && !value) resetLlmCheck();
+  connected = value;
+  statusBadge('connection', value ? 'API: подключён' : 'API: нет подключения', value ? 'ok' : known ? 'error' : 'unknown');
+}
 function applyMapTransform() {
   const wrap = el('map-wrap');
   mapX = Math.max(-wrap.clientWidth * (mapZoom - 1) / 2, Math.min(wrap.clientWidth * (mapZoom - 1) / 2, mapX));
@@ -273,7 +288,6 @@ function render(result) {
   text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${terminal && outcomes[terminal.outcome] ? ` · ${outcomes[terminal.outcome]}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные станции ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
-  text('connection', connected ? 'API: подключён' : 'API: нет подключения');
   text('sequence', frame ? number(frame.seq) : (run ? number(run.last_sequence) : '—'));
   text('tick', observation ? number(observation.tick) : '—');
   text('map-tick', `ТИК: ${observation ? number(observation.tick) : '—'}`);
@@ -303,7 +317,7 @@ async function refresh() {
   if (!token || polling) return;
   polling = true;
   try {
-    const state = await request('/api/v1/status'); connected = true;
+    const state = await request('/api/v1/status'); setApiConnection(true);
     if (!mapsLoaded && !mapsLoading) loadMaps(false);
     if (!llmProfile) { try { applyProfile(await request('/api/v1/llm/profile')); } catch (error) { text('llm-message', `Профиль недоступен: ${error.message}`); } }
     const activeId = (state.run && state.run.request_id) || '';
@@ -316,12 +330,13 @@ async function refresh() {
     } catch (error) { notice(`История недоступна: ${error.message}`, true); }
     render(state);
   }
-  catch (error) { connected = false; text('connection', 'API: нет подключения'); notice(`Нет связи с API: ${error.message}. Последний снимок может устареть.`, true); buttons(); }
+  catch (error) { setApiConnection(false); notice(`Нет связи с API: ${error.message}. Последний снимок может устареть.`, true); buttons(); }
   finally { polling = false; }
 }
 el('token-form').addEventListener('submit', event => {
   event.preventDefault(); token = el('token').value.trim();
   if (!token) return;
+  setApiConnection(false, false); resetLlmCheck();
   sessionStorage.setItem('autonomind-token', token); llmProfile = null; mapsLoaded = false; el('token').value = ''; refresh();
 });
 async function loadMaps(force) {
@@ -376,17 +391,19 @@ function profileFromForm() {
 }
 async function llmOperation(kind) {
   if (!connected || llmBusy) return;
+  if (kind === 'probe') resetLlmCheck();
+  const revision = llmCheckRevision;
   llmBusy = true; text('llm-message', kind === 'probe' ? 'Проверка модели: загрузка может занять время…' : 'Поиск моделей…');
   try {
     const profile = profileFromForm();
     const result = await request(`/api/v1/llm/${kind}`, 'POST', profile);
     if (kind === 'models') { selectModels(result.models || [], profile.model); text('llm-message', `Найдено моделей: ${(result.models || []).length}. Выберите модель и сохраните профиль.`); }
-    else { text('llm-message', `Модель ответила корректным планом за ${number(result.metrics.latency_ms)} мс. Сохраните профиль.`); text('llm-badge', 'LLM: проверена'); }
-  } catch (error) { text('llm-message', `Ошибка: ${error.message}`); text('llm-badge', 'LLM: ошибка проверки'); }
+    else if (connected && revision === llmCheckRevision) { text('llm-message', `Модель ответила корректным планом за ${number(result.metrics.latency_ms)} мс. Сохраните профиль.`); statusBadge('llm-badge', 'LLM: проверена', 'ok'); }
+  } catch (error) { if (revision === llmCheckRevision) { text('llm-message', `Ошибка: ${error.message}`); statusBadge('llm-badge', 'LLM: ошибка проверки', 'error'); } }
   finally { llmBusy = false; }
 }
 for (const id of ['llm-url', 'llm-model', 'llm-timeout', 'llm-interval', 'llm-valid']) {
-  el(id).addEventListener('change', () => { text('llm-badge', 'LLM: не проверена'); text('llm-message', 'Настройки изменены; проверьте модель и сохраните профиль.'); });
+  el(id).addEventListener(id === 'llm-model' ? 'change' : 'input', () => { resetLlmCheck(); text('llm-message', 'Настройки изменены; проверьте модель и сохраните профиль.'); });
 }
 el('llm-models').addEventListener('click', () => llmOperation('models'));
 el('llm-probe').addEventListener('click', () => llmOperation('probe'));
