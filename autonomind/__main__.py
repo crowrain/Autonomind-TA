@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .mcp import MCPError, OAClient
+from .mcp import MCPError, MCPToolError, OAClient
 
 REQUIRED = {"game.info", "game.status", "ui.wait", "ui.click", "ui.tree", "units.list",
             "units.types", "orders.issue", "clock.step", "map.visibility"}
@@ -40,6 +40,61 @@ def visible_controls(nodes: list[dict[str, Any]]) -> dict[str, str]:
     return result
 
 
+def visible_node(nodes: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    for node in nodes:
+        if node.get("visible") and node.get("name") == name:
+            return node
+        found = visible_node(node.get("children", []), name)
+        if found is not None:
+            return found
+    return None
+
+
+async def select_skirmish_map(client: OAClient, expected_map: str) -> None:
+    """Select an off-page map even when OA exposes no list scroll controls."""
+    try:
+        await client.tool("ui.select", {"list": "MAPNAMES", "item": expected_map})
+        return
+    except MCPToolError as error:
+        if "the row is off the page" not in str(error) and "the row did not come onto the page" not in str(error):
+            raise
+
+    async def listing() -> dict[str, Any]:
+        tree = await client.tool("ui.tree")
+        node = visible_node(tree.get("roots", []), "MAPNAMES")
+        if node is None or not isinstance(node.get("items"), list):
+            raise MCPError("Map list is unavailable")
+        return node
+
+    node = await listing()
+    items = node["items"]
+    if expected_map not in items:
+        raise MCPError(f"Map {expected_map!r} is not in the map list")
+    target = items.index(expected_map)
+    first = node.get("first_visible")
+    if type(first) is not int or not 0 <= first < len(items):
+        raise MCPError("Map list has no visible row")
+    # Selecting a visible row focuses the list, so keyboard navigation works.
+    await client.tool("ui.select", {"list": "MAPNAMES", "row": first})
+    previous = None
+    for _ in range(min(len(items) + 1, 512)):
+        node = await listing()
+        if node["items"] != items:
+            raise MCPError("Map list changed during selection")
+        current = node.get("selected")
+        if type(current) is not int or not 0 <= current < len(items):
+            raise MCPError("Map list selection is unavailable")
+        if current == target:
+            await client.tool("ui.select", {"list": "MAPNAMES", "item": expected_map})
+            return
+        if current == previous:
+            raise MCPError("Map list did not move during keyboard navigation")
+        previous = current
+        await client.tool("ui.key", {"chord": "Down" if target > current else "Up",
+                                     "repeat": min(30, abs(target - current))})
+    raise MCPError("Map selection exceeded the navigation limit")
+
+
 async def start_skirmish(client: OAClient, expected_map: str, *, select_map: bool = False) -> dict[str, str]:
     for name, args in [
         ("ui.wait", {"screen": "main_menu", "timeout_ms": 20000}),
@@ -56,7 +111,7 @@ async def start_skirmish(client: OAClient, expected_map: str, *, select_map: boo
         selected = await client.tool("ui.wait", {"screen": "map_selection", "timeout_ms": 20000})
         if not selected.get("ok"):
             raise MCPError("Map selection screen did not appear")
-        await client.tool("ui.select", {"list": "MAPNAMES", "item": expected_map})
+        await select_skirmish_map(client, expected_map)
         await client.tool("ui.click", {"name": "LOAD", "expect_screen": "map_selection"})
         returned = await client.tool("ui.wait", {"screen": "skirmish", "timeout_ms": 20000})
         if not returned.get("ok"):
