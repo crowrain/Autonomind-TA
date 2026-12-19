@@ -223,11 +223,14 @@ function render(result) {
   else if (running && pendingControl) controlLabel = 'Ожидание подтверждения запроса';
   if (running && controlState && typeof controlState.tick === 'number') controlLabel += ` · тик ${number(controlState.tick)}`;
   text('control-state', controlLabel);
-  const llm = run && run.parameters && run.parameters.scenario === 'llm-baseline' ? run.llm_decision : null;
+  const llm = run && run.parameters && ['llm-baseline', 'llm-air-battle'].includes(run.parameters.scenario) ? run.llm_decision : null;
   const llmStates = {accepted: 'План принят', retained: 'Сохранён прежний план', fallback: 'Резервные правила'};
-  const llmText = llm ? `${llmStates[llm.status] || llm.status} · тик ${number(llm.tick)}${llm.plan ? ` · группа ${llm.plan.attack_group}, очередь ${llm.plan.factory_queue}, строители ${llm.plan.max_builders}, новая разведка/атака ${llm.plan.risk ? 'да' : 'нет'}` : ''}${llm.metrics && Number.isFinite(llm.metrics.latency_ms) ? ` · ${number(llm.metrics.latency_ms)} мс` : ''}${llm.error ? ` · ${llm.error}` : ''}` : 'Нет решения LLM для текущего матча';
+  const planSummary = llm && llm.plan ? (llm.plan.factory_queue === undefined
+    ? ` · волна ${llm.plan.attack_group}, разведка/атака ${llm.plan.risk ? 'разрешены' : 'запрещены'}`
+    : ` · группа ${llm.plan.attack_group}, очередь ${llm.plan.factory_queue}, строители ${llm.plan.max_builders}, новая разведка/атака ${llm.plan.risk ? 'да' : 'нет'}`) : '';
+  const llmText = llm ? `${llmStates[llm.status] || llm.status} · тик ${number(llm.tick)}${planSummary}${llm.metrics && Number.isFinite(llm.metrics.latency_ms) ? ` · ${number(llm.metrics.latency_ms)} мс` : ''}${llm.error ? ` · ${llm.error}` : ''}` : 'Нет решения LLM для текущего матча';
   text('llm-plan', llmText); text('llm-decision', llm ? (llmStates[llm.status] || llm.status) : '—');
-  const battle = run && run.parameters && run.parameters.scenario === 'first-battle' ? run : null;
+  const battle = run && run.parameters && ['first-battle', 'llm-air-battle'].includes(run.parameters.scenario) ? run : null;
   const battlePhases = {prepare: 'Подготовка', build_armsolar: 'Строительство электростанции', build_armmex: 'Добыча металла', build_armap: 'Строительство авиазавода', produce_aircraft: 'Производство авиации', scout: 'Разведка', engage: 'Атака', engage_last_order: 'Выполняется последний приказ', aircraft_lost: 'Авиация потеряна', commander_lost: 'Командир потерян'};
   const reasons = {tick_limit: 'достигнут лимит тиков', aircraft_lost: 'авиация потеряна', commander_lost: 'командир потерян', factory_lost: 'завод потерян', production_timeout: 'превышено время производства', game_over: 'игра завершена'};
   const decision = battle && battle.battle_decision;
@@ -287,7 +290,7 @@ el('token-form').addEventListener('submit', event => {
 });
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
-  const battle = scenario === 'first-battle';
+  const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
   el('ticks').value = battle ? 480 : 120;
   el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
   el('sample-ticks').value = battle ? 120 : 30;

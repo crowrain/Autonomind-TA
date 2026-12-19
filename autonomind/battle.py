@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
 from .experiment import observe, read_events
 from .journal import Journal, JournalError
+from .llm import LLMError, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, OAClient
 from .visibility import VisibilityError
 
@@ -50,6 +52,8 @@ class FirstBattlePolicy:
         self.attack_orders = 0
         self.waves_ordered = 0
         self.phase = "prepare"
+        self.group_size = 3
+        self.allow_risky_actions = True
 
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
         tick, player = observation["tick"], observation["player"]
@@ -85,7 +89,7 @@ class FirstBattlePolicy:
                     self.pending_tick = tick
                     self.waves_ordered += 1
                     return self.phase, {"units": [factory["id"]], "kind": "factory",
-                                        "type": "ARMTHUND", "count": 3}, None
+                                    "type": "ARMTHUND", "count": self.group_size}, None
                 if tick - self.pending_tick >= 18000:
                     return self.phase, None, "production_timeout"
                 return self.phase, None, None
@@ -104,7 +108,7 @@ class FirstBattlePolicy:
             self.assigned_units = ()
             self.waves_ordered += 1
             return self.phase, {"units": [factory["id"]], "kind": "factory",
-                                "type": "ARMTHUND", "count": 3}, None
+                                "type": "ARMTHUND", "count": self.group_size}, None
         unit_ids = tuple(u["id"] for u in aircraft[:64])
         enemies = [u for u in units if u.get("owner") != player and type(u.get("id")) is int
                    and type(u.get("health")) is int and u["health"] > 0]
@@ -119,7 +123,7 @@ class FirstBattlePolicy:
                 return self.phase, None, None
             self.current_target = None
             self.assigned_units = ()
-        if enemies:
+        if enemies and self.allow_risky_actions:
             target = min(enemies, key=lambda u: (0 if u.get("type") == "CORCOM" else 1, u["id"]))
             self.phase = "engage"
             self.current_target = target["id"]
@@ -128,6 +132,8 @@ class FirstBattlePolicy:
             self.attack_orders += 1
             return self.phase, {"units": list(unit_ids), "kind": "attack", "target": target["id"]}, None
         self.phase = "scout"
+        if not self.allow_risky_actions:
+            return self.phase, None, None
         if unit_ids != self.assigned_units:
             self.assigned_units = unit_ids
             return self.phase, {"units": list(unit_ids), "kind": "move", "point": self.destination}, None
@@ -160,15 +166,18 @@ async def execute(args: argparse.Namespace) -> None:
     journal = Journal(args.output)
     gate: StepGate | None = None
     try:
+        profile = validate_profile(json.loads(args.llm_profile.read_text(encoding="utf-8"))) if args.llm_profile else None
         if args.control_prefix is not None:
             gate = StepGate(args.control_prefix)
         if args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
             raise BattleError("Scenario exceeds the limit of 5000 observation steps")
-        config = {"format": 4, "scenario": "first-battle", "seed": args.seed,
+        config = {"format": 4, "scenario": "llm-air-battle" if profile else "first-battle", "seed": args.seed,
                   "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
+        if profile:
+            config["llm"] = profile
         journal.append("run_started", config)
         async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
             required = {"game.status", "units.list", "units.types", "map.info", "map.visibility",
@@ -196,6 +205,8 @@ async def execute(args: argparse.Namespace) -> None:
                 journal.append("event", event)
             end_tick = observation["tick"] + args.ticks * args.chunks
             previous_phase = None
+            next_plan_tick = observation["tick"]
+            plan_valid_until = -1
             reason = "tick_limit"
             final_tick = observation["tick"]
             final_outcome = None
@@ -209,6 +220,30 @@ async def execute(args: argparse.Namespace) -> None:
                     await asyncio.sleep(args.pace_ms / 1000)
                     if gate:
                         await gate.checkpoint(observation["tick"])
+                if profile and observation["tick"] >= next_plan_tick:
+                    next_plan_tick = observation["tick"] + profile["interval_ticks"]
+                    try:
+                        proposed, metrics = battle_plan(profile, battle_context(observation, policy))
+                        policy.group_size = proposed["attack_group"]
+                        policy.allow_risky_actions = proposed["risk"]
+                        plan_valid_until = observation["tick"] + profile["valid_ticks"]
+                        journal.append("llm_decision", {"tick": observation["tick"], "status": "accepted",
+                                     "plan": proposed, "valid_until": plan_valid_until, "metrics": metrics})
+                    except LLMError as error:
+                        status = "retained" if observation["tick"] < plan_valid_until else "fallback"
+                        if status == "fallback":
+                            policy.group_size = 3
+                            policy.allow_risky_actions = True
+                        journal.append("llm_decision", {"tick": observation["tick"], "status": status,
+                                     "error": str(error), "valid_until": plan_valid_until})
+                        if status == "fallback":
+                            plan_valid_until = -1
+                if profile and plan_valid_until >= 0 and observation["tick"] >= plan_valid_until:
+                    policy.group_size = 3
+                    policy.allow_risky_actions = True
+                    plan_valid_until = -1
+                    journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback",
+                                 "error": "plan_expired"})
                 phase, command, terminal = policy.decide(observation)
                 if phase != previous_phase or command is not None:
                     journal.append("battle_decision", {"tick": observation["tick"], "phase": phase,
@@ -295,6 +330,7 @@ def main() -> int:
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--llm-profile", type=Path)
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")

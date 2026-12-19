@@ -46,7 +46,7 @@ def run_parameters(data: Any) -> dict[str, Any]:
             or not 0 <= seed <= 2_147_483_647 or not 30 <= ticks <= 100_000
             or not 1 <= chunks <= 100):
         raise CenterError("Invalid seed, ticks or chunks")
-    if data["scenario"] not in ("default", "commander-moves", "baseline", "first-battle", "llm-baseline"):
+    if data["scenario"] not in ("default", "commander-moves", "baseline", "first-battle", "llm-baseline", "llm-air-battle"):
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
@@ -183,7 +183,7 @@ class Center:
             llm_snapshot = prefix.with_suffix(".llm.json")
             if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path, llm_snapshot)):
                 raise CenterError("A run with this request_id already exists on disk")
-            module = (["autonomind.battle"] if params["scenario"] == "first-battle" else
+            module = (["autonomind.battle"] if params["scenario"] in ("first-battle", "llm-air-battle") else
                       ["autonomind.baseline", "record"] if params["scenario"] in ("baseline", "llm-baseline") else
                       ["autonomind.experiment", "record"])
             command = [sys.executable, "-m", *module,
@@ -195,7 +195,7 @@ class Center:
                 command.extend(("--sample-ticks", str(params["sample_ticks"])))
             if params["pace_ms"]:
                 command.extend(("--pace-ms", str(params["pace_ms"])))
-            if params["scenario"] == "llm-baseline":
+            if params["scenario"] in ("llm-baseline", "llm-air-battle"):
                 profile = self.llm_profile()
                 descriptor = os.open(llm_snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(descriptor, "w", encoding="utf-8") as target:
