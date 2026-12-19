@@ -109,6 +109,8 @@ class FirstBattlePolicy:
         self.energy_target = 1
         self.extra_solar_pending: dict[str, Any] | None = None
         self.extra_solar_failed = False
+        self.extra_solar_bad_sites: set[tuple[int, int]] = set()
+        self.last_solar_count: int | None = None
         self.coordinate_economy = coordinate_economy
         self.wave_started = False
         self.width, self.height = width, height
@@ -184,12 +186,19 @@ class FirstBattlePolicy:
             return self.phase, None, None
         # Additional economy never interrupts the opening or an existing commander order.
         solar_count = sum(u.get("type") == "ARMSOLAR" and u.get("build") == 100 for u in own)
+        if self.last_solar_count is not None and solar_count < self.last_solar_count:
+            self.extra_solar_bad_sites.clear()
+            self.extra_solar_failed = False
+        self.last_solar_count = solar_count
         if self.extra_solar_pending:
             if solar_count > self.extra_solar_pending["completed_before"]:
                 self.extra_solar_pending = None
-            elif tick - self.extra_solar_pending["tick"] >= 6000:
+            elif (tick - self.extra_solar_pending["tick"] >= 6000 or
+                  (tick - self.extra_solar_pending["tick"] >= 600
+                   and commander.get("order") == "Standby"
+                   and not any(u.get("type") == "ARMSOLAR" and u.get("build") != 100 for u in own))):
+                self.extra_solar_bad_sites.add(tuple(self.extra_solar_pending["point"]))
                 self.extra_solar_pending = None
-                self.extra_solar_failed = True
         pos = commander.get("position")
         factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
         aircraft_in_progress = any(u.get("type") == "ARMTHUND" and type(u.get("build")) in (int, float)
@@ -206,18 +215,19 @@ class FirstBattlePolicy:
             for u in units))
         if (self.energy_target > solar_count and not self.extra_solar_pending and not self.extra_solar_failed
                 and commander.get("order") == "Standby" and not nearby_enemy
+                and not any(u.get("type") == "ARMSOLAR" and u.get("build") != 100 for u in own)
                 and (not self.coordinate_economy or critical_energy
                      or not (aircraft_in_progress or factory_busy))):
             for dx, dz in ((-200, 0), (0, -200), (350, -200), (-200, 350), (500, 0), (0, 500)):
                 x, z = self.origin[0] + dx, self.origin[1] + dz
-                if not (0 <= x < self.width and 0 <= z < self.height):
+                if not (32 <= x < self.width - 32 and 32 <= z < self.height - 32) or (x, z) in self.extra_solar_bad_sites:
                     continue
                 occupied = any(isinstance(u.get("position"), list) and len(u["position"]) == 3
                                and type(u["position"][0]) is int and type(u["position"][2]) is int
                                and (u["position"][0] - x) ** 2 + (u["position"][2] - z) ** 2 < 160 ** 2
                                for u in own if u.get("id") != self.commander_id)
                 if not occupied:
-                    self.extra_solar_pending = {"tick": tick, "completed_before": solar_count}
+                    self.extra_solar_pending = {"tick": tick, "completed_before": solar_count, "point": [x, z]}
                     return "build_extra_solar", {"units": [self.commander_id], "kind": "build",
                                                   "type": "ARMSOLAR", "point": [x, z]}, None
             self.extra_solar_failed = True
@@ -503,8 +513,8 @@ async def execute(args: argparse.Namespace) -> None:
                     if isinstance(step, BaseException):
                         raise step
                     if isinstance(order, MCPToolError) and phase == "build_extra_solar":
+                        policy.extra_solar_bad_sites.add(tuple(policy.extra_solar_pending["point"]))
                         policy.extra_solar_pending = None
-                        policy.extra_solar_failed = True
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
                     elif (isinstance(order, MCPToolError) and phase in ("build_armsolar", "build_armmex", "build_armap")
                           and policy.retry_opening_site(phase.removeprefix("build_").upper())):

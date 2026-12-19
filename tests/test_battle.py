@@ -94,17 +94,20 @@ class FirstBattleTests(unittest.TestCase):
         self.decide(700)
         self.assertIsNone(self.policy.extra_solar_pending)
 
-    def test_energy_goal_abandons_timed_out_order_and_respects_enemy(self):
+    def test_energy_goal_retries_timed_out_order_and_respects_enemy(self):
         self.commander['order'] = 'Standby'
         self.policy.index = 3
         self.policy.energy_target = 2
         self.own += [unit(10, 'ARMSOLAR'), unit(12, 'ARMAP')]
         enemy = unit(90, 'CORAK', owner=1, position=[310, 86, 1750])
         self.assertEqual(self.decide(0, enemy)[1]['kind'], 'factory')
-        self.assertEqual(self.decide(120)[1]['type'], 'ARMSOLAR')
-        self.decide(6120)
-        self.assertTrue(self.policy.extra_solar_failed)
-        self.assertIsNone(self.policy.extra_solar_pending)
+        first = self.decide(120)[1]
+        self.assertEqual(first['type'], 'ARMSOLAR')
+        retry = self.decide(6120)[1]
+        self.assertEqual(retry['type'], 'ARMSOLAR')
+        self.assertNotEqual(first['point'], retry['point'])
+        self.assertFalse(self.policy.extra_solar_failed)
+        self.assertIsNotNone(self.policy.extra_solar_pending)
 
     def test_game_over_step_event(self):
         self.assertTrue(step_reports_game_over({"events": ["game_over"]}))

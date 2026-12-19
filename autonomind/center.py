@@ -404,7 +404,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         assets = {"/": ("index.html", "text/html; charset=utf-8"),
                   "/center.css": ("center.css", "text/css; charset=utf-8"),
-                  "/center.js": ("center.js", "text/javascript; charset=utf-8")}
+                  "/center.js": ("center.js", "text/javascript; charset=utf-8"),
+                  "/unit-names.json": ("unit-names.json", "application/json; charset=utf-8")}
         if self.path in assets:
             if not self.valid_host_and_origin():
                 return

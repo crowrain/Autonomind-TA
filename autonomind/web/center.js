@@ -4,6 +4,12 @@ const el = id => document.getElementById(id);
 const text = (id, value) => { el(id).textContent = value === undefined || value === null ? '—' : String(value); };
 const number = value => typeof value === 'number' && Number.isFinite(value) ? new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1}).format(value) : '—';
 const states = {idle: 'Ожидание', running: 'Выполняется', completed: 'Завершён', failed: 'Ошибка', stopped: 'Остановлен'};
+let unitNames = {};
+function unitName(unit) {
+  if (!unit) return '—';
+  const type = typeof unit.type === 'string' ? unit.type : '';
+  return unitNames[type.toUpperCase()] || unit.name || type || 'Неизвестный юнит';
+}
 let token = sessionStorage.getItem('autonomind-token') || '';
 let pending = null;
 try { pending = JSON.parse(sessionStorage.getItem('autonomind-pending') || 'null'); } catch { sessionStorage.removeItem('autonomind-pending'); }
@@ -120,8 +126,34 @@ function renderEvents(events) {
     const row = document.createElement('div'); row.className = 'event-row';
     const tick = document.createElement('time'); tick.textContent = number(event.tick);
     const description = document.createElement('span');
-    description.textContent = `${event.event || 'Событие'}${event.unit !== undefined ? ` · юнит ${event.unit}` : ''}${event.order ? ` · ${event.order}` : ''}`;
+    // IDs may be reused after a unit dies; use the nearest recorded snapshot
+    // on the correct side of the event, never the current unit with that ID.
+    const snapshots = frames.slice(0, frameIndex + 1);
+    const afterCreation = event.event === 'unit_created';
+    const candidates = afterCreation ? snapshots : snapshots.reverse();
+    const nearby = candidates.find(frame => {
+      const tick = frame.observation && frame.observation.tick;
+      return Number.isFinite(tick) && (afterCreation ? tick >= event.tick && tick - event.tick <= 600 : tick <= event.tick && event.tick - tick <= 600);
+    });
+    const unit = nearby && (nearby.observation.units || []).find(item => item.id === event.unit && (event.owner === undefined || item.owner === event.owner));
+    description.textContent = `${event.event || 'Событие'}${event.unit !== undefined ? ` · ${unit ? unitName(unit) : 'юнит'} #${event.unit}` : ''}${event.order ? ` · ${event.order}` : ''}`;
     row.append(tick, description); list.append(row);
+  }
+}
+function renderUnitCounts(id, units) {
+  const list = el(id); list.replaceChildren();
+  if (!units || !units.length) { list.textContent = 'Нет данных'; return; }
+  const counts = new Map();
+  for (const unit of units) {
+    const key = unit.type || unit.name || '?';
+    const item = counts.get(key) || {name: unitName(unit), count: 0};
+    item.count++; counts.set(key, item);
+  }
+  for (const item of [...counts.values()].sort((a, b) => a.name.localeCompare(b.name, 'ru'))) {
+    const row = document.createElement('div');
+    const label = document.createElement('dt'); label.textContent = item.name;
+    const count = document.createElement('dd'); count.textContent = number(item.count);
+    row.append(label, count); list.append(row);
   }
 }
 function stopPlayback() {
@@ -283,9 +315,13 @@ function render(result) {
   const outcomes = {won: 'Победа', lost: 'Поражение', draw: 'Ничья'};
   const decision = battle && battle.battle_decision;
   const terminal = battle && battle.terminal_data;
+  const terminalReason = terminal && terminal.reason && (reasons[terminal.reason] ||
+    (terminal.reason.startsWith('construction_no_site:') ? `не найдено место: ${unitName({type: terminal.reason.split(':')[1]})}` :
+      terminal.reason.startsWith('construction_timeout:') ? `превышено время строительства: ${unitName({type: terminal.reason.split(':')[1]})}` : terminal.reason));
+  const resultLabel = terminal ? (outcomes[terminal.outcome] || (terminal.reason === 'tick_limit' ? 'Победитель не определён' : terminal.reason === 'game_over' ? 'Победитель неизвестен' : 'Сценарий остановлен')) : null;
   const economyTask = battle && battle.economy_task;
   const economyStates = {waiting: 'ожидание', building: 'строится', achieved: 'цель достигнута', failed: 'не выполнена'};
-  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${terminal && outcomes[terminal.outcome] ? ` · ${outcomes[terminal.outcome]}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные станции ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
+  text('battle-status', battle ? `${terminal ? `Итог: ${resultLabel}` : `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}`}${terminalReason ? ` · ${terminalReason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные коллекторы ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('sequence', frame ? number(frame.seq) : (run ? number(run.last_sequence) : '—'));
@@ -297,14 +333,15 @@ function render(result) {
   const contacts = observation && Array.isArray(observation.radar_contacts) ? observation.radar_contacts : null;
   const commander = own && own.find(unit => ['ARMCOM', 'CORCOM'].includes(unit.type));
   text('own-count', own ? number(own.length) : '—'); text('enemy-count', enemies ? number(enemies.length) : '—'); text('radar-count', contacts ? number(contacts.length) : '—');
-  text('commander-state', commander ? 'В наблюдении' : 'Нет данных'); text('commander-type', commander && commander.type);
+  text('commander-state', commander ? 'В наблюдении' : 'Нет данных'); text('commander-type', commander ? `${unitName(commander)} (${commander.side || commander.type})` : null);
   text('commander-health', commander ? number(commander.health) : '—'); text('commander-order', commander && commander.order);
   text('commander-position', commander && Array.isArray(commander.position) ? commander.position.join(', ') : '—');
   renderResource('metal', observation && observation.economy && observation.economy.metal);
   renderResource('energy', observation && observation.economy && observation.economy.energy);
   const events = run && selectedRun === activeId && observation && Array.isArray(run.events) ? run.events.filter(event => typeof event.tick === 'number' && event.tick <= observation.tick) : [];
   text('events-label', selectedRun && selectedRun !== activeId ? 'События архива пока недоступны' : 'До 50 последних событий текущего запуска');
-  text('event-count', run ? number(events.length) : '—'); renderEvents(events); drawMap(observation);
+  text('event-count', run ? number(events.length) : '—'); renderEvents(events);
+  renderUnitCounts('own-types', own); renderUnitCounts('enemy-types', enemies); drawMap(observation);
   if (!connected) notice('Нет связи с API. Последний снимок может устареть.', true);
   else if (run && run.view_error) notice(`Данные журнала недоступны: ${run.view_error}`, true);
   else if (result.state === 'failed') notice(`Ошибка запуска: ${run && run.failure ? run.failure : 'подробности в журнале запуска'}`, true);
@@ -480,7 +517,30 @@ const mapWrap = el('map-wrap');
 mapWrap.addEventListener('wheel', event => { event.preventDefault(); changeZoom(mapZoom * (event.deltaY < 0 ? 1.2 : 1 / 1.2)); }, {passive: false});
 mapWrap.addEventListener('pointerdown', event => { if (event.button !== 0 || mapZoom === 1) return; drag = {id: event.pointerId, x: event.clientX, y: event.clientY, startX: mapX, startY: mapY}; mapWrap.setPointerCapture(event.pointerId); mapWrap.classList.add('dragging'); });
 mapWrap.addEventListener('pointermove', event => { if (!drag || drag.id !== event.pointerId) return; mapX = drag.startX + event.clientX - drag.x; mapY = drag.startY + event.clientY - drag.y; applyMapTransform(); });
+mapWrap.addEventListener('pointermove', event => {
+  const canvas = el('map');
+  const observation = frames[frameIndex] ? frames[frameIndex].observation : (lastState && lastState.run && lastState.run.observation);
+  const grid = observation && observation.sight;
+  if (drag || !grid || !Number.isFinite(grid.cell) || !grid.w || !grid.h) { canvas.title = ''; return; }
+  const rect = canvas.getBoundingClientRect();
+  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  const width = canvas.width * scale, height = canvas.height * scale;
+  const left = rect.left + (rect.width - width) / 2, top = rect.top + (rect.height - height) / 2;
+  let closest = null, distance = 144;
+  for (const unit of observation.units || []) {
+    const p = unit.position;
+    if (!Array.isArray(p) || !Number.isFinite(p[0]) || !Number.isFinite(p[2])) continue;
+    const x = left + p[0] / (grid.w * grid.cell) * width, y = top + p[2] / (grid.h * grid.cell) * height;
+    const d = (event.clientX - x) ** 2 + (event.clientY - y) ** 2;
+    if (d < distance) { closest = unit; distance = d; }
+  }
+  canvas.title = closest ? `${unitName(closest)} · ${closest.owner === observation.player ? 'свой' : 'противник'} · #${closest.id}` : '';
+});
 for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) mapWrap.addEventListener(name, () => { drag = null; mapWrap.classList.remove('dragging'); });
 window.addEventListener('resize', applyMapTransform);
+fetch('/unit-names.json', {cache: 'no-store'}).then(response => {
+  if (!response.ok) throw new Error('Unit catalogue unavailable');
+  return response.json();
+}).then(names => { unitNames = names; if (lastState) render(lastState); }).catch(() => {});
 if (token) refresh();
 setInterval(refresh, 1000);
