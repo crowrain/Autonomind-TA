@@ -119,14 +119,14 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         if args.sample_ticks is not None and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
             raise ValueError("Baseline exceeds the limit of 5000 decision steps")
         config = {"format": 4, "mode": "llm-baseline" if profile else "baseline", "seed": args.seed,
-                  "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
+                  "expected_map": args.map_name or args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
         async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
             missing = REQUIRED - client.tools.keys()
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
-            setup = await start_skirmish(client, args.expected_map)
+            setup = await start_skirmish(client, args.map_name or args.expected_map, select_map=bool(args.map_name))
             map_info = await client.tool("map.info", {"cell": 64})
             catalog = await client.tool("units.types")
             policy = BaselinePolicy(catalog, map_info, supplied)
@@ -251,6 +251,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, help="JSON overrides for deterministic baseline settings")
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--map", dest="map_name", help="Select a map from OA’s skirmish map list")
     parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=50, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000",

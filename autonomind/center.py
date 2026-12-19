@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ipaddress
 import json
 import os
@@ -21,6 +22,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .control import read_control, write_atomic
+from .maps import installed_maps
+from .mcp import MCPError
 from .llm import DEFAULT_PROFILE, models as llm_models, plan as llm_plan, validate_profile
 
 
@@ -53,8 +56,6 @@ def run_parameters(data: Any) -> dict[str, Any]:
     map_name = data.get("map_name")
     if map_name is not None and (not isinstance(map_name, str) or not map_name.strip() or len(map_name) > 120):
         raise CenterError("map_name must be a non-empty map name of at most 120 characters")
-    if map_name is not None and data["scenario"] not in ("first-battle", "llm-air-battle"):
-        raise CenterError("map_name is only supported for air battle scenarios")
     sample_ticks, pace_ms = data.get("sample_ticks"), data.get("pace_ms", 0)
     if sample_ticks is not None and (type(sample_ticks) is not int or not 1 <= sample_ticks <= 100_000
                                      or chunks * ((ticks + sample_ticks - 1) // sample_ticks) > 5000):
@@ -76,6 +77,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
     previous = 0
     has_more = False
     terrain = None
+    selected_map = None
     with path.open(encoding="utf-8") as source:
         for line in source:
             if not line.endswith("\n"):
@@ -90,6 +92,8 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
             previous = record["seq"]
             if record.get("kind") == "match_started":
                 terrain = record["data"].get("terrain")
+                setup = record["data"].get("setup")
+                selected_map = setup.get("MapName") if isinstance(setup, dict) else None
             if record.get("kind") != "observation" or previous <= after:
                 continue
             if len(observations) == limit:
@@ -97,7 +101,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
                 break
             observations.append({"seq": previous, "observation": record["data"]})
             next_after = previous
-    return {"observations": observations, "next_after": next_after, "has_more": has_more, "terrain": terrain}
+    return {"observations": observations, "next_after": next_after, "has_more": has_more, "terrain": terrain, "map_name": selected_map}
 
 
 def journal_view(path: Path) -> dict[str, Any]:
@@ -151,6 +155,17 @@ class Center:
         self.requests: dict[str, dict[str, Any]] = {}
         self.control_requests: dict[str, tuple[str, str]] = {}
         self.stopped = False
+        self.maps_lock = threading.Lock()
+        self.maps_cache: list[str] | None = None
+
+    def maps(self, refresh: bool = False) -> dict[str, Any]:
+        with self.maps_lock:
+            if self.maps_cache is None or refresh:
+                try:
+                    self.maps_cache = asyncio.run(installed_maps(self.executable, self.game_dir))
+                except MCPError as error:
+                    raise CenterError(f"Cannot load maps: {error}") from error
+            return {"maps": list(self.maps_cache)}
 
     def llm_profile(self) -> dict[str, Any]:
         path = self.runs_dir / "llm-profile.json"
@@ -403,6 +418,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/v1/status":
                 result = self.server.center.status()
+            elif self.path in ("/api/v1/maps", "/api/v1/maps?refresh=1"):
+                result = self.server.center.maps(refresh=parsed.query == "refresh=1")
             elif self.path == "/api/v1/runs":
                 result = {"runs": self.server.center.list_runs()}
             elif self.path == "/api/v1/llm/profile":

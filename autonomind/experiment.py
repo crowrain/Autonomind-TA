@@ -96,7 +96,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             raise ValueError("Scenario exceeds the limit of 5000 observation steps")
         exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
         data_hash = fingerprint(args.game_dir.resolve())
-        config = {"format": 3 if sample_ticks is not None else (2 if scenario is not None else 1), "seed": args.seed, "expected_map": args.expected_map,
+        config = {"format": 3 if sample_ticks is not None else (2 if scenario is not None else 1), "seed": args.seed, "expected_map": args.map_name or args.expected_map,
                   "ticks": args.ticks, "chunks": args.chunks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
         if scenario is not None:
@@ -112,7 +112,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             missing = required - client.tools.keys()
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
-            setup = await start_skirmish(client, args.expected_map)
+            setup = await start_skirmish(client, args.map_name or args.expected_map, select_map=bool(args.map_name))
             match_data = {"setup": setup, "server": client.server}
             if expected is None or "terrain" in expected[journal.sequence]["data"]:
                 match_data["terrain"] = terrain_from_map(await client.tool("map.info", {"cell": 64}))
@@ -208,6 +208,7 @@ def main() -> int:
     parser.add_argument("--scenario", type=Path, help="JSON move scenario; replay uses the recorded scenario by default")
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--map", dest="map_name", help="Select a map from OA’s skirmish map list")
     parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=3, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000", help="Maximum ticks between observations")

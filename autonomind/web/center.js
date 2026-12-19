@@ -25,7 +25,8 @@ let lastRunList = 0;
 let knownActiveId = '';
 let llmProfile = null;
 let llmBusy = false;
-let terrain = null, terrainPicture = null;
+let mapsLoaded = false, mapsLoading = false;
+let terrain = null, terrainPicture = null, selectedMapName = null;
 let mapZoom = 1, mapX = 0, mapY = 0, drag = null;
 function applyMapTransform() {
   const wrap = el('map-wrap');
@@ -58,7 +59,7 @@ function notice(message, error = false) {
   el('message').classList.toggle('error', error);
 }
 function buttons() {
-  el('run-button').disabled = !connected || running || posting;
+  el('run-button').disabled = !connected || running || posting || (!pending && (!mapsLoaded || !el('map-name').value));
   el('run-button').textContent = pending ? 'Повторить запрос' : 'Запустить';
   el('stop-button').disabled = !connected || !running || posting;
   const phase = controlState && controlState.phase;
@@ -118,7 +119,7 @@ function chooseRun(runId, follow) {
     selectedRun = runId;
     frames = [];
     frameIndex = 0;
-    setTerrain(null); mapZoom = 1; mapX = mapY = 0; applyMapTransform();
+    setTerrain(null); selectedMapName = null; mapZoom = 1; mapX = mapY = 0; applyMapTransform();
     lastRunList = 0;
   }
   followLatest = follow;
@@ -162,6 +163,7 @@ async function updateHistory() {
     const data = await request(`/api/v1/history?run_id=${encodeURIComponent(requested)}&after=${after}`);
     if (selectedRun !== requested) return;
     if (!terrain && data.terrain) setTerrain(data.terrain);
+    if (typeof data.map_name === 'string') selectedMapName = data.map_name;
     for (const frame of data.observations || []) {
       if (frames.length >= 5001) { notice('Показаны первые 5001 снимок журнала.', true); return; }
       frames.push(frame);
@@ -182,7 +184,8 @@ function drawMap(observation) {
   const sx = canvas.width / grid.w, sy = canvas.height / grid.h;
   ctx.fillStyle = '#080909'; ctx.fillRect(0, 0, canvas.width, canvas.height);
   const terrainMatches = terrainPicture && terrain.width <= grid.w * grid.cell && terrain.height <= grid.h * grid.cell && terrain.width >= grid.w * grid.cell * .95 && terrain.height >= grid.h * grid.cell * .95;
-  text('terrain-status', terrainMatches ? `Рельеф: ${terrain.name || 'карта'} · высоты OA` : 'Рельеф для записи недоступен');
+  const mapMismatch = terrainMatches && selectedMapName && terrain.name && selectedMapName !== terrain.name;
+  text('terrain-status', terrainMatches ? `Рельеф: ${terrain.name || 'карта'} · высоты OA${mapMismatch ? ` · выбрана карта: ${selectedMapName}` : ''}` : 'Рельеф для записи недоступен');
   if (terrainMatches) ctx.drawImage(terrainPicture, 0, 0, canvas.width * terrain.width / (grid.w * grid.cell), canvas.height * terrain.height / (grid.h * grid.cell));
   let offset = 0;
   for (const run of grid.rle) {
@@ -299,6 +302,7 @@ async function refresh() {
   polling = true;
   try {
     const state = await request('/api/v1/status'); connected = true;
+    if (!mapsLoaded && !mapsLoading) loadMaps(false);
     if (!llmProfile) { try { applyProfile(await request('/api/v1/llm/profile')); } catch (error) { text('llm-message', `Профиль недоступен: ${error.message}`); } }
     const activeId = (state.run && state.run.request_id) || '';
     if (activeId && activeId !== knownActiveId && (!selectedRun || (followLatest && selectedRun === knownActiveId))) chooseRun(activeId, true);
@@ -316,12 +320,34 @@ async function refresh() {
 el('token-form').addEventListener('submit', event => {
   event.preventDefault(); token = el('token').value.trim();
   if (!token) return;
-  sessionStorage.setItem('autonomind-token', token); llmProfile = null; el('token').value = ''; refresh();
+  sessionStorage.setItem('autonomind-token', token); llmProfile = null; mapsLoaded = false; el('token').value = ''; refresh();
 });
+async function loadMaps(force) {
+  if (mapsLoading || !token) return;
+  mapsLoading = true; el('maps-refresh').disabled = true;
+  text('maps-message', 'Загрузка установленных карт из Open Annihilation…');
+  try {
+    const result = await request(`/api/v1/maps${force ? '?refresh=1' : ''}`);
+    if (!Array.isArray(result.maps) || !result.maps.length) throw new Error('Список карт пуст');
+    const select = el('map-name'), selected = select.value;
+    select.replaceChildren();
+    for (const name of result.maps) {
+      const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option);
+    }
+    select.value = result.maps.includes(selected) ? selected : result.maps.includes('Canal Crossing') ? 'Canal Crossing' : result.maps[0];
+    select.disabled = false; mapsLoaded = true;
+    text('maps-message', `Доступно карт: ${result.maps.length}.`);
+  } catch (error) {
+    text('maps-message', `Не удалось загрузить карты: ${error.message}. Нажмите «Обновить».`);
+    // Do not retry on every status poll; the operator can retry explicitly.
+    mapsLoaded = true;
+  } finally { mapsLoading = false; el('maps-refresh').disabled = false; buttons(); }
+}
+el('maps-refresh').addEventListener('click', () => loadMaps(true));
+el('map-name').addEventListener('change', buttons);
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
-  el('map-name-label').hidden = !battle;
   el('ticks').value = battle ? 480 : 120;
   el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
   el('sample-ticks').value = battle ? 120 : 30;
@@ -372,7 +398,7 @@ el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value)};
-    if (['first-battle', 'llm-air-battle'].includes(pending.scenario)) pending.map_name = el('map-name').value.trim();
+    pending.map_name = el('map-name').value;
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }
   posting = true; buttons();
