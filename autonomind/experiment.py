@@ -1,0 +1,134 @@
+"""Record and replay a fixed stepped OA experiment with player-view observations."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .__main__ import fingerprint, start_skirmish
+from .journal import Journal, JournalError, load_journal
+from .mcp import MCPError, OAClient
+from .visibility import VisibilityError, player_events, player_observation
+
+
+async def observe(client: OAClient) -> dict[str, Any]:
+    status = await client.tool("game.status", {"awareness": "player"})
+    units = await client.tool("units.list", {"awareness": "player"})
+    sight = await client.tool("map.visibility", {"layer": "sight"})
+    radar = await client.tool("map.radar")
+    return player_observation(status, units, sight, radar)
+
+
+async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]]]:
+    response = await client.tool("events.read", {"after": cursor})
+    oldest, newest, events = response.get("oldest"), response.get("next"), response.get("events")
+    if (type(oldest) is not int or type(newest) is not int or not isinstance(events, list)
+            or newest < cursor or (newest > cursor and oldest > cursor + 1)):
+        raise MCPError("OA event buffer lost events or returned invalid sequence")
+    sequence = [event.get("seq") if isinstance(event, dict) else None for event in events]
+    if sequence != list(range(cursor + 1, newest + 1)):
+        raise MCPError("OA event buffer returned an incomplete or unordered sequence")
+    return newest, player_events(events, player)
+
+
+async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
+    journal = Journal(args.output, expected)
+    try:
+        exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
+        data_hash = fingerprint(args.game_dir.resolve())
+        config = {"format": 1, "seed": args.seed, "expected_map": args.expected_map,
+                  "ticks": args.ticks, "chunks": args.chunks,
+                  "oa_sha256": exe_hash, "game_data_sha256": data_hash}
+        if expected is not None and expected[0]["data"] != config:
+            raise JournalError("Replay settings, engine or game-data fingerprint differ")
+        journal.append("run_started", config)
+        async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
+            required = {"game.status", "units.list", "map.visibility", "map.radar", "events.read",
+                        "orders.issue", "clock.step", "ui.wait", "ui.click", "ui.tree"}
+            missing = required - client.tools.keys()
+            if missing:
+                raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
+            setup = await start_skirmish(client, args.expected_map)
+            journal.append("match_started", {"setup": setup, "server": client.server})
+            observation = await observe(client)
+            player = observation["player"]
+            cursor, events = await read_events(client, 0, player)
+            journal.append("observation", observation)
+            for event in events:
+                journal.append("event", event)
+            commanders = [u for u in observation["units"]
+                          if u.get("owner") == player and u.get("type") in ("ARMCOM", "CORCOM")]
+            if len(commanders) != 1:
+                raise MCPError("Expected one local commander")
+            commander = commanders[0]
+            x, _, z = commander["position"]
+            command = {"units": [commander["id"]], "kind": "move", "point": [x + 100, z]}
+            journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
+            for index in range(args.chunks):
+                journal.append("step_intent", {"from_tick": observation["tick"], "ticks": args.ticks})
+                if index == 0:
+                    order_task = asyncio.create_task(client.tool("orders.issue", command))
+                    await asyncio.sleep(0)
+                    step_task = asyncio.create_task(client.tool("clock.step", {"ticks": args.ticks}))
+                    order, step = await asyncio.gather(order_task, step_task)
+                    if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + args.ticks):
+                        raise MCPError("Order was not applied during the requested step")
+                    journal.append("order_result", {"applied_tick": order["applied_tick"]})
+                else:
+                    step = await client.tool("clock.step", {"ticks": args.ticks})
+                if step.get("ran") != args.ticks or step.get("tick") != observation["tick"] + args.ticks:
+                    raise MCPError("Clock stopped before the end of the requested step")
+                journal.append("step_result", {"tick": step["tick"], "ran": step["ran"]})
+                observation = await observe(client)
+                if observation["tick"] != step["tick"]:
+                    raise MCPError("Observation does not match the step tick")
+                cursor, events = await read_events(client, cursor, player)
+                for event in events:
+                    journal.append("event", event)
+                journal.append("observation", observation)
+            final = next((u for u in observation["units"] if u.get("id") == commander["id"]), None)
+            if final is None or final.get("position") == commander["position"]:
+                raise MCPError("Commander did not move")
+            journal.append("run_finished", {"tick": observation["tick"]})
+        journal.close()
+    except BaseException as error:
+        if not journal.file.closed:
+            try:
+                journal.append("run_failed", {"error": str(error)}, verify=False)
+            finally:
+                journal.close()
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("record", "replay"))
+    parser.add_argument("--oa-bin", type=Path, required=True)
+    parser.add_argument("--game-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New JSONL file; never overwritten")
+    parser.add_argument("--source", type=Path, help="Complete JSONL journal to replay")
+    parser.add_argument("--seed", type=int, default=4242)
+    parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
+    parser.add_argument("--chunks", type=int, default=3, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--timeout", type=float, default=30)
+    args = parser.parse_args()
+    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None):
+        parser.error("--timeout must be positive; --source is required only for replay")
+    try:
+        expected = load_journal(args.source) if args.source else None
+        asyncio.run(execute(args, expected))
+        print(f"{args.mode}: OK; journal: {args.output}")
+        return 0
+    except (MCPError, VisibilityError, JournalError, OSError, ValueError, KeyError) as error:
+        print(f"{args.mode}: failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
