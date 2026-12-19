@@ -233,6 +233,7 @@ async def execute(args: argparse.Namespace) -> None:
         config = {"format": 4, "scenario": "llm-air-battle" if profile else "first-battle", "seed": args.seed,
                   "expected_map": expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
+                  "knowledge_mode": args.knowledge_mode if profile else None,
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
         if profile:
@@ -290,7 +291,8 @@ async def execute(args: argparse.Namespace) -> None:
                 if profile and observation["tick"] >= next_plan_tick:
                     next_plan_tick = observation["tick"] + profile["interval_ticks"]
                     state = battle_context(observation, policy, build_options,
-                                           previous_llm_observation, last_applied_order)
+                                           previous_llm_observation, last_applied_order,
+                                           knowledge_enabled=args.knowledge_mode == "on")
                     previous_llm_observation = observation
                     journal.append("llm_context", state)
                     try:
@@ -440,6 +442,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--llm-profile", type=Path)
+    parser.add_argument("--knowledge-mode", choices=("on", "off"), default="on",
+                        help="Include the curated Core Prime mechanics in llm-air-battle prompts")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")

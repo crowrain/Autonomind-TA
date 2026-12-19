@@ -145,7 +145,8 @@ def plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any]
 def battle_context(observation: dict[str, Any], policy: Any,
                    catalog: dict[str, list[str]] | None = None,
                    previous: dict[str, Any] | None = None,
-                   last_order: dict[str, Any] | None = None) -> dict[str, Any]:
+                   last_order: dict[str, Any] | None = None,
+                   knowledge_enabled: bool = True) -> dict[str, Any]:
     """Build a compact context from the current player-visible air-battle state."""
     player = observation["player"]
     own = [unit for unit in observation["units"] if unit.get("owner") == player]
@@ -179,7 +180,7 @@ def battle_context(observation: dict[str, Any], policy: Any,
                         "energy_target": getattr(policy, "energy_target", 1)},
             "extra_solar_pending": getattr(policy, "extra_solar_pending", None) is not None,
             "extra_solar_failed": getattr(policy, "extra_solar_failed", False),
-            "knowledge": relevant_rules(observation, policy)}
+            "knowledge": relevant_rules(observation, policy, enabled=knowledge_enabled)}
 
 
 def validate_battle_plan(raw: Any) -> dict[str, Any]:

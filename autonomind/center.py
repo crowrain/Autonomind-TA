@@ -38,7 +38,7 @@ class CenterError(ValueError):
 
 def run_parameters(data: Any) -> dict[str, Any]:
     required = {"request_id", "seed", "ticks", "chunks", "scenario"}
-    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name"}:
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode"}:
         raise CenterError("Expected request_id, seed, ticks, chunks, scenario and optional observation settings")
     try:
         request_id = str(uuid.UUID(data["request_id"]))
@@ -53,6 +53,11 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
+    knowledge_mode = data.get("knowledge_mode", "on")
+    if knowledge_mode not in ("on", "off"):
+        raise CenterError("knowledge_mode must be 'on' or 'off'")
+    if data["scenario"] != "llm-air-battle" and knowledge_mode != "on":
+        raise CenterError("knowledge_mode can be set to 'off' only for llm-air-battle")
     map_name = data.get("map_name")
     if map_name is not None and (not isinstance(map_name, str) or not map_name.strip() or len(map_name) > 120):
         raise CenterError("map_name must be a non-empty map name of at most 120 characters")
@@ -64,7 +69,8 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("Invalid observation delay")
     return {"request_id": request_id, "seed": seed, "ticks": ticks,
             "chunks": chunks, "scenario": data["scenario"],
-            "sample_ticks": sample_ticks, "pace_ms": pace_ms, "map_name": map_name}
+            "sample_ticks": sample_ticks, "pace_ms": pace_ms, "map_name": map_name,
+            "knowledge_mode": knowledge_mode}
 
 
 def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
@@ -222,6 +228,8 @@ class Center:
                 command.extend(("--pace-ms", str(params["pace_ms"])))
             if params["map_name"] is not None:
                 command.extend(("--map", params["map_name"]))
+            if params["scenario"] == "llm-air-battle":
+                command.extend(("--knowledge-mode", params["knowledge_mode"]))
             if params["scenario"] in ("llm-baseline", "llm-air-battle"):
                 profile = self.llm_profile()
                 descriptor = os.open(llm_snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

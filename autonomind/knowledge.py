@@ -35,8 +35,10 @@ RULES: tuple[dict[str, Any], ...] = (
 )
 
 
-def relevant_rules(observation: dict[str, Any], policy: Any) -> dict[str, Any]:
+def relevant_rules(observation: dict[str, Any], policy: Any, *, enabled: bool = True) -> dict[str, Any]:
     """Return concise economy/build facts relevant to this match, with provenance."""
+    if not enabled:
+        return {"enabled": False, "version": KNOWLEDGE_VERSION, "source_checked": KNOWLEDGE_CHECKED, "rules": []}
     economy = observation.get("economy", {})
     resources = {}
     for name in ("metal", "energy"):
@@ -54,6 +56,7 @@ def relevant_rules(observation: dict[str, Any], policy: Any) -> dict[str, Any]:
     if task_active or phase.startswith("build_"):
         selected.append(RULES[3])
     return {
+        "enabled": True,
         "version": KNOWLEDGE_VERSION,
         "source_checked": KNOWLEDGE_CHECKED,
         "rules": [{"id": rule["id"], "text": rule["text"], "source": rule["source"]}
