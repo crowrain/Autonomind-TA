@@ -39,4 +39,4 @@ python3 -m autonomind.experiment replay --oa-bin /path/to/open-annihilation \
   --game-dir /path/to/TA-game-data --source runs/record.jsonl --output runs/replay.jsonl
 ```
 
-Повтор проверяет конкретный фиксированный сценарий перемещения командира и сравнивает журнал; произвольные записи команд пока не воспроизводятся. Подробности и ограничения — в [документации эксперимента](docs/experiment.md).
+Повтор проверяет сценарий перемещения командира и сравнивает журнал; произвольные записи команд пока не воспроизводятся. Для сводки или сравнения журналов без запуска игры используйте `python3 -m autonomind.report runs/record.jsonl runs/replay.jsonl`. Формат сценария, отчёт и ограничения описаны в [документации эксперимента](docs/experiment.md).
