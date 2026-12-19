@@ -9,6 +9,8 @@ LLM определяет стратегию и задачи, а детермин
 ## Документация
 
 - [Архитектура и план разработки](docs/architecture.md) — границы MVP, компоненты, интерфейсы, эксперименты и критерии этапов.
+- [Командный центр](docs/command-center.md) — запуск матча, карта, состояние агента и статистика.
+- [Установка и проверка OA](docs/open-annihilation-setup.md) — headless и MCP.
 - [Open Annihilation MCP](https://github.com/open-annihilation/open-annihilation/blob/main/docs/mcp.md)
 - [Справочник Total Annihilation](https://guide.coreprime.net/ru/ta/)
 
