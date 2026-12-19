@@ -81,7 +81,7 @@ class FirstBattlePolicy:
                           key=lambda u: u["id"])
         if not self.launched:
             self.phase = "produce_aircraft"
-            if len(aircraft) < 3:
+            if len(aircraft) < self.group_size:
                 if self.pending_tick is None:
                     factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
                     if factory is None:
