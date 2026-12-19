@@ -190,8 +190,6 @@ function drawMap(observation) {
     let remaining = run[0];
     while (remaining > 0) {
       const x = offset % grid.w, y = Math.floor(offset / grid.w), count = Math.min(remaining, grid.w - x);
-      if (terrainMatches) { if (run[1] === 0) { ctx.fillStyle = 'rgba(0,0,0,.62)'; ctx.fillRect(x * sx, y * sy, count * sx + 0.5, sy + 0.5); } }
-      else if (run[1] === 1) { ctx.fillStyle = '#343a35'; ctx.fillRect(x * sx, y * sy, count * sx + 0.5, sy + 0.5); }
       offset += count; remaining -= count;
     }
   }
