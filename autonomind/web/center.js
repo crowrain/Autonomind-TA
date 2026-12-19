@@ -291,6 +291,7 @@ el('token-form').addEventListener('submit', event => {
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
+  el('map-name-label').hidden = !battle;
   el('ticks').value = battle ? 480 : 120;
   el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
   el('sample-ticks').value = battle ? 120 : 30;
@@ -341,6 +342,7 @@ el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value)};
+    if (['first-battle', 'llm-air-battle'].includes(pending.scenario)) pending.map_name = el('map-name').value.trim();
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }
   posting = true; buttons();

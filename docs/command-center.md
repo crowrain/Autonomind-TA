@@ -39,7 +39,7 @@ python3 -m autonomind.center --oa-bin /path/to/open-annihilation \
 - `GET /api/v1/status` — состояние `idle`, `running`, `completed`, `failed` или `stopped`, идентификатор, параметры, последняя последовательность, снимок и события;
 - `GET /api/v1/runs` — до 100 последних журналов из каталога запусков;
 - `GET /api/v1/history?run_id=UUID&after=0` — страница до 25 наблюдений после номера записи; для продолжения используйте `next_after`, пока `has_more` истинно;
-- `POST /api/v1/runs` — JSON с `request_id` (UUID), `seed` (0…2147483647), `ticks` (30…100000), `chunks` (1…100), `scenario` (`default`, `commander-moves`, `baseline`, `first-battle`, `llm-baseline` или `llm-air-battle`; для `commander-moves` нужно не менее трёх шагов) и необязательными `sample_ticks` (1…100000) и `pace_ms` (0…10000);
+- `POST /api/v1/runs` — JSON с `request_id` (UUID), `seed` (0…2147483647), `ticks` (30…100000), `chunks` (1…100), `scenario` (`default`, `commander-moves`, `baseline`, `first-battle`, `llm-baseline` или `llm-air-battle`; для `commander-moves` нужно не менее трёх шагов), необязательными `sample_ticks` (1…100000), `pace_ms` (0…10000) и `map_name` (до 120 символов для сценариев авиационного боя; карта выбирается из доступного списка OA);
 - `POST /api/v1/control` — `run_id`, `request_id` (UUID) и `action` (`pause`, `resume`, `step`). Ответ означает принятие запроса, а не его исполнение; `control` в состоянии матча сообщает подтверждённую фазу, тик, идентификатор подтверждения, результат и ожидающий запрос;
 - `POST /api/v1/stop` — тело `{}`, остановка активной группы процессов эксперимента.
 
