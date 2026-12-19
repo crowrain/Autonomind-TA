@@ -7,8 +7,11 @@ const states = {idle: 'Ожидание', running: 'Выполняется', com
 let token = sessionStorage.getItem('autonomind-token') || '';
 let pending = null;
 try { pending = JSON.parse(sessionStorage.getItem('autonomind-pending') || 'null'); } catch { sessionStorage.removeItem('autonomind-pending'); }
+let pendingControl = null;
+try { pendingControl = JSON.parse(sessionStorage.getItem('autonomind-control-pending') || 'null'); } catch { sessionStorage.removeItem('autonomind-control-pending'); }
 let connected = false;
 let running = false;
+let controlState = null;
 let polling = false;
 let posting = false;
 let errorUntil = 0;
@@ -31,6 +34,13 @@ function buttons() {
   el('run-button').disabled = !connected || running || posting;
   el('run-button').textContent = pending ? 'Повторить запрос' : 'Запустить';
   el('stop-button').disabled = !connected || !running || posting;
+  const phase = controlState && controlState.phase;
+  const busy = !connected || !running || posting || !!pendingControl || !!(controlState && controlState.pending);
+  el('pause-match').disabled = busy || phase !== 'running';
+  el('resume-match').disabled = busy || phase !== 'paused';
+  el('step-match').disabled = busy || phase !== 'paused';
+  el('retry-control').hidden = !pendingControl || !!(controlState && controlState.pending);
+  el('retry-control').disabled = !connected || !running || posting;
 }
 async function request(path, method = 'GET', body) {
   const options = {method, headers: {'X-Autonomind-Token': token}, cache: 'no-store'};
@@ -182,7 +192,22 @@ function render(result) {
   const frame = frames[frameIndex];
   const observation = frame ? frame.observation : (selectedRun === activeId && run ? run.observation : null);
   running = result.state === 'running';
-  text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : (states[result.state] || result.state || '—'));
+  controlState = run && run.control;
+  if (pendingControl && controlState && controlState.ack_id === pendingControl.request_id) {
+    if (controlState.result === 'rejected') notice('Команда управления отклонена игровым процессом.', true);
+    pendingControl = null; sessionStorage.removeItem('autonomind-control-pending');
+  } else if (pendingControl && (!running || (activeId && activeId !== pendingControl.run_id))) {
+    pendingControl = null; sessionStorage.removeItem('autonomind-control-pending');
+    notice('Матч завершился или сменился до подтверждения команды управления.', true);
+  }
+  const phases = {starting: 'Подготовка', running: 'Выполняется', paused: 'На паузе', stepping: 'Выполняется один шаг', finished: 'Завершён', failed: 'Ошибка'};
+  let controlLabel = !running ? 'Матч не выполняется' : (controlState ? (phases[controlState.phase] || 'Недоступно') : 'Управление недоступно');
+  if (running && controlState && controlState.pending) controlLabel = `Ожидание подтверждения: ${controlState.pending.action}`;
+  else if (running && pendingControl) controlLabel = 'Ожидание подтверждения запроса';
+  if (running && controlState && typeof controlState.tick === 'number') controlLabel += ` · тик ${number(controlState.tick)}`;
+  text('control-state', controlLabel);
+  const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
+  text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('connection', connected ? 'API: подключён' : 'API: нет подключения');
   text('sequence', frame ? number(frame.seq) : (run ? number(run.last_sequence) : '—'));
   text('tick', observation ? number(observation.tick) : '—');
@@ -250,6 +275,23 @@ el('stop-button').addEventListener('click', async () => {
   catch (error) { notice(`Не удалось остановить: ${error.message}`, true); }
   finally { posting = false; buttons(); await refresh(); }
 });
+async function sendControl(action) {
+  if (!connected || !running || posting || !lastState || !lastState.run) return;
+  if (!pendingControl) {
+    pendingControl = {run_id: lastState.run.request_id, request_id: crypto.randomUUID(), action};
+    sessionStorage.setItem('autonomind-control-pending', JSON.stringify(pendingControl));
+  }
+  posting = true; buttons();
+  try { await request('/api/v1/control', 'POST', pendingControl); notice('Запрос управления принят; ожидается подтверждение на границе снимка.'); }
+  catch (error) {
+    if (error.status === 400) { pendingControl = null; sessionStorage.removeItem('autonomind-control-pending'); }
+    notice(`Команда управления не подтверждена: ${error.message}`, true);
+  } finally { posting = false; buttons(); await refresh(); }
+}
+el('pause-match').addEventListener('click', () => sendControl('pause'));
+el('resume-match').addEventListener('click', () => sendControl('resume'));
+el('step-match').addEventListener('click', () => sendControl('step'));
+el('retry-control').addEventListener('click', () => { if (pendingControl) sendControl(pendingControl.action); });
 function showDetails(show) {
   el('details-panel').hidden = !show;
   for (const [id, selected] of [['compact', !show], ['details', show]]) { el(id).classList.toggle('selected', selected); el(id).setAttribute('aria-pressed', String(selected)); }

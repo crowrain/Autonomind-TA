@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
+from .control import StepGate
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, OAClient
 from .visibility import VisibilityError, player_events, player_observation
@@ -59,7 +60,10 @@ async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, 
 
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
+    gate: StepGate | None = None
     try:
+        if args.control_prefix is not None:
+            gate = StepGate(args.control_prefix)
         supplied = None
         if args.scenario is not None:
             supplied = parse_scenario(json.loads(args.scenario.read_text(encoding="utf-8")), args.chunks)
@@ -132,13 +136,17 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     x, _, z = current["position"]
                     command = {"units": [commander["id"]], "kind": "move",
                                "point": [x + move["dx"], z + move["dz"]]}
-                    journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
                 remaining = args.ticks
                 first_step = True
                 while remaining:
                     step_ticks = min(remaining, sample_ticks or args.ticks)
-                    if args.pace_ms:
+                    manual = await gate.checkpoint(observation["tick"]) if gate else False
+                    if args.pace_ms and not manual:
                         await asyncio.sleep(args.pace_ms / 1000)
+                        if gate:
+                            await gate.checkpoint(observation["tick"])
+                    if move is not None and first_step:
+                        journal.append("order_intent", {"tick": observation["tick"], "arguments": command})
                     journal.append("step_intent", {"from_tick": observation["tick"], "ticks": step_ticks})
                     if move is not None and first_step:
                         order_task = asyncio.create_task(client.tool("orders.issue", command))
@@ -167,12 +175,22 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                 raise MCPError("Commander did not move")
             journal.append("run_finished", {"tick": observation["tick"]})
         journal.close()
+        if gate:
+            try:
+                gate.finish(True)
+            except OSError:
+                pass
     except BaseException as error:
         if not journal.file.closed:
             try:
                 journal.append("run_failed", {"error": str(error)}, verify=False)
             finally:
                 journal.close()
+        if gate:
+            try:
+                gate.finish(False)
+            except OSError:
+                pass
         raise
 
 
@@ -190,6 +208,7 @@ def main() -> int:
     parser.add_argument("--chunks", type=int, default=3, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000", help="Maximum ticks between observations")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000", help="Wall-clock delay before each observation step")
+    parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None):

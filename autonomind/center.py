@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from .control import read_control, write_atomic
+
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
@@ -133,6 +135,7 @@ class Center:
         self.process: subprocess.Popen[bytes] | None = None
         self.current: dict[str, Any] | None = None
         self.requests: dict[str, dict[str, Any]] = {}
+        self.control_requests: dict[str, tuple[str, str]] = {}
         self.stopped = False
 
     def start(self, data: Any) -> dict[str, Any]:
@@ -151,12 +154,16 @@ class Center:
                 raise CenterError("Game data is missing totala1.hpi")
             journal = self.runs_dir / f"{params['request_id']}.jsonl"
             log = self.runs_dir / f"{params['request_id']}.log"
-            if journal.exists() or log.exists():
+            prefix = self.runs_dir / params["request_id"]
+            command_path = prefix.with_suffix(".command.json")
+            state_path = prefix.with_suffix(".state.json")
+            if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path)):
                 raise CenterError("A run with this request_id already exists on disk")
             command = [sys.executable, "-m", "autonomind.experiment", "record",
                        "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
                        "--output", str(journal), "--seed", str(params["seed"]),
-                       "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"])]
+                       "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"]),
+                       "--control-prefix", str(prefix)]
             if params["sample_ticks"] is not None:
                 command.extend(("--sample-ticks", str(params["sample_ticks"])))
             if params["pace_ms"]:
@@ -168,7 +175,8 @@ class Center:
                                                 stdout=output, stderr=subprocess.STDOUT,
                                                 start_new_session=True)
             self.current = {"request_id": params["request_id"], "parameters": params,
-                            "journal": journal, "log": log}
+                            "journal": journal, "log": log, "command": command_path,
+                            "control_state": state_path, "control_pending": None}
             self.requests[params["request_id"]] = params
             self.stopped = False
             return {"accepted": True, "duplicate": False, "request_id": params["request_id"]}
@@ -185,6 +193,12 @@ class Center:
                 view = {"last_sequence": 0, "observation": None, "events": [],
                         "terminal": None, "failure": None}
                 view_error = str(error)
+            try:
+                control = self._control_status()
+                control_error = None
+            except (OSError, UnicodeError, ValueError) as error:
+                control = None
+                control_error = str(error)
             if returncode is None:
                 state = "running"
             elif self.stopped:
@@ -195,7 +209,55 @@ class Center:
                 state = "failed"
             return {"state": state, "run": {"request_id": self.current["request_id"],
                     "parameters": self.current["parameters"], "exit_code": returncode,
-                    "journal": self.current["journal"].name, "view_error": view_error, **view}}
+                    "journal": self.current["journal"].name, "view_error": view_error,
+                    "control": control, "control_error": control_error, **view}}
+
+    def _control_status(self) -> dict[str, Any]:
+        assert self.current is not None
+        state = read_control(self.current["control_state"])
+        if state is None:
+            state = {"phase": "starting", "tick": None, "ack_id": None,
+                     "action": None, "result": None}
+        if state.get("phase") not in ("starting", "running", "paused", "stepping", "finished", "failed"):
+            raise CenterError("Invalid control phase")
+        pending = self.current["control_pending"]
+        if pending and state.get("ack_id") == pending["request_id"]:
+            pending = None
+            self.current["control_pending"] = None
+        return {**state, "pending": pending}
+
+    def control(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or set(data) != {"run_id", "request_id", "action"}:
+            raise CenterError("Expected run_id, request_id and action")
+        try:
+            run_id, request_id = str(uuid.UUID(data["run_id"])), str(uuid.UUID(data["request_id"]))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise CenterError("Control IDs must be UUIDs") from error
+        action = data["action"]
+        if action not in ("pause", "resume", "step"):
+            raise CenterError("Unknown control action")
+        with self.lock:
+            previous = self.control_requests.get(request_id)
+            if previous is not None:
+                if previous != (run_id, action):
+                    raise CenterError("request_id was already used for a different control")
+                return {"accepted": True, "duplicate": True, "request_id": request_id}
+            if self.current is None or self.process is None or self.process.poll() is not None:
+                raise CenterError("No active match")
+            if self.current["request_id"] != run_id:
+                raise CenterError("Control request refers to a different match")
+            state = self._control_status()
+            if state["pending"]:
+                raise CenterError("Another control request is pending")
+            phase = state["phase"]
+            if not ((action == "pause" and phase == "running") or
+                    (action in ("resume", "step") and phase == "paused")):
+                raise CenterError("Control is unavailable in the current phase")
+            command = {"request_id": request_id, "action": action}
+            write_atomic(self.current["command"], command)
+            self.current["control_pending"] = command
+            self.control_requests[request_id] = (run_id, action)
+            return {"accepted": True, "duplicate": False, "request_id": request_id}
 
     def list_runs(self) -> list[dict[str, Any]]:
         runs = []
@@ -315,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.authorized():
             return
-        if self.path not in ("/api/v1/runs", "/api/v1/stop"):
+        if self.path not in ("/api/v1/runs", "/api/v1/stop", "/api/v1/control"):
             self.send_json(404, {"error": "Not found"})
             return
         try:
@@ -327,6 +389,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if self.path == "/api/v1/runs":
                 result = self.server.center.start(data)
+            elif self.path == "/api/v1/control":
+                result = self.server.center.control(data)
             else:
                 if data != {}:
                     raise CenterError("Stop takes an empty JSON object")
