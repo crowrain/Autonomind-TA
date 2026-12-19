@@ -214,6 +214,14 @@ class FirstBattlePolicy:
             and all(type(v) is int for v in (pos[0], pos[2], u["position"][0], u["position"][2]))
             and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 360 ** 2
             for u in units))
+        if (factory is None and commander.get("order") == "Standby" and not nearby_enemy
+                and not self.extra_solar_pending
+                and not any(u.get("type") == "ARMSOLAR" and u.get("build") != 100 for u in own)):
+            # Reuse the bounded opening placement logic without interrupting an active build.
+            self.index = 2
+            self.pending_tick = None
+            self.opening_site_index["ARMAP"] = 0
+            return self.decide(observation)
         if (self.energy_target > solar_count and not self.extra_solar_pending and not self.extra_solar_failed
                 and commander.get("order") == "Standby" and not nearby_enemy
                 and not any(u.get("type") == "ARMSOLAR" and u.get("build") != 100 for u in own)
@@ -236,8 +244,8 @@ class FirstBattlePolicy:
                           key=lambda u: u["id"])
         if self.coordinate_economy and self.launched and not aircraft:
             if factory is None:
-                self.phase = "factory_lost"
-                return self.phase, None, "factory_lost"
+                self.phase = "wait_for_factory_rebuild"
+                return self.phase, None, None
             self.launched = False
             self.pending_tick = None
             self.wave_started = False
@@ -249,7 +257,8 @@ class FirstBattlePolicy:
             if len(aircraft) < self.group_size:
                 if self.coordinate_economy:
                     if factory is None:
-                        return self.phase, None, "factory_lost"
+                        self.phase = "wait_for_factory_rebuild"
+                        return self.phase, None, None
                     if self.extra_solar_pending:
                         self.pending_tick = None
                         self.phase = "wait_for_energy_construction"
@@ -271,7 +280,8 @@ class FirstBattlePolicy:
                 if self.pending_tick is None:
                     factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
                     if factory is None:
-                        return self.phase, None, "factory_lost"
+                        self.phase = "wait_for_factory_rebuild"
+                        return self.phase, None, None
                     self.pending_tick = tick
                     self.waves_ordered += 1
                     return self.phase, {"units": [factory["id"]], "kind": "factory",
@@ -284,8 +294,8 @@ class FirstBattlePolicy:
         if not aircraft:
             factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
             if factory is None:
-                self.phase = "factory_lost"
-                return self.phase, None, "factory_lost"
+                self.phase = "wait_for_factory_rebuild"
+                return self.phase, None, None
             self.phase = "produce_aircraft"
             self.launched = False
             self.pending_tick = tick

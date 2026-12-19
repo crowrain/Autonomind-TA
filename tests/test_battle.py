@@ -73,10 +73,13 @@ class FirstBattleTests(unittest.TestCase):
         self.own += [unit(22, "ARMTHUND"), unit(23, "ARMTHUND"), unit(25, "ARMTHUND")]
         self.assertEqual(self.decide(840)[1]["kind"], "move")
 
-    def test_lost_factory_ends_after_aircraft_loss(self):
+    def test_lost_factory_is_rebuilt_after_aircraft_loss(self):
         self.launch()
+        self.commander['order'] = 'Standby'
         self.own = [u for u in self.own if u["type"] not in ("ARMTHUND", "ARMAP")]
-        self.assertEqual(self.decide(600)[2], "factory_lost")
+        phase, command, terminal = self.decide(600)
+        self.assertEqual((phase, command['kind'], command['type']), ('build_armap', 'build', 'ARMAP'))
+        self.assertIsNone(terminal)
 
     def test_energy_goal_builds_once_after_opening_and_respects_existing_order(self):
         self.commander['order'] = 'Standby'
