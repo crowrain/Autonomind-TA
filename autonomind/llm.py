@@ -191,7 +191,8 @@ def battle_context(observation: dict[str, Any], policy: Any,
             "previous_economy_tick": previous_tick,
             "economy_guidance": {
                 "interpretation": "Income and expense are current rates per second; observed change is the stock delta divided by elapsed game seconds. Use both because spending during the interval can differ from current rates.",
-                "decision": "Choose the solar target by balancing energy risk against metal reserve and flow, construction opportunity cost, and current build progress. Avoid requesting another solar collector automatically when metal is scarce or falling; increase power when the observed energy deficit or falling reserve threatens construction or metal extraction and the metal cost is supportable."
+                "decision": "Choose the solar target by balancing energy risk against metal reserve and flow, construction opportunity cost, and current build progress. Avoid requesting another solar collector automatically when metal is scarce or falling; increase power when the observed energy deficit or falling reserve threatens construction or metal extraction and the metal cost is supportable.",
+                "critical_energy_guard": "If energy storage is at or below 10%, and both net energy flow and observed stock trend are negative, the executor will raise energy_target to at least 2 solar collectors. This safety floor takes priority because energy shortage can stop construction and metal extraction."
             },
             "own_builders_and_factories": roles, "last_applied_order": last_order,
             "own_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in own).items())),
@@ -202,6 +203,22 @@ def battle_context(observation: dict[str, Any], policy: Any,
             "extra_solar_pending": getattr(policy, "extra_solar_pending", None) is not None,
             "extra_solar_failed": getattr(policy, "extra_solar_failed", False),
             "knowledge": relevant_rules(observation, policy, enabled=knowledge_enabled)}
+
+
+def apply_battle_economy_guard(plan: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Protect the air-battle economy from a critical, actively worsening energy deficit."""
+    energy = state.get("economy_indicators", {}).get("energy", {})
+    fraction = energy.get("storage_fraction")
+    net = energy.get("net_per_second")
+    trend = energy.get("observed_change_per_second")
+    if (type(fraction) in (int, float) and fraction <= 0.10
+            and type(net) in (int, float) and net < 0
+            and type(trend) in (int, float) and trend < 0):
+        guarded = dict(plan)
+        if guarded["energy_target"] < 2:
+            guarded["energy_target"] = 2
+            return guarded, "critical_energy_reserve_with_negative_net_and_stock_trend"
+    return plan, None
 
 
 def validate_battle_plan(raw: Any) -> dict[str, Any]:

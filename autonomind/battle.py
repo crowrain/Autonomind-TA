@@ -14,7 +14,7 @@ from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
 from .experiment import observe, read_events
 from .journal import Journal, JournalError
-from .llm import LLMError, battle_context, battle_plan, validate_profile
+from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, MCPToolError, OAClient
 from .visibility import VisibilityError, player_events
 from .terrain import terrain_from_map
@@ -297,12 +297,17 @@ async def execute(args: argparse.Namespace) -> None:
                     journal.append("llm_context", state)
                     try:
                         proposed, metrics = battle_plan(profile, state)
-                        policy.group_size = proposed["attack_group"]
-                        policy.allow_risky_actions = proposed["risk"]
-                        policy.energy_target = proposed["energy_target"]
+                        applied, safety_override = apply_battle_economy_guard(proposed, state)
+                        policy.group_size = applied["attack_group"]
+                        policy.allow_risky_actions = applied["risk"]
+                        policy.energy_target = applied["energy_target"]
                         plan_valid_until = observation["tick"] + profile["valid_ticks"]
-                        journal.append("llm_decision", {"tick": observation["tick"], "status": "accepted",
-                                     "plan": proposed, "valid_until": plan_valid_until, "metrics": metrics})
+                        decision = {"tick": observation["tick"], "status": "accepted", "plan": applied,
+                                    "valid_until": plan_valid_until, "metrics": metrics}
+                        if safety_override:
+                            decision["proposed_plan"] = proposed
+                            decision["safety_override"] = safety_override
+                        journal.append("llm_decision", decision)
                     except LLMError as error:
                         status = "retained" if observation["tick"] < plan_valid_until else "fallback"
                         if status == "fallback":
