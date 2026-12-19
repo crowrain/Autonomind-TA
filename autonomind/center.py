@@ -1,0 +1,266 @@
+"""Local-only API for running and observing one OA experiment at a time."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_JOURNAL_BYTES = 64 * 1024 * 1024
+
+
+class CenterError(ValueError):
+    pass
+
+
+def run_parameters(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict) or set(data) != {"request_id", "seed", "ticks", "chunks", "scenario"}:
+        raise CenterError("Expected request_id, seed, ticks, chunks and scenario")
+    try:
+        request_id = str(uuid.UUID(data["request_id"]))
+    except (ValueError, TypeError, AttributeError) as error:
+        raise CenterError("request_id must be a UUID") from error
+    seed, ticks, chunks = data["seed"], data["ticks"], data["chunks"]
+    if (any(type(value) is not int for value in (seed, ticks, chunks))
+            or not 0 <= seed <= 2_147_483_647 or not 30 <= ticks <= 100_000
+            or not 1 <= chunks <= 100):
+        raise CenterError("Invalid seed, ticks or chunks")
+    if data["scenario"] not in ("default", "commander-moves"):
+        raise CenterError("Unknown scenario")
+    if data["scenario"] == "commander-moves" and chunks < 3:
+        raise CenterError("commander-moves requires at least three chunks")
+    return {"request_id": request_id, "seed": seed, "ticks": ticks,
+            "chunks": chunks, "scenario": data["scenario"]}
+
+
+def journal_view(path: Path) -> dict[str, Any]:
+    view: dict[str, Any] = {"last_sequence": 0, "observation": None, "events": [],
+                            "terminal": None, "failure": None}
+    if not path.exists():
+        return view
+    if path.stat().st_size > MAX_JOURNAL_BYTES:
+        raise CenterError("Journal exceeds the live view size limit")
+    events: deque[dict[str, Any]] = deque(maxlen=50)
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.endswith("\n"):
+                break  # A writer may be in the middle of a record.
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise CenterError("Invalid journal record") from error
+            if (not isinstance(record, dict) or type(record.get("seq")) is not int
+                    or record["seq"] != view["last_sequence"] + 1
+                    or not isinstance(record.get("data"), dict)):
+                raise CenterError("Invalid journal sequence")
+            view["last_sequence"] = record["seq"]
+            kind, data = record.get("kind"), record["data"]
+            if kind == "observation":
+                view["observation"] = data
+            elif kind == "event":
+                events.append(data)
+            elif kind in ("run_finished", "run_failed"):
+                view["terminal"] = kind
+                if kind == "run_failed":
+                    view["failure"] = data.get("error")
+    view["events"] = list(events)
+    return view
+
+
+class Center:
+    def __init__(self, executable: Path, game_dir: Path, runs_dir: Path):
+        self.executable = executable.resolve()
+        self.game_dir = game_dir.resolve()
+        self.runs_dir = runs_dir.resolve()
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.process: subprocess.Popen[bytes] | None = None
+        self.current: dict[str, Any] | None = None
+        self.requests: dict[str, dict[str, Any]] = {}
+        self.stopped = False
+
+    def start(self, data: Any) -> dict[str, Any]:
+        params = run_parameters(data)
+        with self.lock:
+            previous = self.requests.get(params["request_id"])
+            if previous is not None:
+                if previous != params:
+                    raise CenterError("request_id was already used with different parameters")
+                return {"accepted": True, "duplicate": True, "request_id": params["request_id"]}
+            if self.process is not None and self.process.poll() is None:
+                raise CenterError("A match is already running")
+            if not self.executable.is_file() or not os.access(self.executable, os.X_OK):
+                raise CenterError("OA executable is missing or not executable")
+            if not (self.game_dir / "totala1.hpi").is_file():
+                raise CenterError("Game data is missing totala1.hpi")
+            journal = self.runs_dir / f"{params['request_id']}.jsonl"
+            log = self.runs_dir / f"{params['request_id']}.log"
+            if journal.exists() or log.exists():
+                raise CenterError("A run with this request_id already exists on disk")
+            command = [sys.executable, "-m", "autonomind.experiment", "record",
+                       "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
+                       "--output", str(journal), "--seed", str(params["seed"]),
+                       "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"])]
+            if params["scenario"] == "commander-moves":
+                command.extend(("--scenario", str(ROOT / "examples" / "commander-moves.json")))
+            with log.open("xb") as output:
+                self.process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                                stdout=output, stderr=subprocess.STDOUT,
+                                                start_new_session=True)
+            self.current = {"request_id": params["request_id"], "parameters": params,
+                            "journal": journal, "log": log}
+            self.requests[params["request_id"]] = params
+            self.stopped = False
+            return {"accepted": True, "duplicate": False, "request_id": params["request_id"]}
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            if self.current is None or self.process is None:
+                return {"state": "idle", "run": None}
+            returncode = self.process.poll()
+            view = journal_view(self.current["journal"])
+            if returncode is None:
+                state = "running"
+            elif self.stopped:
+                state = "stopped"
+            elif returncode == 0 and view["terminal"] == "run_finished":
+                state = "completed"
+            else:
+                state = "failed"
+            return {"state": state, "run": {"request_id": self.current["request_id"],
+                    "parameters": self.current["parameters"], "exit_code": returncode,
+                    "journal": self.current["journal"].name, **view}}
+
+    def stop(self) -> bool:
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                return False
+            self.stopped = True
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return False
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.process.wait()
+            return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: CenterServer
+
+    def send_json(self, status: int, data: dict[str, Any]) -> None:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def authorized(self) -> bool:
+        host = self.headers.get("Host", "")
+        port = self.server.server_address[1]
+        if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_json(400, {"error": "Invalid Host"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+            self.send_json(403, {"error": "Invalid Origin"})
+            return False
+        if not secrets.compare_digest(self.headers.get("X-Autonomind-Token", ""), self.server.token):
+            self.send_json(401, {"error": "Invalid token"})
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self.authorized():
+            return
+        if self.path != "/api/v1/status":
+            self.send_json(404, {"error": "Not found"})
+            return
+        try:
+            self.send_json(200, self.server.center.status())
+        except (OSError, UnicodeError, CenterError) as error:
+            self.send_json(500, {"error": str(error)})
+
+    def do_POST(self) -> None:
+        if not self.authorized():
+            return
+        if self.path not in ("/api/v1/runs", "/api/v1/stop"):
+            self.send_json(404, {"error": "Not found"})
+            return
+        try:
+            if self.headers.get_content_type() != "application/json":
+                raise CenterError("Content-Type must be application/json")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= length <= 4096:
+                raise CenterError("Invalid request body size")
+            data = json.loads(self.rfile.read(length))
+            if self.path == "/api/v1/runs":
+                result = self.server.center.start(data)
+            else:
+                if data != {}:
+                    raise CenterError("Stop takes an empty JSON object")
+                result = {"stopped": self.server.center.stop()}
+            self.send_json(200, result)
+        except (OSError, ValueError, UnicodeError) as error:
+            self.send_json(400, {"error": str(error)})
+
+
+class CenterServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port: int, center: Center):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.center = center
+        self.token = secrets.token_urlsafe(32)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oa-bin", type=Path, required=True)
+    parser.add_argument("--game-dir", type=Path, required=True)
+    parser.add_argument("--runs-dir", type=Path, default=Path("runs/center"))
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    try:
+        center = Center(args.oa_bin, args.game_dir, args.runs_dir)
+        server = CenterServer(args.port, center)
+        print(f"API: http://127.0.0.1:{server.server_address[1]}/api/v1/status", flush=True)
+        print(f"X-Autonomind-Token: {server.token}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            center.stop()
+        return 0
+    except OSError as error:
+        print(f"center: failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
