@@ -153,15 +153,32 @@ def battle_context(observation: dict[str, Any], policy: Any,
     visible = [unit for unit in observation["units"] if unit.get("owner") != player]
     economy = observation.get("economy", {})
     resources = {}
+    previous_tick = (previous or {}).get("tick")
+    elapsed_seconds = ((observation["tick"] - previous_tick) / 30
+                       if type(previous_tick) is int and previous_tick < observation["tick"] else None)
     for name in ("metal", "energy"):
         value = economy.get(name, {})
         amount, storage = value.get("amount"), value.get("storage")
-        if type(amount) in (int, float) and type(storage) in (int, float) and storage > 0:
-            resources[name] = {"storage_fraction": round(amount / storage, 3)}
-            old = (previous or {}).get("economy", {}).get(name, {}).get("amount")
-            old_tick = (previous or {}).get("tick")
-            if type(old) in (int, float) and type(old_tick) is int and old_tick < observation["tick"]:
-                resources[name]["change_since_previous"] = round(amount - old, 3)
+        indicator = {}
+        if type(amount) in (int, float):
+            indicator["amount"] = amount
+        if type(storage) in (int, float) and storage > 0:
+            indicator["storage_fraction"] = round(amount / storage, 3) if type(amount) in (int, float) else None
+        income, expense = value.get("income"), value.get("expense")
+        if type(income) in (int, float):
+            indicator["income_per_second"] = income
+        if type(expense) in (int, float):
+            indicator["expense_per_second"] = expense
+        if type(income) in (int, float) and type(expense) in (int, float):
+            indicator["net_per_second"] = round(income - expense, 3)
+        old = (previous or {}).get("economy", {}).get(name, {}).get("amount")
+        if type(amount) in (int, float) and type(old) in (int, float) and elapsed_seconds:
+            change = amount - old
+            indicator["change_since_previous"] = round(change, 3)
+            indicator["observed_change_per_second"] = round(change / elapsed_seconds, 3)
+            indicator["observation_interval_seconds"] = round(elapsed_seconds, 1)
+        if indicator:
+            resources[name] = indicator
     roles = {}
     for typ in ("ARMCOM", "ARMAP"):
         units = [u for u in own if u.get("type") == typ and u.get("build") == 100]
@@ -171,7 +188,11 @@ def battle_context(observation: dict[str, Any], policy: Any,
                 "build_options": sorted(set((catalog or {}).get(typ, [])))}
     return {"tick": observation["tick"], "economy": economy,
             "economy_indicators": resources,
-            "previous_economy_tick": (previous or {}).get("tick"),
+            "previous_economy_tick": previous_tick,
+            "economy_guidance": {
+                "interpretation": "Income and expense are current rates per second; observed change is the stock delta divided by elapsed game seconds. Use both because spending during the interval can differ from current rates.",
+                "decision": "Choose the solar target by balancing energy risk against metal reserve and flow, construction opportunity cost, and current build progress. Avoid requesting another solar collector automatically when metal is scarce or falling; increase power when the observed energy deficit or falling reserve threatens construction or metal extraction and the metal cost is supportable."
+            },
             "own_builders_and_factories": roles, "last_applied_order": last_order,
             "own_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in own).items())),
             "visible_enemy_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in visible).items())),
@@ -201,8 +222,13 @@ def battle_plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[st
                    "with exactly attack_group integer 2..4 (aircraft per production wave), energy_target integer "
                    "1..3 (target completed solar collectors including the starting one), and risk boolean "
                    "(true allows scouting and new attacks against currently visible enemies; false stops issuing "
-                   "new scouting and attack orders). Economy changes are differences since the previous planning tick, "
-                   "not income rates. Use the included sourced game-mechanics facts when relevant, but distinguish "
+                   "new scouting and attack orders). economy_indicators provides current income and expense rates per "
+                   "second, net flow, and observed stock change per second over the previous interval. Compare these "
+                   "with any sourced ARM solar collector costs and output present in knowledge. Select energy_target by weighing energy "
+                   "shortage risk against metal affordability and trend; do not blindly add power while metal reserves "
+                   "are scarce or declining, and do not ignore falling energy reserves that can stall construction or "
+                   "extraction. Account for the resources spent during construction. Use the included sourced "
+                   "game-mechanics facts when relevant, but distinguish "
                    "them from this match's observations and do not infer unavailable placement quality or progress. "
                    "An applied order is not necessarily complete. Never infer hidden enemy positions "
                    "or invent units/orders. /no_think")

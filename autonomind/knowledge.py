@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 
-KNOWLEDGE_VERSION = "coreprime-ta-economy-1"
+KNOWLEDGE_VERSION = "coreprime-ta-economy-2"
 KNOWLEDGE_CHECKED = "2026-12-19"
 
 RULES: tuple[dict[str, Any], ...] = (
@@ -13,6 +13,12 @@ RULES: tuple[dict[str, Any], ...] = (
         "tags": ("economy", "metal", "energy"),
         "text": "Металлоэкстрактор тратит энергию; если в конкретную секунду расход не оплачен, он не добывает металл. Поэтому оценивай доступный запас и изменение ресурсов вместе, а не только число построенных экстракторов.",
         "source": "https://guide.coreprime.net/ru/ta/mechanics/metal-extractors/",
+    },
+    {
+        "id": "cp-ta-arm-solar-cost-output",
+        "tags": ("economy", "energy", "construction", "metal"),
+        "text": "Солнечный коллектор ARM стоит 145 металла и 760 энергии и даёт 20 энергии в секунду. Перед повышением цели оценивай, может ли текущий запас и поток металла оплатить постройку без чрезмерного ущерба другим задачам; сравнивай энергодефицит с ожидаемой мощностью, учитывая задержку строительства.",
+        "source": "https://guide.coreprime.net/ru/ta/units/armsolar/",
     },
     {
         "id": "cp-ta-metal-extractor-placement",
@@ -52,9 +58,9 @@ def relevant_rules(observation: dict[str, Any], policy: Any, *, enabled: bool = 
 
     phase = str(getattr(policy, "phase", ""))
     task_active = getattr(policy, "extra_solar_pending", None) is not None
-    selected = [RULES[0], RULES[1], RULES[2]]
+    selected = [RULES[0], RULES[1], RULES[2], RULES[3]]
     if task_active or phase.startswith("build_"):
-        selected.append(RULES[3])
+        selected.append(RULES[4])
     return {
         "enabled": True,
         "version": KNOWLEDGE_VERSION,
