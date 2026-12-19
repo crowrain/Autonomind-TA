@@ -335,6 +335,11 @@ function render(result) {
   text('own-count', own ? number(own.length) : '—'); text('enemy-count', enemies ? number(enemies.length) : '—'); text('radar-count', contacts ? number(contacts.length) : '—');
   text('commander-state', commander ? 'В наблюдении' : 'Нет данных'); text('commander-type', commander ? `${unitName(commander)} (${commander.side || commander.type})` : null);
   text('commander-health', commander ? number(commander.health) : '—'); text('commander-order', commander && commander.order);
+  const defense = run && selectedRun === activeId && followLatest && run.defense;
+  const defenseStates = {retreat: 'Отступает', waiting: 'Ожидает безопасности', resume: 'Возвращается к задачам', resuming: 'Возобновляет строительство', completed: 'Строительство завершено', order_refused: 'Приказ отклонён'};
+  const defenseReason = defense && defense.reason && (defense.reason.startsWith('visible_threat:')
+    ? `видимая угроза: ${unitName({type: defense.reason.split(':')[1]})}` : 'потеря прочности, источник неизвестен');
+  text('commander-defense', defense ? `${defenseStates[defense.state] || defense.state} · ${defenseReason}${Array.isArray(defense.point) ? ` · точка ${defense.point.join(', ')}` : ''}${defense.task ? ` · задача: ${unitName({type: defense.task.type})}` : ''}` : 'Защитных действий пока нет');
   text('commander-position', commander && Array.isArray(commander.position) ? commander.position.join(', ') : '—');
   renderResource('metal', observation && observation.economy && observation.economy.metal);
   renderResource('energy', observation && observation.economy && observation.economy.energy);

@@ -84,6 +84,7 @@ class FirstBattleTests(unittest.TestCase):
 
     def test_factory_rebuild_waits_for_nearby_visible_unit(self):
         self.launch()
+        self.policy.defense_enabled = False
         self.commander['order'] = 'Standby'
         self.own = [u for u in self.own if u['type'] not in ('ARMTHUND', 'ARMAP')]
         enemy = unit(90, 'CORLEVLR', owner=1, position=[704, 86, 1744])
@@ -110,6 +111,7 @@ class FirstBattleTests(unittest.TestCase):
 
     def test_energy_goal_retries_timed_out_order_and_respects_enemy(self):
         self.commander['order'] = 'Standby'
+        self.policy.defense_enabled = False
         self.policy.index = 3
         self.policy.energy_target = 2
         self.own += [unit(10, 'ARMSOLAR'), unit(12, 'ARMAP')]

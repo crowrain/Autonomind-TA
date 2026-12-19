@@ -112,7 +112,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
 
 def journal_view(path: Path) -> dict[str, Any]:
     view: dict[str, Any] = {"last_sequence": 0, "observation": None, "events": [],
-                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None, "economy_task": None}
+                            "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None, "economy_task": None, "defense": None}
     if not path.exists():
         return view
     if path.stat().st_size > MAX_JOURNAL_BYTES:
@@ -142,6 +142,8 @@ def journal_view(path: Path) -> dict[str, Any]:
                 view["llm_decision"] = data
             elif kind == "economy_task":
                 view["economy_task"] = data
+            elif kind == "defense":
+                view["defense"] = data
             elif kind in ("run_finished", "run_failed"):
                 view["terminal_data"] = data
                 view["terminal"] = kind

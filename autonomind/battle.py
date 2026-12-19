@@ -13,6 +13,7 @@ from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
+from .defense import CommanderDefense, armed_types, point as unit_point
 from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
@@ -76,7 +77,8 @@ class FirstBattlePolicy:
     }
 
     def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False,
-                 metal_map: dict[str, Any] | None = None):
+                 metal_map: dict[str, Any] | None = None, defense_catalog: dict[str, Any] | None = None,
+                 defense_enabled: bool = True):
         if commander.get("type") != "ARMCOM" or not isinstance(commander.get("position"), list):
             raise BattleError("First battle requires the ARM commander")
         if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
@@ -95,6 +97,7 @@ class FirstBattlePolicy:
                             max(0, min(height - 1, height - z - 300))]
         self.index = 0
         self.pending_tick: int | None = None
+        self.opening_point: list[int] | None = None
         self.opening_site_index = {"ARMSOLAR": 0, "ARMAP": 0}
         self.launched = False
         self.current_target: int | None = None
@@ -115,11 +118,21 @@ class FirstBattlePolicy:
         self.coordinate_economy = coordinate_economy
         self.wave_started = False
         self.width, self.height = width, height
+        catalog = defense_catalog or {'types': [{'type': 'ARMCOM', 'weapons': ['unknown']}]}
+        self.defense = CommanderDefense(width, height, armed_types(catalog),
+            {u['type'].upper() for u in catalog['types'] if isinstance(u, dict) and isinstance(u.get('type'), str)
+             and isinstance(u.get('weapons'), list) and all(isinstance(w, str) for w in u['weapons'])})
+        self.defense_enabled = defense_enabled
+        self.defense_status: dict[str, Any] | None = None
 
     def metal_site(self) -> dict[str, Any]:
         if self.metal_site_index < len(self.metal_sites):
             return {**self.metal_sites[self.metal_site_index], "source": "map.info"}
         return {"point": self.metal_fallback, "source": "opening_fallback"}
+
+    def _remember_opening_point(self, point: list[int]) -> list[int]:
+        self.opening_point = point
+        return point
 
     def retry_metal_site(self) -> bool:
         """Advance to another candidate (then the original fixed site) after a failed placement."""
@@ -147,6 +160,44 @@ class FirstBattlePolicy:
         if commander is None:
             self.phase = "commander_lost"
             return self.phase, None, "commander_lost"
+        if self.defense_status and self.defense_status.get('state') == 'resuming':
+            target = next((u for u in own if u.get('id') == self.defense_status.get('target')), None)
+            if target and target.get('build') == 100:
+                self.defense_status = {**self.defense_status, 'state': 'completed'}
+        enemies = [u for u in units if u.get('owner') != player]
+        if self.defense_enabled:
+            task = None
+            if self.index < len(self.buildings) and self.pending_tick is not None:
+                task = {'type': self.buildings[self.index][0], 'point': self.opening_point, 'kind': 'opening'}
+            elif self.extra_solar_pending:
+                task = {'type': 'ARMSOLAR', 'point': self.extra_solar_pending['point'], 'kind': 'extra_solar'}
+            action, state = self.defense.evaluate(tick, commander, enemies, task)
+            if state != 'none':
+                self.defense_status = {'state': state, 'reason': self.defense.reason,
+                                       'point': self.defense.destination,
+                                       'task': self.defense.interrupted}
+            if state in ('retreat', 'waiting'):
+                self.phase = 'commander_retreat' if state == 'retreat' else 'commander_evading'
+                return self.phase, action, None
+            if state == 'resume':
+                interrupted = self.defense.interrupted
+                self.defense.interrupted = None
+                if interrupted:
+                    location = interrupted.get('point')
+                    frames = [u for u in own if u.get('type') == interrupted['type'] and u.get('build') != 100
+                              and unit_point(u) is not None and isinstance(location, list)
+                              and (unit_point(u)[0] - location[0]) ** 2 + (unit_point(u)[1] - location[1]) ** 2 <= 128 ** 2]
+                    if interrupted['kind'] == 'opening':
+                        self.pending_tick = tick if frames else None
+                    else:
+                        if frames and self.extra_solar_pending:
+                            self.extra_solar_pending['tick'] = tick
+                        else:
+                            self.extra_solar_pending = None
+                    if frames:
+                        self.phase = 'resume_construction'
+                        self.defense_status = {**self.defense_status, 'state': 'resuming', 'target': frames[0]['id']}
+                        return self.phase, {'units': [self.commander_id], 'kind': 'repair', 'target': frames[0]['id'], 'append': False}, None
         while self.index < len(self.buildings):
             typ, dx, dz = self.buildings[self.index]
             self.phase = f"build_{typ.lower()}"
@@ -174,7 +225,7 @@ class FirstBattlePolicy:
                             return self.phase, None, f"construction_no_site:{typ}"
                         self.pending_tick = tick
                 return self.phase, {"units": [self.commander_id], "kind": "build", "type": typ,
-                                    "point": point}, None
+                                    "point": self._remember_opening_point(point)}, None
             unfinished = any(u.get("type") == typ and u.get("build") != 100 for u in own)
             if tick - self.pending_tick >= 600 and commander.get("order") == "Standby" and not unfinished:
                 if self.retry_opening_site(typ):
@@ -210,7 +261,7 @@ class FirstBattlePolicy:
         critical_energy = (type(amount) in (int, float) and type(storage) in (int, float)
                            and storage > 0 and amount / storage <= 0.1)
         nearby_enemy = (isinstance(pos, list) and len(pos) == 3 and any(
-            u.get("owner") != player and isinstance(u.get("position"), list) and len(u["position"]) == 3
+            u.get("owner") != player and (not self.defense_enabled or self.defense.is_threat(u)) and isinstance(u.get("position"), list) and len(u["position"]) == 3
             and all(type(v) is int for v in (pos[0], pos[2], u["position"][0], u["position"][2]))
             and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 600 ** 2
             for u in units))
@@ -415,6 +466,7 @@ async def execute(args: argparse.Namespace) -> None:
                 raise BattleError("Air battle requires the requested map, ARM and fixed start")
             commander_catalog = await client.tool("units.types", {"type": "ARMCOM"})
             factory_catalog = await client.tool("units.types", {"type": "ARMAP"})
+            defense_catalog = await client.tool("units.types")
             verify_catalog(commander_catalog, factory_catalog)
             build_options = {typ: next(unit["builds"] for unit in catalog["types"]
                                        if unit.get("type") == typ)
@@ -429,7 +481,8 @@ async def execute(args: argparse.Namespace) -> None:
             if len(commanders) != 1:
                 raise BattleError("Expected one local ARM commander")
             policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"),
-                                       coordinate_economy=bool(profile), metal_map=map_info if profile else None)
+                                       coordinate_economy=bool(profile), metal_map=map_info if profile else None,
+                                       defense_catalog=defense_catalog)
             cursor, events = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
@@ -444,6 +497,7 @@ async def execute(args: argparse.Namespace) -> None:
             previous_llm_observation = None
             last_applied_order = None
             previous_economy_task = None
+            previous_defense_status = None
             commander_lost_deadline: int | None = None
             while observation["tick"] < end_tick:
                 if observation["game"].get("game_over"):
@@ -493,6 +547,9 @@ async def execute(args: argparse.Namespace) -> None:
                     journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback",
                                  "error": "plan_expired"})
                 phase, command, terminal = policy.decide(observation)
+                if policy.defense_status != previous_defense_status:
+                    journal.append('defense', {'tick': observation['tick'], **policy.defense_status})
+                    previous_defense_status = policy.defense_status.copy()
                 if terminal == "commander_lost":
                     # OA may finish the match several ticks after the destruction event.
                     # Wait without issuing orders; never infer a winner from the loss alone.
@@ -536,7 +593,12 @@ async def execute(args: argparse.Namespace) -> None:
                     order, step = await asyncio.gather(order_task, step_task, return_exceptions=True)
                     if isinstance(step, BaseException):
                         raise step
-                    if isinstance(order, MCPToolError) and phase == "build_extra_solar":
+                    if isinstance(order, MCPToolError) and phase in ('commander_retreat', 'resume_construction'):
+                        journal.append('order_rejected', {'tick': observation['tick'], 'error': str(order), 'phase': phase})
+                        policy.defense_status = {**policy.defense_status, 'state': 'order_refused'}
+                        journal.append('defense', {'tick': observation['tick'], **policy.defense_status})
+                        previous_defense_status = policy.defense_status.copy()
+                    elif isinstance(order, MCPToolError) and phase == "build_extra_solar":
                         policy.extra_solar_bad_sites.add(tuple(policy.extra_solar_pending["point"]))
                         policy.extra_solar_pending = None
                         journal.append("order_rejected", {"tick": observation["tick"], "error": str(order)})
