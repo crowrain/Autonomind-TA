@@ -76,6 +76,7 @@ class BaselinePolicy:
     def __init__(self, catalog: dict[str, Any], map_info: dict[str, Any],
                  config: dict[str, int] | None = None):
         self.config = dict(DEFAULT_CONFIG)
+        self.allow_risky_actions = True
         supplied = config or {}
         if set(supplied) - set(DEFAULT_CONFIG):
             raise BaselineError("Unknown baseline settings")
@@ -523,7 +524,8 @@ class BaselinePolicy:
 
         actions.extend(self._factory_orders(own, queues))
         radar = observation.get("radar_contacts") or []
-        actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
+        if self.allow_risky_actions:
+            actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
         return Decision(actions, notes, [task.view() for task in self.tasks.values()])
 
     def summary(self) -> dict[str, Any]:

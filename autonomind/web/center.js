@@ -23,6 +23,8 @@ let followLatest = true;
 let playbackTimer = null;
 let lastRunList = 0;
 let knownActiveId = '';
+let llmProfile = null;
+let llmBusy = false;
 
 function notice(message, error = false) {
   if (!error && Date.now() < errorUntil) return;
@@ -221,6 +223,10 @@ function render(result) {
   else if (running && pendingControl) controlLabel = 'Ожидание подтверждения запроса';
   if (running && controlState && typeof controlState.tick === 'number') controlLabel += ` · тик ${number(controlState.tick)}`;
   text('control-state', controlLabel);
+  const llm = run && run.parameters && run.parameters.scenario === 'llm-baseline' ? run.llm_decision : null;
+  const llmStates = {accepted: 'План принят', retained: 'Сохранён прежний план', fallback: 'Резервные правила'};
+  const llmText = llm ? `${llmStates[llm.status] || llm.status} · тик ${number(llm.tick)}${llm.plan ? ` · группа ${llm.plan.attack_group}, очередь ${llm.plan.factory_queue}, строители ${llm.plan.max_builders}, новая разведка/атака ${llm.plan.risk ? 'да' : 'нет'}` : ''}${llm.metrics && Number.isFinite(llm.metrics.latency_ms) ? ` · ${number(llm.metrics.latency_ms)} мс` : ''}${llm.error ? ` · ${llm.error}` : ''}` : 'Нет решения LLM для текущего матча';
+  text('llm-plan', llmText); text('llm-decision', llm ? (llmStates[llm.status] || llm.status) : '—');
   const battle = run && run.parameters && run.parameters.scenario === 'first-battle' ? run : null;
   const battlePhases = {prepare: 'Подготовка', build_armsolar: 'Строительство электростанции', build_armmex: 'Добыча металла', build_armap: 'Строительство авиазавода', produce_aircraft: 'Производство авиации', scout: 'Разведка', engage: 'Атака', engage_last_order: 'Выполняется последний приказ', aircraft_lost: 'Авиация потеряна', commander_lost: 'Командир потерян'};
   const reasons = {tick_limit: 'достигнут лимит тиков', aircraft_lost: 'авиация потеряна', commander_lost: 'командир потерян', factory_lost: 'завод потерян', production_timeout: 'превышено время производства', game_over: 'игра завершена'};
@@ -260,6 +266,7 @@ async function refresh() {
   polling = true;
   try {
     const state = await request('/api/v1/status'); connected = true;
+    if (!llmProfile) { try { applyProfile(await request('/api/v1/llm/profile')); } catch (error) { text('llm-message', `Профиль недоступен: ${error.message}`); } }
     const activeId = (state.run && state.run.request_id) || '';
     if (activeId && activeId !== knownActiveId && (!selectedRun || (followLatest && selectedRun === knownActiveId))) chooseRun(activeId, true);
     knownActiveId = activeId;
@@ -276,15 +283,56 @@ async function refresh() {
 el('token-form').addEventListener('submit', event => {
   event.preventDefault(); token = el('token').value.trim();
   if (!token) return;
-  sessionStorage.setItem('autonomind-token', token); el('token').value = ''; refresh();
+  sessionStorage.setItem('autonomind-token', token); llmProfile = null; el('token').value = ''; refresh();
 });
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = scenario === 'first-battle';
   el('ticks').value = battle ? 480 : 120;
-  el('chunks').value = battle ? 100 : scenario === 'baseline' ? 50 : 3;
+  el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
   el('sample-ticks').value = battle ? 120 : 30;
   el('pace-ms').value = battle ? '250' : '1500';
+});
+function applyProfile(profile) {
+  llmProfile = profile;
+  el('llm-url').value = profile.base_url; el('llm-timeout').value = profile.timeout;
+  el('llm-interval').value = profile.interval_ticks; el('llm-valid').value = profile.valid_ticks;
+  selectModels([profile.model], profile.model);
+  text('llm-message', `Профиль версии ${profile.version}. Проверьте сервер и модель.`);
+}
+function selectModels(models, selected) {
+  const selector = el('llm-model'); selector.replaceChildren();
+  for (const id of [...new Set([selected, ...models])].filter(Boolean)) {
+    const option = document.createElement('option'); option.value = id; option.textContent = id; selector.append(option);
+  }
+  selector.value = selected;
+}
+function profileFromForm() {
+  return {base_url: el('llm-url').value.trim(), model: el('llm-model').value,
+          timeout: Number(el('llm-timeout').value), interval_ticks: Number(el('llm-interval').value),
+          valid_ticks: Number(el('llm-valid').value), version: llmProfile ? llmProfile.version : 1};
+}
+async function llmOperation(kind) {
+  if (!connected || llmBusy) return;
+  llmBusy = true; text('llm-message', kind === 'probe' ? 'Проверка модели: загрузка может занять время…' : 'Поиск моделей…');
+  try {
+    const profile = profileFromForm();
+    const result = await request(`/api/v1/llm/${kind}`, 'POST', profile);
+    if (kind === 'models') { selectModels(result.models || [], profile.model); text('llm-message', `Найдено моделей: ${(result.models || []).length}. Выберите модель и сохраните профиль.`); }
+    else { text('llm-message', `Модель ответила корректным планом за ${number(result.metrics.latency_ms)} мс. Сохраните профиль.`); text('llm-badge', 'LLM: проверена'); }
+  } catch (error) { text('llm-message', `Ошибка: ${error.message}`); text('llm-badge', 'LLM: ошибка проверки'); }
+  finally { llmBusy = false; }
+}
+for (const id of ['llm-url', 'llm-model', 'llm-timeout', 'llm-interval', 'llm-valid']) {
+  el(id).addEventListener('change', () => { text('llm-badge', 'LLM: не проверена'); text('llm-message', 'Настройки изменены; проверьте модель и сохраните профиль.'); });
+}
+el('llm-models').addEventListener('click', () => llmOperation('models'));
+el('llm-probe').addEventListener('click', () => llmOperation('probe'));
+el('llm-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!connected || llmBusy) return; llmBusy = true;
+  try { const profile = await request('/api/v1/llm/profile', 'POST', profileFromForm()); applyProfile(profile); text('llm-message', `Профиль версии ${profile.version} сохранён для следующих матчей.`); }
+  catch (error) { text('llm-message', `Профиль не сохранён: ${error.message}`); }
+  finally { llmBusy = false; }
 });
 el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
