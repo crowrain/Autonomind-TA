@@ -18,6 +18,7 @@ from .experiment import observe, read_events
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, MCPToolError, OAClient
 from .policy import Action, BaselineError, BaselinePolicy, DEFAULT_CONFIG
+from .terrain import terrain_from_map
 from .visibility import VisibilityError
 
 
@@ -136,7 +137,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             if expected is not None and recorded != config:
                 raise JournalError("Replay settings, policy, engine or game-data fingerprint differ")
             journal.append("run_started", config)
-            journal.append("match_started", {"setup": setup, "server": client.server})
+            match_data = {"setup": setup, "server": client.server}
+            if expected is None or "terrain" in expected[journal.sequence]["data"]:
+                match_data["terrain"] = terrain_from_map(map_info)
+            journal.append("match_started", match_data)
             observation = await observe(client)
             player = observation["player"]
             cursor, events = await read_events(client, 0, player)

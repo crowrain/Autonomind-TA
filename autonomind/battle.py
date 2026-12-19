@@ -17,6 +17,7 @@ from .journal import Journal, JournalError
 from .llm import LLMError, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, OAClient
 from .visibility import VisibilityError, player_events
+from .terrain import terrain_from_map
 
 
 class BattleError(ValueError):
@@ -217,7 +218,8 @@ async def execute(args: argparse.Namespace) -> None:
                            await client.tool("units.types", {"type": "ARMAP"}))
             map_info = await client.tool("map.info", {"cell": 64})
             journal.append("match_started", {"setup": setup, "server": client.server,
-                                             "map": {"width": map_info.get("width"), "height": map_info.get("height")}})
+                                             "map": {"width": map_info.get("width"), "height": map_info.get("height")},
+                                             "terrain": terrain_from_map(map_info)})
             observation = await observe(client)
             player = observation["player"]
             commanders = [u for u in observation["units"] if u.get("owner") == player and u.get("type") == "ARMCOM"]

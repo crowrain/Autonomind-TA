@@ -25,6 +25,31 @@ let lastRunList = 0;
 let knownActiveId = '';
 let llmProfile = null;
 let llmBusy = false;
+let terrain = null, terrainPicture = null;
+let mapZoom = 1, mapX = 0, mapY = 0, drag = null;
+function applyMapTransform() {
+  const wrap = el('map-wrap');
+  mapX = Math.max(-wrap.clientWidth * (mapZoom - 1) / 2, Math.min(wrap.clientWidth * (mapZoom - 1) / 2, mapX));
+  mapY = Math.max(-wrap.clientHeight * (mapZoom - 1) / 2, Math.min(wrap.clientHeight * (mapZoom - 1) / 2, mapY));
+  el('map').style.transform = `translate(${mapX}px, ${mapY}px) scale(${mapZoom})`;
+  text('map-zoom', `${Math.round(mapZoom * 100)}%`);
+}
+function changeZoom(value) { mapZoom = Math.max(1, Math.min(6, value)); applyMapTransform(); }
+function setTerrain(value) {
+  terrain = value; terrainPicture = null;
+  if (!value || !Number.isInteger(value.cells_x) || !Number.isInteger(value.cells_z) || value.cells_x <= 0 || value.cells_z <= 0 || value.cells_x * value.cells_z > 1000000 || !Number.isFinite(value.width) || !Number.isFinite(value.height) || !Number.isFinite(value.cell) || !Number.isFinite(value.sea) || !Array.isArray(value.heights) || value.heights.length !== value.cells_x * value.cells_z || value.heights.some(h => !Number.isInteger(h) || h < 0 || h > 255)) { terrain = null; return; }
+  const picture = document.createElement('canvas'); picture.width = value.cells_x; picture.height = value.cells_z;
+  const context = picture.getContext('2d'), pixels = context.createImageData(picture.width, picture.height);
+  for (let z = 0; z < picture.height; z++) for (let x = 0; x < picture.width; x++) {
+    const i = z * picture.width + x, h = value.heights[i];
+    const shade = Math.max(-35, Math.min(35, (value.heights[Math.max(0, z - 1) * picture.width + Math.max(0, x - 1)] - h) * 2));
+    const land = Math.max(0, Math.min(75, (h - value.sea) * 2));
+    const color = h < value.sea ? [24, 55, 66] : [70 + land, 83 + land * .8, 63 + land * .6];
+    for (let c = 0; c < 3; c++) pixels.data[i * 4 + c] = Math.max(0, Math.min(255, color[c] + shade));
+    pixels.data[i * 4 + 3] = 255;
+  }
+  context.putImageData(pixels, 0, 0); terrainPicture = picture;
+}
 
 function notice(message, error = false) {
   if (!error && Date.now() < errorUntil) return;
@@ -93,6 +118,7 @@ function chooseRun(runId, follow) {
     selectedRun = runId;
     frames = [];
     frameIndex = 0;
+    setTerrain(null); mapZoom = 1; mapX = mapY = 0; applyMapTransform();
     lastRunList = 0;
   }
   followLatest = follow;
@@ -135,6 +161,7 @@ async function updateHistory() {
   for (let page = 0; page < 5; page++) {
     const data = await request(`/api/v1/history?run_id=${encodeURIComponent(requested)}&after=${after}`);
     if (selectedRun !== requested) return;
+    if (!terrain && data.terrain) setTerrain(data.terrain);
     for (const frame of data.observations || []) {
       if (frames.length >= 5001) { notice('Показаны первые 5001 снимок журнала.', true); return; }
       frames.push(frame);
@@ -154,13 +181,17 @@ function drawMap(observation) {
   canvas.width = Math.max(1, Math.round(grid.w * scale)); canvas.height = Math.max(1, Math.round(grid.h * scale));
   const sx = canvas.width / grid.w, sy = canvas.height / grid.h;
   ctx.fillStyle = '#080909'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const terrainMatches = terrainPicture && terrain.width <= grid.w * grid.cell && terrain.height <= grid.h * grid.cell && terrain.width >= grid.w * grid.cell * .95 && terrain.height >= grid.h * grid.cell * .95;
+  text('terrain-status', terrainMatches ? `Рельеф: ${terrain.name || 'карта'} · высоты OA` : 'Рельеф для записи недоступен');
+  if (terrainMatches) ctx.drawImage(terrainPicture, 0, 0, canvas.width * terrain.width / (grid.w * grid.cell), canvas.height * terrain.height / (grid.h * grid.cell));
   let offset = 0;
   for (const run of grid.rle) {
     if (!Array.isArray(run) || run.length !== 2 || !Number.isInteger(run[0]) || run[0] <= 0 || ![0, 1].includes(run[1]) || offset + run[0] > grid.w * grid.h) { el('map-empty').hidden = false; return; }
     let remaining = run[0];
     while (remaining > 0) {
       const x = offset % grid.w, y = Math.floor(offset / grid.w), count = Math.min(remaining, grid.w - x);
-      if (run[1] === 1) { ctx.fillStyle = '#343a35'; ctx.fillRect(x * sx, y * sy, count * sx + 0.5, sy + 0.5); }
+      if (terrainMatches) { if (run[1] === 0) { ctx.fillStyle = 'rgba(0,0,0,.62)'; ctx.fillRect(x * sx, y * sy, count * sx + 0.5, sy + 0.5); } }
+      else if (run[1] === 1) { ctx.fillStyle = '#343a35'; ctx.fillRect(x * sx, y * sy, count * sx + 0.5, sy + 0.5); }
       offset += count; remaining -= count;
     }
   }
@@ -399,5 +430,14 @@ el('history-play').addEventListener('click', () => {
     if (lastState) render(lastState);
   }, 750);
 });
+el('map-plus').addEventListener('click', () => changeZoom(mapZoom * 1.25));
+el('map-minus').addEventListener('click', () => changeZoom(mapZoom / 1.25));
+el('map-reset').addEventListener('click', () => { mapX = mapY = 0; changeZoom(1); });
+const mapWrap = el('map-wrap');
+mapWrap.addEventListener('wheel', event => { event.preventDefault(); changeZoom(mapZoom * (event.deltaY < 0 ? 1.2 : 1 / 1.2)); }, {passive: false});
+mapWrap.addEventListener('pointerdown', event => { if (event.button !== 0 || mapZoom === 1) return; drag = {id: event.pointerId, x: event.clientX, y: event.clientY, startX: mapX, startY: mapY}; mapWrap.setPointerCapture(event.pointerId); mapWrap.classList.add('dragging'); });
+mapWrap.addEventListener('pointermove', event => { if (!drag || drag.id !== event.pointerId) return; mapX = drag.startX + event.clientX - drag.x; mapY = drag.startY + event.clientY - drag.y; applyMapTransform(); });
+for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) mapWrap.addEventListener(name, () => { drag = null; mapWrap.classList.remove('dragging'); });
+window.addEventListener('resize', applyMapTransform);
 if (token) refresh();
 setInterval(refresh, 1000);

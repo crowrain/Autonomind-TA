@@ -75,6 +75,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
     next_after = after
     previous = 0
     has_more = False
+    terrain = None
     with path.open(encoding="utf-8") as source:
         for line in source:
             if not line.endswith("\n"):
@@ -87,6 +88,8 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
                     or record["seq"] != previous + 1 or not isinstance(record.get("data"), dict)):
                 raise CenterError("Invalid journal sequence")
             previous = record["seq"]
+            if record.get("kind") == "match_started":
+                terrain = record["data"].get("terrain")
             if record.get("kind") != "observation" or previous <= after:
                 continue
             if len(observations) == limit:
@@ -94,7 +97,7 @@ def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
                 break
             observations.append({"seq": previous, "observation": record["data"]})
             next_after = previous
-    return {"observations": observations, "next_after": next_after, "has_more": has_more}
+    return {"observations": observations, "next_after": next_after, "has_more": has_more, "terrain": terrain}
 
 
 def journal_view(path: Path) -> dict[str, Any]:

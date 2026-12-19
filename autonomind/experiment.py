@@ -15,6 +15,7 @@ from .control import StepGate
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, OAClient
 from .visibility import VisibilityError, player_events, player_observation
+from .terrain import terrain_from_map
 
 
 def parse_scenario(value: Any, chunks: int) -> dict[str, Any]:
@@ -112,7 +113,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
             setup = await start_skirmish(client, args.expected_map)
-            journal.append("match_started", {"setup": setup, "server": client.server})
+            match_data = {"setup": setup, "server": client.server}
+            if expected is None or "terrain" in expected[journal.sequence]["data"]:
+                match_data["terrain"] = terrain_from_map(await client.tool("map.info", {"cell": 64}))
+            journal.append("match_started", match_data)
             observation = await observe(client)
             player = observation["player"]
             cursor, events = await read_events(client, 0, player)
