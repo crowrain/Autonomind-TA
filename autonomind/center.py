@@ -18,6 +18,7 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
+WEB = Path(__file__).resolve().parent / "web"
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 
 
@@ -130,7 +131,13 @@ class Center:
             if self.current is None or self.process is None:
                 return {"state": "idle", "run": None}
             returncode = self.process.poll()
-            view = journal_view(self.current["journal"])
+            try:
+                view = journal_view(self.current["journal"])
+                view_error = None
+            except (OSError, UnicodeError, CenterError) as error:
+                view = {"last_sequence": 0, "observation": None, "events": [],
+                        "terminal": None, "failure": None}
+                view_error = str(error)
             if returncode is None:
                 state = "running"
             elif self.stopped:
@@ -141,7 +148,7 @@ class Center:
                 state = "failed"
             return {"state": state, "run": {"request_id": self.current["request_id"],
                     "parameters": self.current["parameters"], "exit_code": returncode,
-                    "journal": self.current["journal"].name, **view}}
+                    "journal": self.current["journal"].name, "view_error": view_error, **view}}
 
     def stop(self) -> bool:
         with self.lock:
@@ -176,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def authorized(self) -> bool:
+    def valid_host_and_origin(self) -> bool:
         host = self.headers.get("Host", "")
         port = self.server.server_address[1]
         if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
@@ -186,12 +193,38 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
             self.send_json(403, {"error": "Invalid Origin"})
             return False
+        return True
+
+    def authorized(self) -> bool:
+        if not self.valid_host_and_origin():
+            return False
         if not secrets.compare_digest(self.headers.get("X-Autonomind-Token", ""), self.server.token):
             self.send_json(401, {"error": "Invalid token"})
             return False
         return True
 
     def do_GET(self) -> None:
+        assets = {"/": ("index.html", "text/html; charset=utf-8"),
+                  "/center.css": ("center.css", "text/css; charset=utf-8"),
+                  "/center.js": ("center.js", "text/javascript; charset=utf-8")}
+        if self.path in assets:
+            if not self.valid_host_and_origin():
+                return
+            filename, content_type = assets[self.path]
+            try:
+                payload = (WEB / filename).read_bytes()
+            except OSError:
+                self.send_json(500, {"error": "UI asset unavailable"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if not self.authorized():
             return
         if self.path != "/api/v1/status":
@@ -247,7 +280,7 @@ def main() -> int:
     try:
         center = Center(args.oa_bin, args.game_dir, args.runs_dir)
         server = CenterServer(args.port, center)
-        print(f"API: http://127.0.0.1:{server.server_address[1]}/api/v1/status", flush=True)
+        print(f"Command center: http://127.0.0.1:{server.server_address[1]}/", flush=True)
         print(f"X-Autonomind-Token: {server.token}", flush=True)
         try:
             server.serve_forever()
