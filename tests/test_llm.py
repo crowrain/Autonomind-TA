@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from autonomind.baseline import apply_llm_fallback
 from autonomind.center import Center
-from autonomind.llm import DEFAULT_PROFILE, LLMError, context, plan, validate_plan, validate_profile
+from autonomind.llm import DEFAULT_PROFILE, LLMError, battle_context, context, plan, validate_plan, validate_profile
 from test_baseline import catalog, map_info, observation, unit
 from autonomind.policy import BaselinePolicy
 
@@ -58,6 +58,31 @@ class LLMTests(unittest.TestCase):
         self.assertEqual(result['visible_enemy_types'], {'CORAK': 1})
         self.assertNotIn('position', json.dumps(result))
         self.assertNotIn('22', json.dumps(result))
+
+    def test_air_context_tracks_own_economy_and_available_builders(self):
+        class Policy:
+            phase = 'produce_aircraft'
+            group_size = 3
+            allow_risky_actions = True
+
+        commander = {**unit(1, 'ARMCOM', (100, 100)), 'order': 'Standby'}
+        factory = {**unit(2, 'ARMAP', (200, 200)), 'order': 'BuildingBuild'}
+        enemy = {**unit(22, 'CORAK', (300, 300), owner=1), 'order': 'SECRET'}
+        state = observation([commander, factory, enemy], 1800)
+        state['economy'] = {'metal': {'amount': 10, 'storage': 100, 'income': 2, 'expense': 4},
+                            'energy': {'amount': 200, 'storage': 1000}}
+        previous = {'tick': 0, 'economy': {'metal': {'amount': 25}, 'energy': {'amount': 250}}}
+        result = battle_context(state, Policy(), {'ARMCOM': ['ARMAP'], 'ARMAP': ['ARMTHUND']},
+                                previous, {'kind': 'factory', 'applied_tick': 120, 'type': 'ARMTHUND'})
+        self.assertEqual(result['economy_indicators']['metal'],
+                         {'storage_fraction': 0.1, 'change_since_previous': -15})
+        self.assertEqual(result['previous_economy_tick'], 0)
+        self.assertEqual(result['own_builders_and_factories']['ARMCOM']['orders'], {'Standby': 1})
+        self.assertEqual(result['own_builders_and_factories']['ARMAP']['build_options'], ['ARMTHUND'])
+        self.assertEqual(result['last_applied_order']['kind'], 'factory')
+        self.assertNotIn('SECRET', json.dumps(result))
+        self.assertNotIn('position', json.dumps(result))
+        self.assertEqual(battle_context(state, Policy())['previous_economy_tick'], None)
 
     def test_plan_parses_validated_model_output(self):
         values = {'attack_group': 4, 'factory_queue': 2, 'max_builders': 2, 'risk': True}

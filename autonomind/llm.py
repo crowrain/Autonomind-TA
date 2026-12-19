@@ -140,12 +140,36 @@ def plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any]
     return validated, metrics
 
 
-def battle_context(observation: dict[str, Any], policy: Any) -> dict[str, Any]:
+def battle_context(observation: dict[str, Any], policy: Any,
+                   catalog: dict[str, list[str]] | None = None,
+                   previous: dict[str, Any] | None = None,
+                   last_order: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a compact context from the current player-visible air-battle state."""
     player = observation["player"]
     own = [unit for unit in observation["units"] if unit.get("owner") == player]
     visible = [unit for unit in observation["units"] if unit.get("owner") != player]
-    return {"tick": observation["tick"], "economy": observation.get("economy", {}),
+    economy = observation.get("economy", {})
+    resources = {}
+    for name in ("metal", "energy"):
+        value = economy.get(name, {})
+        amount, storage = value.get("amount"), value.get("storage")
+        if type(amount) in (int, float) and type(storage) in (int, float) and storage > 0:
+            resources[name] = {"storage_fraction": round(amount / storage, 3)}
+            old = (previous or {}).get("economy", {}).get(name, {}).get("amount")
+            old_tick = (previous or {}).get("tick")
+            if type(old) in (int, float) and type(old_tick) is int and old_tick < observation["tick"]:
+                resources[name]["change_since_previous"] = round(amount - old, 3)
+    roles = {}
+    for typ in ("ARMCOM", "ARMAP"):
+        units = [u for u in own if u.get("type") == typ and u.get("build") == 100]
+        if units:
+            roles[typ] = {"count": len(units), "orders": dict(sorted(Counter(
+                str(u.get("order") or "unknown") for u in units).items())),
+                "build_options": sorted(set((catalog or {}).get(typ, [])))}
+    return {"tick": observation["tick"], "economy": economy,
+            "economy_indicators": resources,
+            "previous_economy_tick": (previous or {}).get("tick"),
+            "own_builders_and_factories": roles, "last_applied_order": last_order,
             "own_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in own).items())),
             "visible_enemy_types": dict(sorted(Counter(str(unit.get("type") or "unknown") for unit in visible).items())),
             "radar_contacts": len(observation.get("radar_contacts") or []), "phase": policy.phase,
@@ -167,7 +191,9 @@ def battle_plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[st
     instruction = ("You are an RTS air-battle planner. Use only this player-visible JSON. Return ONLY a JSON object "
                    "with exactly attack_group integer 2..4 (aircraft per production wave) and risk boolean "
                    "(true allows scouting and new attacks against currently visible enemies; false stops issuing "
-                   "new scouting and attack orders). Never infer hidden enemy positions or invent units/orders. /no_think")
+                   "new scouting and attack orders). Economy changes are differences since the previous planning tick, "
+                   "not income rates. An applied order is not necessarily complete. Never infer hidden enemy positions "
+                   "or invent units/orders. /no_think")
     body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],
             "temperature": 0, "max_tokens": 128, "response_format": {"type": "json_object"}}

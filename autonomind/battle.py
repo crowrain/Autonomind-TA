@@ -214,8 +214,12 @@ async def execute(args: argparse.Namespace) -> None:
             setup = await start_skirmish(client, expected_map, select_map=bool(args.map_name))
             if setup.get("MapName") != expected_map or setup.get("Side0") != "Arm" or setup.get("StartLocation") != "Fixed":
                 raise BattleError("Air battle requires the requested map, ARM and fixed start")
-            verify_catalog(await client.tool("units.types", {"type": "ARMCOM"}),
-                           await client.tool("units.types", {"type": "ARMAP"}))
+            commander_catalog = await client.tool("units.types", {"type": "ARMCOM"})
+            factory_catalog = await client.tool("units.types", {"type": "ARMAP"})
+            verify_catalog(commander_catalog, factory_catalog)
+            build_options = {typ: next(unit["builds"] for unit in catalog["types"]
+                                       if unit.get("type") == typ)
+                             for typ, catalog in (("ARMCOM", commander_catalog), ("ARMAP", factory_catalog))}
             map_info = await client.tool("map.info", {"cell": 64})
             journal.append("match_started", {"setup": setup, "server": client.server,
                                              "map": {"width": map_info.get("width"), "height": map_info.get("height")},
@@ -237,6 +241,8 @@ async def execute(args: argparse.Namespace) -> None:
             reason = "tick_limit"
             final_tick = observation["tick"]
             final_outcome = None
+            previous_llm_observation = None
+            last_applied_order = None
             while observation["tick"] < end_tick:
                 if observation["game"].get("game_over"):
                     reason = "game_over"
@@ -249,8 +255,12 @@ async def execute(args: argparse.Namespace) -> None:
                         await gate.checkpoint(observation["tick"])
                 if profile and observation["tick"] >= next_plan_tick:
                     next_plan_tick = observation["tick"] + profile["interval_ticks"]
+                    state = battle_context(observation, policy, build_options,
+                                           previous_llm_observation, last_applied_order)
+                    previous_llm_observation = observation
+                    journal.append("llm_context", state)
                     try:
-                        proposed, metrics = battle_plan(profile, battle_context(observation, policy))
+                        proposed, metrics = battle_plan(profile, state)
                         policy.group_size = proposed["attack_group"]
                         policy.allow_risky_actions = proposed["risk"]
                         plan_valid_until = observation["tick"] + profile["valid_ticks"]
@@ -293,6 +303,9 @@ async def execute(args: argparse.Namespace) -> None:
                     if not (observation["tick"] < order.get("applied_tick", -1) <= observation["tick"] + step_ticks):
                         raise MCPError("Order was not applied during the requested step")
                     journal.append("order_result", {"applied_tick": order["applied_tick"]})
+                    last_applied_order = {"kind": command["kind"], "applied_tick": order["applied_tick"]}
+                    if "type" in command:
+                        last_applied_order["type"] = command["type"]
                 else:
                     step = await client.tool("clock.step", {"ticks": step_ticks})
                 ran, tick = step.get("ran"), step.get("tick")
