@@ -175,6 +175,21 @@ function drawMap(observation) {
     hasPoint = true;
   }
   ctx.stroke();
+  // Connect observed positions of aircraft still present in the selected snapshot.
+  const aircraftIds = (observation.units || []).filter(unit => unit.owner === observation.player && unit.type === 'ARMTHUND').map(unit => unit.id);
+  ctx.strokeStyle = '#55d6cc'; ctx.lineWidth = 1.5;
+  for (const id of aircraftIds) {
+    ctx.beginPath(); let seen = false;
+    for (const frame of frames.slice(0, frameIndex + 1)) {
+      const unit = (frame.observation.units || []).find(item => item.id === id && item.owner === frame.observation.player && item.type === 'ARMTHUND');
+      const pos = unit && unit.position;
+      if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[2]) || pos[0] < 0 || pos[2] < 0 || pos[0] >= grid.w * grid.cell || pos[2] >= grid.h * grid.cell) { seen = false; continue; }
+      const x = pos[0] / grid.cell * sx, y = pos[2] / grid.cell * sy;
+      if (seen) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      seen = true;
+    }
+    ctx.stroke();
+  }
   function marker(x, z, color, size) {
     if (!Number.isFinite(x) || !Number.isFinite(z) || x < 0 || z < 0 || x >= grid.w * grid.cell || z >= grid.h * grid.cell) return;
     ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x / grid.cell * sx, z / grid.cell * sy, size, 0, Math.PI * 2); ctx.fill();
@@ -211,7 +226,7 @@ function render(result) {
   const reasons = {tick_limit: 'достигнут лимит тиков', aircraft_lost: 'авиация потеряна', commander_lost: 'командир потерян', factory_lost: 'завод потерян', production_timeout: 'превышено время производства', game_over: 'игра завершена'};
   const decision = battle && battle.battle_decision;
   const terminal = battle && battle.terminal_data;
-  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}` : ''}${terminal && Number.isInteger(terminal.attack_orders) ? ` · приказов атаки: ${terminal.attack_orders}` : ''}` : '');
+  text('battle-status', battle ? `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}${terminal && terminal.reason ? ` · ${reasons[terminal.reason] || terminal.reason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}` : '');
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('connection', connected ? 'API: подключён' : 'API: нет подключения');
@@ -266,7 +281,7 @@ el('token-form').addEventListener('submit', event => {
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = scenario === 'first-battle';
-  el('ticks').value = battle ? 240 : 120;
+  el('ticks').value = battle ? 480 : 120;
   el('chunks').value = battle ? 100 : scenario === 'baseline' ? 50 : 3;
   el('sample-ticks').value = battle ? 120 : 30;
   el('pace-ms').value = battle ? '250' : '1500';
