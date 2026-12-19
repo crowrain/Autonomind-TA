@@ -1,0 +1,525 @@
+"""Deterministic stage-2 strategy operating only on player-view observations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+
+Point = tuple[int, int]
+
+
+class BaselineError(ValueError):
+    """The loaded game cannot support the fixed baseline."""
+
+
+@dataclass
+class BuildTask:
+    task_id: str
+    role: str
+    unit_type: str
+    created_tick: int
+    point: Point | None = None
+    builder_id: int | None = None
+    status: str = "pending"
+    attempts: int = 0
+    updated_tick: int = 0
+    progress: int = -1
+    last_error: str | None = None
+
+    def view(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id, "role": self.role, "type": self.unit_type,
+            "point": list(self.point) if self.point is not None else None,
+            "builder": self.builder_id, "status": self.status,
+            "attempts": self.attempts, "updated_tick": self.updated_tick,
+            "progress": self.progress, "last_error": self.last_error,
+        }
+
+
+@dataclass(frozen=True)
+class Action:
+    arguments: dict[str, Any]
+    reason: str
+    task_id: str | None = None
+
+    @property
+    def units(self) -> tuple[int, ...]:
+        return tuple(self.arguments["units"])
+
+
+@dataclass
+class Decision:
+    actions: list[Action]
+    notes: list[str]
+    tasks: list[dict[str, Any]]
+
+
+DEFAULT_CONFIG: dict[str, int] = {
+    "version": 1,
+    "metal_target": 3,
+    "energy_target": 3,
+    "max_builders": 2,
+    "factory_queue": 3,
+    "attack_group": 3,
+    "build_stall_ticks": 600,
+    "max_build_attempts": 4,
+    "commander_danger_radius": 360,
+    "base_defense_radius": 900,
+    "scout_arrival_radius": 96,
+}
+
+
+class BaselinePolicy:
+    """A small fixed strategy with explicit build tasks and failure recovery."""
+
+    def __init__(self, catalog: dict[str, Any], map_info: dict[str, Any],
+                 config: dict[str, int] | None = None):
+        self.config = dict(DEFAULT_CONFIG)
+        supplied = config or {}
+        if set(supplied) - set(DEFAULT_CONFIG):
+            raise BaselineError("Unknown baseline settings")
+        self.config.update(supplied)
+        for name, value in self.config.items():
+            if type(value) is not int or value < 1:
+                raise BaselineError(f"Invalid baseline setting: {name}")
+        if self.config["version"] != 1:
+            raise BaselineError("Unsupported baseline version")
+
+        types = catalog.get("types")
+        if not isinstance(types, list) or not types:
+            raise BaselineError("The unit catalogue is empty")
+        self.types: dict[str, dict[str, Any]] = {}
+        for record in types:
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                raise BaselineError("Invalid unit catalogue entry")
+            name = record["type"].upper()
+            self.types[name] = {**record, "type": name,
+                                "builds": [str(item).upper() for item in record.get("builds") or []],
+                                "weapons": list(record.get("weapons") or [])}
+
+        self.width, self.height = map_info.get("width"), map_info.get("height")
+        if any(type(value) is not int or value <= 0 for value in (self.width, self.height)):
+            raise BaselineError("Invalid map dimensions")
+        self.metal: list[Point] = []
+        for spot in map_info.get("metal") or []:
+            if not isinstance(spot, dict):
+                continue
+            x, z = spot.get("x"), spot.get("z")
+            if type(x) is int and type(z) is int and 0 <= x < self.width and 0 <= z < self.height:
+                self.metal.append((x, z))
+        self.metal = sorted(set(self.metal))
+
+        self.tasks: dict[str, BuildTask] = {}
+        self.blocked_points: set[Point] = set()
+        self.rejected_production: set[tuple[int, str]] = set()
+        self.base: Point | None = None
+        self.commander_type: str | None = None
+        self.builder_type: str | None = None
+        self.role_types: dict[str, str] = {}
+        self.combat_types: list[str] = []
+        self.build_sequence: list[str] = []
+        self.sequence_index = 0
+        self.task_sequence = 0
+        self.production_sequence = 0
+        self.scout_sequence = 0
+        self.scout_targets: list[Point] = []
+        self.last_tick = 0
+
+    def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
+        if self.commander_type is not None:
+            return
+        commanders = [unit for unit in own if str(unit.get("type", "")).upper().endswith("COM")
+                      and unit.get("build") == 100]
+        if len(commanders) != 1:
+            raise BaselineError("Expected one completed local commander at baseline start")
+        commander = commanders[0]
+        self.commander_type = str(commander["type"]).upper()
+        side = "ARM" if self.commander_type == "ARMCOM" else "CORE" if self.commander_type == "CORCOM" else None
+        if side is None:
+            raise BaselineError(f"Unsupported commander type: {self.commander_type}")
+        builds = self.types[self.commander_type]["builds"]
+        self.role_types = {
+            "metal": self._required(builds, side + "MEX", "metal extractor"),
+            "energy": self._required(builds, side + "SOLAR", "solar collector"),
+            "factory": self._required(builds, side + "LAB", "ground factory"),
+        }
+        factory_builds = self.types[self.role_types["factory"]]["builds"]
+        self.builder_type = self._required(factory_builds, side + "CK", "construction unit")
+        preferred = [side + "PW", side + "AK", side + "ROCK", side + "STORM",
+                     side + "HAM", side + "THUD"]
+        candidates = [name for name in factory_builds if name in self.types
+                      and self.types[name].get("weapons") and self.types[name].get("speed", 0) > 0
+                      and name != self.builder_type]
+        self.combat_types = [name for name in preferred if name in candidates]
+        self.combat_types.extend(sorted(name for name in candidates if name not in self.combat_types))
+        if not self.combat_types:
+            raise BaselineError("The ground factory has no mobile combat unit")
+        x, _, z = commander["position"]
+        self.base = (x, z)
+        self.scout_targets = sorted(self.metal, key=lambda point: (self._distance(self.base, point), point))
+        self.scout_targets.extend(point for point in [(self.width // 2, self.height // 2),
+                                  (0, 0), (self.width - 1, 0), (0, self.height - 1),
+                                  (self.width - 1, self.height - 1)] if point not in self.scout_targets)
+        self.build_sequence = ["metal", "energy", "factory"]
+        while (self.build_sequence.count("metal") < self.config["metal_target"]
+               or self.build_sequence.count("energy") < self.config["energy_target"]):
+            if self.build_sequence.count("metal") < self.config["metal_target"]:
+                self.build_sequence.append("metal")
+            if self.build_sequence.count("energy") < self.config["energy_target"]:
+                self.build_sequence.append("energy")
+
+    @staticmethod
+    def _required(builds: Iterable[str], name: str, description: str) -> str:
+        if name not in builds:
+            raise BaselineError(f"The baseline cannot find its {description}: {name}")
+        return name
+
+    @staticmethod
+    def _distance(left: Point, right: Point) -> int:
+        return (left[0] - right[0]) ** 2 + (left[1] - right[1]) ** 2
+
+    @staticmethod
+    def _position(unit: dict[str, Any]) -> Point:
+        position = unit.get("position")
+        if not isinstance(position, list) or len(position) != 3:
+            raise BaselineError("A local unit has no valid position")
+        x, z = position[0], position[2]
+        if type(x) is not int or type(z) is not int:
+            raise BaselineError("A local unit has no valid position")
+        return x, z
+
+    @staticmethod
+    def _queue(queues: dict[int, dict[str, Any]], unit_id: int) -> list[dict[str, Any]]:
+        value = queues.get(unit_id) or {}
+        return [order for order in (value.get("primary") or []) + (value.get("secondary") or [])
+                if isinstance(order, dict)]
+
+    @staticmethod
+    def _has_build(orders: list[dict[str, Any]], unit_type: str) -> bool:
+        return any(str(order.get("build", "")).upper() == unit_type for order in orders)
+
+    @staticmethod
+    def _has_point(orders: list[dict[str, Any]], point: Point, kinds: tuple[str, ...]) -> bool:
+        for order in orders:
+            name = str(order.get("kind", "")).lower()
+            target = order.get("point")
+            if (any(piece in name for piece in kinds) and isinstance(target, list) and len(target) == 3
+                    and (target[0], target[2]) == point):
+                return True
+        return False
+
+    @staticmethod
+    def _has_target(orders: list[dict[str, Any]], target: int, kinds: tuple[str, ...]) -> bool:
+        return any(order.get("target") == target
+                   and any(piece in str(order.get("kind", "")).lower() for piece in kinds)
+                   for order in orders)
+
+    def _completed(self, own: list[dict[str, Any]], unit_type: str) -> list[dict[str, Any]]:
+        return [unit for unit in own if str(unit.get("type", "")).upper() == unit_type
+                and unit.get("build") == 100]
+
+    def _ensure_tasks(self, tick: int, own: list[dict[str, Any]]) -> None:
+        builders = [unit for unit in own if unit.get("build") == 100
+                    and (str(unit.get("type", "")).upper() == self.commander_type
+                         or str(unit.get("type", "")).upper() == self.builder_type)]
+        capacity = max(1, len(builders))
+        while sum(task.status in ("pending", "assigned") for task in self.tasks.values()) < capacity:
+            if self.sequence_index >= len(self.build_sequence):
+                break
+            role = self.build_sequence[self.sequence_index]
+            self.sequence_index += 1
+            completed = len(self._completed(own, self.role_types[role]))
+            active = sum(task.status in ("pending", "assigned") and task.role == role
+                         for task in self.tasks.values())
+            target = 1 if role == "factory" else self.config[role + "_target"]
+            if completed + active >= target:
+                continue
+            self.task_sequence += 1
+            task_id = f"build-{self.task_sequence:03d}"
+            self.tasks[task_id] = BuildTask(task_id, role, self.role_types[role], tick, updated_tick=tick)
+
+    def _reconcile(self, tick: int, own: list[dict[str, Any]], notes: list[str]) -> None:
+        ids = {unit.get("id") for unit in own}
+        for task in self.tasks.values():
+            if task.status not in ("pending", "assigned"):
+                continue
+            if task.point is not None:
+                matching = [unit for unit in own if str(unit.get("type", "")).upper() == task.unit_type
+                            and self._distance(self._position(unit), task.point) <= 96 ** 2]
+                complete = [unit for unit in matching if unit.get("build") == 100]
+                if complete:
+                    task.status, task.builder_id, task.progress = "done", None, 100
+                    task.updated_tick = tick
+                    notes.append(f"{task.task_id}: completed {task.unit_type}")
+                    continue
+                if matching:
+                    progress = max(int(unit.get("build") or 0) for unit in matching)
+                    if progress != task.progress:
+                        task.progress, task.updated_tick = progress, tick
+            if task.builder_id is not None and task.builder_id not in ids:
+                task.builder_id = None
+                task.status = "pending"
+                task.updated_tick = tick
+                task.last_error = "builder_lost"
+                notes.append(f"{task.task_id}: builder lost; task returned to the queue")
+            if (task.status == "assigned" and task.builder_id is not None
+                    and tick - task.updated_tick > self.config["build_stall_ticks"]):
+                if task.point is not None:
+                    self.blocked_points.add(task.point)
+                task.last_error = "no_progress"
+                notes.append(f"{task.task_id}: no construction progress at {task.point}")
+                task.point = None
+                task.builder_id = None
+                task.updated_tick = tick
+                task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
+
+    def _choose_point(self, task: BuildTask, builder: dict[str, Any], own: list[dict[str, Any]]) -> Point | None:
+        origin = self._position(builder)
+        reserved = [item.point for item in self.tasks.values()
+                    if item.task_id != task.task_id and item.point is not None
+                    and item.status in ("pending", "assigned")]
+        if task.role == "metal":
+            for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
+                if point in self.blocked_points or point in reserved:
+                    continue
+                if any(str(unit.get("type", "")).upper() == task.unit_type
+                       and self._distance(self._position(unit), point) <= 32 ** 2 for unit in own):
+                    continue
+                return point
+            return None
+        assert self.base is not None
+        offsets = [(96, 0), (0, 96), (-96, 0), (0, -96), (96, 96), (-96, 96),
+                   (96, -96), (-96, -96), (192, 0), (0, 192), (-192, 0), (0, -192),
+                   (192, 96), (96, 192), (-192, 96), (-96, 192), (192, -96),
+                   (96, -192), (-192, -96), (-96, -192)]
+        for dx, dz in offsets:
+            point = (self.base[0] + dx, self.base[1] + dz)
+            if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
+                continue
+            if point in self.blocked_points:
+                continue
+            if any(self._distance(point, other) <= 48 ** 2 for other in reserved):
+                continue
+            return point
+        return None
+
+    def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
+        if task.point is None:
+            return None
+        if task.attempts >= self.config["max_build_attempts"]:
+            task.status = "failed"
+            task.builder_id = None
+            task.last_error = "attempt_limit"
+            return None
+        task.builder_id, task.status, task.updated_tick = builder_id, "assigned", tick
+        task.attempts += 1
+        return Action({"units": [builder_id], "kind": "build", "type": task.unit_type,
+                       "point": list(task.point), "facing": (self.task_sequence + task.attempts) % 4,
+                       "append": False}, f"{task.task_id}: {task.role}", task.task_id)
+
+    def reject(self, action: Action, reason: str) -> None:
+        """Apply a known OA refusal; transport-unknown outcomes never call this."""
+        if action.task_id is not None:
+            task = self.tasks[action.task_id]
+            if task.point is not None:
+                self.blocked_points.add(task.point)
+            task.point = None
+            task.builder_id = None
+            task.updated_tick = self.last_tick
+            task.last_error = reason
+            task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
+            return
+        units, arguments = action.arguments["units"], action.arguments
+        if arguments.get("kind") == "factory" and len(units) == 1:
+            self.rejected_production.add((units[0], str(arguments.get("type", "")).upper()))
+
+    def _factory_orders(self, own: list[dict[str, Any]], queues: dict[int, dict[str, Any]]) -> list[Action]:
+        actions: list[Action] = []
+        if not self.builder_type:
+            return actions
+        factories = self._completed(own, self.role_types["factory"])
+        all_queues = [order for unit in own for order in self._queue(queues, unit["id"])]
+        completed_builders = len(self._completed(own, self.builder_type))
+        builder_queued = any(str(order.get("build", "")).upper() == self.builder_type for order in all_queues)
+        for factory in sorted(factories, key=lambda unit: unit["id"]):
+            factory_id = factory["id"]
+            orders = self._queue(queues, factory_id)
+            queued = sum(max(1, int(order.get("parameter_2") or 1)) for order in orders
+                         if str(order.get("build", "")).upper() in self.types[self.role_types["factory"]]["builds"])
+            if queued >= self.config["factory_queue"]:
+                continue
+            choices: list[str]
+            if completed_builders + (1 if builder_queued else 0) < self.config["max_builders"] - 1:
+                choices = [self.builder_type]
+            else:
+                start = self.production_sequence % len(self.combat_types)
+                choices = self.combat_types[start:] + self.combat_types[:start]
+            product = next((name for name in choices if (factory_id, name) not in self.rejected_production), None)
+            if product is None:
+                continue
+            if choices == [self.builder_type]:
+                builder_queued = True
+            else:
+                self.production_sequence += 1
+            actions.append(Action({"units": [factory_id], "kind": "factory", "type": product,
+                                   "count": 1, "append": True}, f"factory {factory_id}: {product}"))
+        return actions
+
+    def _defense(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
+                 queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
+        if not enemies or self.base is None or self.commander_type is None:
+            return [], set()
+        commanders = self._completed(own, self.commander_type)
+        commander = commanders[0] if commanders else None
+        anchor = self._position(commander) if commander is not None else self.base
+        near_base = [unit for unit in enemies if self._distance(self._position(unit), self.base)
+                     <= self.config["base_defense_radius"] ** 2]
+        near_commander = [unit for unit in enemies if self._distance(self._position(unit), anchor)
+                          <= self.config["commander_danger_radius"] ** 2] if commander is not None else []
+        threatened = near_base if near_base else near_commander
+        if not threatened:
+            return [], set()
+        target = min(threatened, key=lambda unit: (self._distance(anchor, self._position(unit)), unit["id"]))
+        combat = [unit for unit in own if unit.get("build") == 100
+                  and str(unit.get("type", "")).upper() in self.combat_types]
+        actions: list[Action] = []
+        used: set[int] = {unit["id"] for unit in combat}
+        ids = [unit["id"] for unit in combat
+               if not self._has_target(self._queue(queues, unit["id"]), target["id"], ("attack", "suppress"))]
+        for start in range(0, len(ids), 64):
+            batch = ids[start:start + 64]
+            if batch:
+                actions.append(Action({"units": batch, "kind": "attack", "target": target["id"],
+                                       "append": False}, f"defend base from visible {target['id']}"))
+                used.update(batch)
+        if commander is not None and near_commander:
+            x, z = anchor
+            ex, ez = self._position(target)
+            dx, dz = x - ex, z - ez
+            if dx == 0 and dz == 0:
+                dx = 1
+            scale = max(abs(dx), abs(dz), 1)
+            point = (max(0, min(self.width - 1, x + 240 * dx // scale)),
+                     max(0, min(self.height - 1, z + 240 * dz // scale)))
+            if not self._has_point(self._queue(queues, commander["id"]), point, ("move",)):
+                actions.append(Action({"units": [commander["id"]], "kind": "move",
+                                       "point": list(point), "append": False}, "commander evades visible threat"))
+            used.add(commander["id"])
+        return actions, used
+
+    def _scout_and_army(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
+                        radar: list[dict[str, Any]], queues: dict[int, dict[str, Any]],
+                        used: set[int]) -> list[Action]:
+        actions: list[Action] = []
+        combat = [unit for unit in own if unit.get("build") == 100
+                  and str(unit.get("type", "")).upper() in self.combat_types and unit["id"] not in used]
+        if not combat or self.base is None:
+            return actions
+        scout = min(combat, key=lambda unit: (-int(self.types[str(unit["type"]).upper()].get("speed") or 0), unit["id"]))
+        remaining = [unit for unit in combat if unit["id"] != scout["id"]]
+        if self.scout_targets:
+            target_point = self.scout_targets[self.scout_sequence % len(self.scout_targets)]
+            if self._distance(self._position(scout), target_point) <= self.config["scout_arrival_radius"] ** 2:
+                self.scout_sequence += 1
+                target_point = self.scout_targets[self.scout_sequence % len(self.scout_targets)]
+            if not self._has_point(self._queue(queues, scout["id"]), target_point, ("move", "patrol")):
+                actions.append(Action({"units": [scout["id"]], "kind": "move", "point": list(target_point),
+                                       "append": False}, "scout known terrain without hidden unit data"))
+        if len(remaining) >= self.config["attack_group"]:
+            target: dict[str, Any] | None = None
+            target_point: Point | None = None
+            if enemies:
+                target = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
+            elif radar:
+                contacts = [(contact["x"], contact["z"]) for contact in radar
+                            if type(contact.get("x")) is int and type(contact.get("z")) is int]
+                if contacts:
+                    target_point = min(contacts, key=lambda point: (self._distance(self.base, point), point))
+            for unit in remaining:
+                orders = self._queue(queues, unit["id"])
+                if target is not None and self._has_target(orders, target["id"], ("attack", "suppress")):
+                    continue
+                if target_point is not None and self._has_point(orders, target_point, ("attack",)):
+                    continue
+                arguments: dict[str, Any] = {"units": [unit["id"]], "kind": "attack", "append": False}
+                if target is not None:
+                    arguments["target"] = target["id"]
+                    reason = f"army attacks visible unit {target['id']}"
+                elif target_point is not None:
+                    arguments["point"] = list(target_point)
+                    reason = "army attacks ground at an unidentified radar contact"
+                else:
+                    continue
+                actions.append(Action(arguments, reason))
+        else:
+            commanders = self._completed(own, self.commander_type) if self.commander_type else []
+            guard = commanders[0]["id"] if commanders else None
+            if guard is not None:
+                for unit in remaining:
+                    if unit["id"] != guard and not self._has_target(self._queue(queues, unit["id"]), guard, ("guard",)):
+                        actions.append(Action({"units": [unit["id"]], "kind": "guard", "target": guard,
+                                               "append": False}, "small army guards the commander"))
+        return actions
+
+    def decide(self, observation: dict[str, Any], queues: dict[int, dict[str, Any]]) -> Decision:
+        tick = observation.get("tick")
+        player = observation.get("player")
+        if type(tick) is not int or type(player) is not int:
+            raise BaselineError("Invalid player observation")
+        self.last_tick = tick
+        units = observation.get("units")
+        if not isinstance(units, list):
+            raise BaselineError("Observation has no units")
+        own = [unit for unit in units if unit.get("owner") == player]
+        enemies = [unit for unit in units if unit.get("owner") != player]
+        self._ensure_roles(own)
+        notes: list[str] = []
+        self._reconcile(tick, own, notes)
+        self._ensure_tasks(tick, own)
+        defense, used = self._defense(own, enemies, queues)
+        actions = list(defense)
+
+        builders = {unit["id"]: unit for unit in own if unit.get("build") == 100
+                    and str(unit.get("type", "")).upper() in (self.commander_type, self.builder_type)
+                    and unit["id"] not in used}
+        assigned_builders = {task.builder_id for task in self.tasks.values()
+                             if task.status == "assigned" and task.builder_id is not None}
+        for task in sorted(self.tasks.values(), key=lambda item: (item.created_tick, item.task_id)):
+            if task.status == "assigned" and task.builder_id in builders:
+                builder_id = task.builder_id
+                assert builder_id is not None
+                if not self._has_build(self._queue(queues, builder_id), task.unit_type):
+                    action = self._issue_build(task, builder_id, tick)
+                    if action is not None:
+                        actions.append(action)
+                        notes.append(f"{task.task_id}: restored missing build order")
+            elif task.status == "pending":
+                available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
+                if not available:
+                    continue
+                builder = min(available, key=lambda unit: unit["id"])
+                if task.point is None:
+                    task.point = self._choose_point(task, builder, own)
+                if task.point is None:
+                    task.status = "failed"
+                    task.last_error = "no_available_site"
+                    notes.append(f"{task.task_id}: no available construction site")
+                    continue
+                action = self._issue_build(task, builder["id"], tick)
+                if action is not None:
+                    actions.append(action)
+                    assigned_builders.add(builder["id"])
+
+        actions.extend(self._factory_orders(own, queues))
+        radar = observation.get("radar_contacts") or []
+        actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
+        return Decision(actions, notes, [task.view() for task in self.tasks.values()])
+
+    def summary(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for task in self.tasks.values():
+            counts[task.status] = counts.get(task.status, 0) + 1
+        return {"version": self.config["version"], "last_tick": self.last_tick,
+                "tasks": counts, "blocked_sites": len(self.blocked_points),
+                "production_rejections": len(self.rejected_production)}

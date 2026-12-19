@@ -14,6 +14,10 @@ class MCPError(RuntimeError):
     """The process or MCP server failed to complete a request."""
 
 
+class MCPToolError(MCPError):
+    """The server explicitly refused a tool call; its result is known."""
+
+
 class OAClient:
     def __init__(self, executable: Path, game_dir: Path, seed: int, timeout: float = 30):
         self.executable = executable.resolve()
@@ -115,7 +119,7 @@ class OAClient:
     async def tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         result = await self.request("tools/call", {"name": name, "arguments": arguments or {}})
         if result.get("isError"):
-            raise MCPError(f"{name}: {result.get('content')}")
+            raise MCPToolError(f"{name}: {result.get('content')}")
         blocks = result.get("content", [])
         if not blocks or blocks[0].get("type") != "text":
             raise MCPError(f"{name}: expected a text result")

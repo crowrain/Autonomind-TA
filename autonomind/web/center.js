@@ -257,6 +257,9 @@ el('token-form').addEventListener('submit', event => {
   if (!token) return;
   sessionStorage.setItem('autonomind-token', token); el('token').value = ''; refresh();
 });
+el('scenario-select').addEventListener('change', event => {
+  el('chunks').value = event.target.value === 'baseline' ? 50 : 3;
+});
 el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
   if (!pending) {

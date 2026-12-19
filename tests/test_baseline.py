@@ -1,0 +1,251 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from autonomind.baseline import apply_actions, own_queues, validate_step
+from autonomind.journal import Journal
+from autonomind.mcp import MCPError, MCPToolError
+from autonomind.policy import BaselineError, BaselinePolicy
+
+
+def unit(unit_id, unit_type, position, owner=0, build=100):
+    return {"id": unit_id, "type": unit_type, "owner": owner,
+            "position": [position[0], 0, position[1]], "build": build}
+
+
+def catalog():
+    return {"types": [
+        {"type": "ARMCOM", "builds": ["ARMMEX", "ARMSOLAR", "ARMLAB"], "weapons": ["DGUN"], "speed": 1},
+        {"type": "ARMMEX", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMSOLAR", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMLAB", "builds": ["ARMCK", "ARMPW", "ARMROCK"], "weapons": [], "speed": 0},
+        {"type": "ARMCK", "builds": ["ARMMEX", "ARMSOLAR"], "weapons": [], "speed": 1},
+        {"type": "ARMPW", "builds": [], "weapons": ["GUN"], "speed": 2},
+        {"type": "ARMROCK", "builds": [], "weapons": ["ROCKET"], "speed": 1},
+    ]}
+
+
+def map_info():
+    return {"width": 2048, "height": 2048,
+            "metal": [{"x": 800, "z": 800}, {"x": 400, "z": 400}, {"x": 600, "z": 400}]}
+
+
+def observation(units, tick=0, radar=None):
+    return {"tick": tick, "player": 0, "units": units,
+            "game": {"in_match": True, "game_over": False, "outcome": None},
+            "economy": {}, "radar_contacts": radar or [],
+            "sight": {"layer": "sight", "player": 0, "cell": 32, "w": 1, "h": 1, "rle": [[1, 1]]}}
+
+
+def build_order(unit_type, point):
+    return {"kind": "MobileBuild", "build": unit_type, "point": [point[0], 0, point[1]],
+            "parameter_2": 1, "build_started": False}
+
+
+def factory_order(unit_type, count=1):
+    return {"kind": "BuildingBuild", "build": unit_type, "parameter_2": count}
+
+
+class PolicyTests(unittest.TestCase):
+    def policy(self, config=None):
+        return BaselinePolicy(catalog(), map_info(), config)
+
+    def test_build_sequence_and_progress(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {})
+        self.assertEqual(len(first.actions), 1)
+        action = first.actions[0]
+        self.assertEqual(action.arguments["type"], "ARMMEX")
+        self.assertEqual(action.arguments["point"], [400, 400])
+        self.assertEqual(first.tasks[0]["status"], "assigned")
+
+        queues = {1: {"primary": [build_order("ARMMEX", (400, 400))], "secondary": []}}
+        waiting = policy.decide(observation([commander], 30), queues)
+        self.assertFalse(waiting.actions)
+        incomplete = unit(2, "ARMMEX", (400, 400), build=40)
+        progress = policy.decide(observation([commander, incomplete], 60), queues)
+        self.assertEqual(progress.tasks[0]["progress"], 40)
+
+        complete = unit(2, "ARMMEX", (400, 400))
+        second = policy.decide(observation([commander, complete], 90), {})
+        self.assertIn("completed ARMMEX", " ".join(second.notes))
+        solar = next(action for action in second.actions if action.task_id is not None)
+        self.assertEqual(solar.arguments["type"], "ARMSOLAR")
+
+        solar_unit = unit(3, "ARMSOLAR", tuple(solar.arguments["point"]))
+        third = policy.decide(observation([commander, complete, solar_unit], 120), {})
+        factory = next(action for action in third.actions if action.task_id is not None)
+        self.assertEqual(factory.arguments["type"], "ARMLAB")
+
+    def test_builder_loss_returns_task_to_an_idle_builder(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {})
+        point = tuple(first.actions[0].arguments["point"])
+        builder = unit(3, "ARMCK", (120, 100))
+        second = policy.decide(observation([commander, builder], 30), {1: {"primary": [build_order("ARMMEX", point)]}})
+        energy = next(action for action in second.actions if action.arguments.get("type") == "ARMSOLAR")
+        self.assertEqual(energy.arguments["units"], [3])
+
+        mex = unit(2, "ARMMEX", point)
+        recovered = policy.decide(observation([commander, mex], 60), {})
+        replacement = next(action for action in recovered.actions if action.arguments.get("type") == "ARMSOLAR")
+        self.assertEqual(replacement.arguments["units"], [1])
+        self.assertIn("builder lost", " ".join(recovered.notes))
+
+    def test_known_placement_refusal_uses_another_metal_site(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        original = first.arguments["point"]
+        policy.reject(first, "known placement refusal")
+        second = policy.decide(observation([commander], 30), {}).actions[0]
+        self.assertNotEqual(second.arguments["point"], original)
+        self.assertEqual(second.task_id, first.task_id)
+        self.assertIn(tuple(original), policy.blocked_points)
+
+    def test_stalled_construction_moves_to_another_site(self):
+        policy = self.policy({"build_stall_ticks": 30})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        original = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", original)]}}
+        second = policy.decide(observation([commander], 31), queues).actions[0]
+        self.assertNotEqual(tuple(second.arguments["point"]), original)
+        self.assertEqual(policy.tasks[first.task_id].last_error, "no_progress")
+        self.assertIn(original, policy.blocked_points)
+
+    def test_factory_produces_builder_then_combat_without_duplicates(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        factory = unit(2, "ARMLAB", (300, 300))
+        decision = policy.decide(observation([commander, factory]), {})
+        production = next(action for action in decision.actions if action.arguments["kind"] == "factory")
+        self.assertEqual(production.arguments["type"], "ARMCK")
+
+        queues = {2: {"primary": [factory_order("ARMCK")]}}
+        decision = policy.decide(observation([commander, factory], 30), queues)
+        production = [action for action in decision.actions if action.arguments["kind"] == "factory"]
+        self.assertFalse([action for action in production if action.arguments["type"] == "ARMCK"])
+        builder = unit(3, "ARMCK", (320, 300))
+        decision = policy.decide(observation([commander, factory, builder], 60), {})
+        production = next(action for action in decision.actions if action.arguments["kind"] == "factory")
+        self.assertIn(production.arguments["type"], ("ARMPW", "ARMROCK"))
+        queues = {2: {"primary": [factory_order(production.arguments["type"], 3)]}}
+        decision = policy.decide(observation([commander, factory, builder], 90), queues)
+        self.assertFalse([action for action in decision.actions if action.arguments["kind"] == "factory"])
+
+    def test_scout_and_attack_use_only_current_player_view(self):
+        policy = self.policy()
+        own = [unit(1, "ARMCOM", (100, 100))]
+        own.extend(unit(index + 2, "ARMPW", (300 + index * 20, 300)) for index in range(4))
+        quiet = policy.decide(observation(own), {})
+        scout = next(action for action in quiet.actions if action.reason.startswith("scout"))
+        self.assertEqual(scout.arguments["kind"], "move")
+        self.assertFalse([action for action in quiet.actions if action.arguments["kind"] == "attack"])
+
+        radar = [{"x": 1200, "z": 1300}]
+        attack = policy.decide(observation(own, 30, radar), {2: {"primary": [{"kind": "Move_Ground", "point": [400, 0, 400]}]}})
+        ground = [action for action in attack.actions if action.arguments["kind"] == "attack"]
+        self.assertEqual(len(ground), 3)
+        self.assertTrue(all(action.arguments["point"] == [1200, 1300] for action in ground))
+        self.assertTrue(all("target" not in action.arguments for action in ground))
+
+        visible = unit(50, "CORCOM", (1400, 1400), owner=1)
+        seen = policy.decide(observation(own + [visible], 60), {})
+        targeted = [action for action in seen.actions if action.arguments["kind"] == "attack"]
+        self.assertEqual(len(targeted), 3)
+        self.assertTrue(all(action.arguments["target"] == 50 for action in targeted))
+
+    def test_commander_threat_prevents_conflicting_orders(self):
+        policy = self.policy()
+        own = [unit(1, "ARMCOM", (500, 500))]
+        own.extend(unit(index + 2, "ARMPW", (550 + index * 20, 500)) for index in range(2))
+        enemy = unit(50, "CORAK", (650, 500), owner=1)
+        decision = policy.decide(observation(own + [enemy]), {})
+        self.assertTrue(any(action.reason == "commander evades visible threat" for action in decision.actions))
+        for unit_id in (1, 2, 3):
+            actions = [action for action in decision.actions if unit_id in action.units]
+            self.assertLessEqual(len(actions), 1)
+
+    def test_invalid_catalog_and_settings_fail_closed(self):
+        broken = catalog()
+        broken["types"][0]["builds"].remove("ARMMEX")
+        policy = BaselinePolicy(broken, map_info())
+        with self.assertRaises(BaselineError):
+            policy.decide(observation([unit(1, "ARMCOM", (100, 100))]), {})
+        with self.assertRaises(BaselineError):
+            self.policy({"unknown": 1})
+
+    def test_two_policies_make_identical_decisions(self):
+        states = [(observation([unit(1, "ARMCOM", (100, 100))]), {}),
+                  (observation([unit(1, "ARMCOM", (100, 100)), unit(2, "ARMMEX", (400, 400))], 30), {})]
+        decisions = []
+        for _ in range(2):
+            policy = self.policy()
+            decisions.append([[action.arguments for action in policy.decide(state, queues).actions]
+                              for state, queues in states])
+        self.assertEqual(decisions[0], decisions[1])
+
+
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_clock_may_stop_early_at_game_over(self):
+        self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)
+        with self.assertRaises(MCPError):
+            validate_step({"ran": 30, "tick": 37}, 30, 30)
+        with self.assertRaises(MCPError):
+            validate_step({"ran": 31, "tick": 61}, 30, 30)
+
+    async def test_queue_reader_rejects_another_tick(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                return {"tick": 1, "id": arguments["id"], "primary": [], "secondary": []}
+
+        with self.assertRaises(MCPError):
+            await own_queues(FakeClient(), observation([unit(1, "ARMCOM", (100, 100))]))
+
+    async def test_known_rejection_is_recoverable_and_logged(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                await asyncio.sleep(0)
+                if name == "orders.issue":
+                    raise MCPToolError("placement refused")
+                return {"ran": arguments["ticks"], "tick": arguments["ticks"]}
+
+        policy = BaselinePolicy(catalog(), map_info())
+        commander = unit(1, "ARMCOM", (100, 100))
+        action = policy.decide(observation([commander]), {}).actions[0]
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            step = await apply_actions(FakeClient(), policy, journal, [action], 0, 30)
+            journal.close()
+            self.assertEqual(step["ran"], 30)
+            self.assertIn(action.arguments["point"], [list(point) for point in policy.blocked_points])
+            records = [json.loads(line) for line in (Path(directory) / "run.jsonl").read_text().splitlines()]
+            self.assertEqual(records[-1]["kind"], "order_rejected")
+
+    async def test_unknown_order_outcome_is_not_retried(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                await asyncio.sleep(0)
+                if name == "orders.issue":
+                    raise MCPError("timeout; outcome unknown")
+                return {"ran": arguments["ticks"], "tick": arguments["ticks"]}
+
+        policy = BaselinePolicy(catalog(), map_info())
+        commander = unit(1, "ARMCOM", (100, 100))
+        action = policy.decide(observation([commander]), {}).actions[0]
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            with self.assertRaisesRegex(MCPError, "outcome unknown"):
+                await apply_actions(FakeClient(), policy, journal, [action], 0, 30)
+            journal.close()
+            self.assertFalse(policy.blocked_points)
+            self.assertEqual(policy.tasks[action.task_id].status, "assigned")
+
+
+if __name__ == "__main__":
+    unittest.main()

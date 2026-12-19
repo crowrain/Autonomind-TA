@@ -45,7 +45,7 @@ def run_parameters(data: Any) -> dict[str, Any]:
             or not 0 <= seed <= 2_147_483_647 or not 30 <= ticks <= 100_000
             or not 1 <= chunks <= 100):
         raise CenterError("Invalid seed, ticks or chunks")
-    if data["scenario"] not in ("default", "commander-moves"):
+    if data["scenario"] not in ("default", "commander-moves", "baseline"):
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
@@ -159,7 +159,8 @@ class Center:
             state_path = prefix.with_suffix(".state.json")
             if any(path.exists() or path.is_symlink() for path in (journal, log, command_path, state_path)):
                 raise CenterError("A run with this request_id already exists on disk")
-            command = [sys.executable, "-m", "autonomind.experiment", "record",
+            module = "autonomind.baseline" if params["scenario"] == "baseline" else "autonomind.experiment"
+            command = [sys.executable, "-m", module, "record",
                        "--oa-bin", str(self.executable), "--game-dir", str(self.game_dir),
                        "--output", str(journal), "--seed", str(params["seed"]),
                        "--ticks", str(params["ticks"]), "--chunks", str(params["chunks"]),

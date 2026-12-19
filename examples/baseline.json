@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "metal_target": 3,
+  "energy_target": 3,
+  "max_builders": 2,
+  "factory_queue": 3,
+  "attack_group": 3,
+  "build_stall_ticks": 600,
+  "max_build_attempts": 4,
+  "commander_danger_radius": 360,
+  "base_defense_radius": 900,
+  "scout_arrival_radius": 96
+}

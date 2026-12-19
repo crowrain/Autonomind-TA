@@ -4,7 +4,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from autonomind.center import Center, CenterError
+from autonomind.center import Center, CenterError, run_parameters
 from autonomind.control import StepGate, read_control, write_atomic
 
 
@@ -48,6 +48,16 @@ class StepGateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CenterControlTests(unittest.TestCase):
+    def test_baseline_scenario_uses_observation_settings(self):
+        params = run_parameters({"request_id": str(uuid.uuid4()), "scenario": "baseline",
+                                 "seed": 4242, "ticks": 120, "chunks": 50,
+                                 "sample_ticks": 30, "pace_ms": 0})
+        self.assertEqual(params["scenario"], "baseline")
+        self.assertEqual(params["sample_ticks"], 30)
+        with self.assertRaises(CenterError):
+            run_parameters({"request_id": str(uuid.uuid4()), "scenario": "unknown",
+                            "seed": 4242, "ticks": 120, "chunks": 50})
+
     def test_control_is_idempotent_and_rejects_concurrent_requests(self):
         class Running:
             def poll(self):

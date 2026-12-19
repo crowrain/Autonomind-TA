@@ -1,0 +1,222 @@
+"""Run or replay the deterministic stage-2 baseline without an LLM."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .__main__ import fingerprint, start_skirmish
+from .control import StepGate
+from .experiment import observe, read_events
+from .journal import Journal, JournalError, load_journal
+from .mcp import MCPError, MCPToolError, OAClient
+from .policy import Action, BaselineError, BaselinePolicy
+from .visibility import VisibilityError
+
+
+REQUIRED = {"game.info", "game.status", "units.list", "units.orders", "units.types",
+            "orders.issue", "clock.step", "map.info", "map.visibility", "map.radar",
+            "events.read", "ui.wait", "ui.click", "ui.tree"}
+
+
+def load_settings(path: Path | None) -> dict[str, int] | None:
+    if path is None:
+        return None
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or any(type(item) is not int for item in value.values()):
+        raise ValueError("Baseline settings must be a JSON object of integers")
+    return value
+
+
+def validate_step(step: dict[str, Any], before: int, requested: int) -> int:
+    """Accept a short step only as a possible game-over; the caller verifies the outcome."""
+    ran = step.get("ran")
+    if type(ran) is not int or not 1 <= ran <= requested or step.get("tick") != before + ran:
+        raise MCPError("Clock returned an invalid baseline step")
+    return ran
+
+
+async def own_queues(client: OAClient, observation: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Read queues only for current local units, at one stable stepped tick."""
+    result: dict[int, dict[str, Any]] = {}
+    player = observation["player"]
+    own = sorted((unit for unit in observation["units"] if unit.get("owner") == player),
+                 key=lambda unit: unit["id"])
+    for unit in own:
+        orders = await client.tool("units.orders", {"id": unit["id"], "awareness": "player"})
+        if orders.get("tick") != observation["tick"] or orders.get("id") != unit["id"]:
+            raise MCPError("Unit queue does not match the observation")
+        result[unit["id"]] = orders
+    return result
+
+
+async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journal,
+                        actions: list[Action], tick: int, ticks: int) -> dict[str, Any]:
+    """Apply orders and advance the clock, separating refusals from unknown outcomes."""
+    for action in actions:
+        journal.append("order_intent", {"tick": tick, "reason": action.reason,
+                                       "arguments": action.arguments})
+    if not actions:
+        return await client.tool("clock.step", {"ticks": ticks})
+    tasks = [asyncio.create_task(client.tool("orders.issue", action.arguments)) for action in actions]
+    await asyncio.sleep(0)
+    step_task = asyncio.create_task(client.tool("clock.step", {"ticks": ticks}))
+    results = await asyncio.gather(*tasks, step_task, return_exceptions=True)
+    step = results[-1]
+    if isinstance(step, BaseException):
+        raise step
+    for action, result in zip(actions, results):
+        if isinstance(result, MCPToolError):
+            policy.reject(action, str(result))
+            journal.append("order_rejected", {"tick": tick, "reason": action.reason,
+                                              "error": str(result)})
+            continue
+        if isinstance(result, BaseException):
+            raise result
+        applied = result.get("applied_tick")
+        if type(applied) is not int or not tick < applied <= tick + ticks:
+            raise MCPError("Order was not applied during the requested step")
+        journal.append("order_result", {"reason": action.reason, "applied_tick": applied})
+    return step
+
+
+async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
+    journal = Journal(args.output, expected)
+    gate: StepGate | None = None
+    try:
+        if args.control_prefix is not None:
+            gate = StepGate(args.control_prefix)
+        supplied = load_settings(args.config)
+        recorded = expected[0]["data"] if expected is not None else None
+        if recorded is not None and recorded.get("format") != 4:
+            raise JournalError("Unsupported baseline journal format")
+        if recorded is not None:
+            recorded_settings = recorded.get("policy")
+            if not isinstance(recorded_settings, dict):
+                raise JournalError("The recording has no baseline settings")
+            if supplied is not None and supplied != recorded_settings:
+                raise JournalError("Baseline settings differ from the original recording")
+            supplied = recorded_settings
+        exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
+        data_hash = fingerprint(args.game_dir.resolve())
+        if args.sample_ticks is not None and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
+            raise ValueError("Baseline exceeds the limit of 5000 decision steps")
+        config = {"format": 4, "mode": "baseline", "seed": args.seed,
+                  "expected_map": args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
+                  "sample_ticks": args.sample_ticks,
+                  "oa_sha256": exe_hash, "game_data_sha256": data_hash}
+        async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
+            missing = REQUIRED - client.tools.keys()
+            if missing:
+                raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
+            setup = await start_skirmish(client, args.expected_map)
+            map_info = await client.tool("map.info")
+            catalog = await client.tool("units.types")
+            policy = BaselinePolicy(catalog, map_info, supplied)
+            config["policy"] = policy.config
+            if expected is not None and recorded != config:
+                raise JournalError("Replay settings, policy, engine or game-data fingerprint differ")
+            journal.append("run_started", config)
+            journal.append("match_started", {"setup": setup, "server": client.server})
+            observation = await observe(client)
+            player = observation["player"]
+            cursor, events = await read_events(client, 0, player)
+            journal.append("observation", observation)
+            for event in events:
+                journal.append("event", event)
+
+            finished = False
+            for _ in range(args.chunks):
+                remaining = args.ticks
+                while remaining:
+                    step_ticks = min(remaining, args.sample_ticks or args.ticks)
+                    if gate:
+                        manual = await gate.checkpoint(observation["tick"])
+                        if args.pace_ms and not manual:
+                            await asyncio.sleep(args.pace_ms / 1000)
+                            await gate.checkpoint(observation["tick"])
+                    elif args.pace_ms:
+                        await asyncio.sleep(args.pace_ms / 1000)
+                    queues = await own_queues(client, observation)
+                    decision = policy.decide(observation, queues)
+                    journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
+                                                "tasks": decision.tasks})
+                    step = await apply_actions(client, policy, journal, decision.actions,
+                                               observation["tick"], step_ticks)
+                    ran = validate_step(step, observation["tick"], step_ticks)
+                    journal.append("step_result", {"tick": step["tick"], "ran": ran})
+                    observation = await observe(client)
+                    if observation["tick"] != step["tick"]:
+                        raise MCPError("Observation does not match the baseline step")
+                    cursor, events = await read_events(client, cursor, player)
+                    for event in events:
+                        journal.append("event", event)
+                    journal.append("observation", observation)
+                    if ran < step_ticks and not observation["game"].get("game_over"):
+                        raise MCPError("Clock stopped before the end of the baseline step")
+                    remaining -= ran
+                    if observation["game"].get("game_over"):
+                        finished = True
+                        break
+                if finished:
+                    break
+            journal.append("run_finished", {"tick": observation["tick"],
+                "game_over": bool(observation["game"].get("game_over")),
+                "outcome": observation["game"].get("outcome"), "baseline": policy.summary()})
+        journal.close()
+        if gate:
+            try:
+                gate.finish(True)
+            except OSError:
+                pass
+    except BaseException as error:
+        if not journal.file.closed:
+            try:
+                journal.append("run_failed", {"error": str(error)}, verify=False)
+            finally:
+                journal.close()
+        if gate:
+            try:
+                gate.finish(False)
+            except OSError:
+                pass
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("record", "replay"))
+    parser.add_argument("--oa-bin", type=Path, required=True)
+    parser.add_argument("--game-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New JSONL file; never overwritten")
+    parser.add_argument("--source", type=Path, help="Complete baseline JSONL journal to replay")
+    parser.add_argument("--config", type=Path, help="JSON overrides for deterministic baseline settings")
+    parser.add_argument("--seed", type=int, default=4242)
+    parser.add_argument("--expected-map", default="Canal Crossing")
+    parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
+    parser.add_argument("--chunks", type=int, default=50, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000",
+                        help="Maximum ticks between baseline decisions")
+    parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
+    parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--timeout", type=float, default=30)
+    args = parser.parse_args()
+    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None):
+        parser.error("--timeout must be positive; --source is required only for replay")
+    try:
+        expected = load_journal(args.source) if args.source else None
+        asyncio.run(execute(args, expected))
+        print(f"baseline {args.mode}: OK; journal: {args.output}")
+        return 0
+    except (MCPError, VisibilityError, BaselineError, JournalError, OSError, ValueError, KeyError) as error:
+        print(f"baseline {args.mode}: failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
