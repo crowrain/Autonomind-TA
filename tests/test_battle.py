@@ -1,6 +1,7 @@
 import unittest
 
-from autonomind.battle import BattleError, FirstBattlePolicy, opening_metal_sites, step_reports_game_over, verify_catalog
+from autonomind.battle import BattleError, FirstBattlePolicy, opening_metal_sites, step_reports_game_over, terminal_match_result, verify_catalog
+from autonomind.mcp import MCPError
 
 
 def unit(ident, typ, owner=0, **extra):
@@ -80,6 +81,16 @@ class FirstBattleTests(unittest.TestCase):
         phase, command, terminal = self.decide(600)
         self.assertEqual((phase, command['kind'], command['type']), ('build_armap', 'build', 'ARMAP'))
         self.assertIsNone(terminal)
+
+    def test_factory_rebuild_waits_for_nearby_visible_unit(self):
+        self.launch()
+        self.commander['order'] = 'Standby'
+        self.own = [u for u in self.own if u['type'] not in ('ARMTHUND', 'ARMAP')]
+        enemy = unit(90, 'CORLEVLR', owner=1, position=[704, 86, 1744])
+        phase, command, terminal = self.decide(600, enemy)
+        self.assertEqual((phase, command, terminal), ('wait_for_factory_rebuild', None, None))
+        phase, command, terminal = self.decide(720)
+        self.assertEqual((phase, command['type'], terminal), ('build_armap', 'ARMAP', None))
 
     def test_energy_goal_builds_once_after_opening_and_respects_existing_order(self):
         self.commander['order'] = 'Standby'
@@ -183,6 +194,36 @@ class FirstBattleTests(unittest.TestCase):
         verify_catalog(commander, factory)
         with self.assertRaises(BattleError):
             verify_catalog(commander, {"types": []})
+
+
+class TerminalResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_uses_only_explicit_local_outcome(self):
+        class Client:
+            async def tool(self, name, args):
+                return {'oldest': 1, 'next': 1, 'events': [{'seq': 1, 'event': 'match', 'change': 'ended',
+                    'winner': 'Computer', 'results': [{'slot': 0, 'outcome': 'lost'}]}]}
+
+        cursor, _, result = await terminal_match_result(Client(), 0, 0)
+        self.assertEqual(cursor, 1)
+        self.assertEqual(result['player_outcome'], 'lost')
+        _, _, unknown = await terminal_match_result(Client(), 0, 2)
+        self.assertIsNone(unknown['player_outcome'])
+
+    async def test_result_does_not_infer_when_event_is_missing(self):
+        class Client:
+            async def tool(self, name, args):
+                return {'oldest': 1, 'next': 1, 'events': [{'seq': 1, 'event': 'unit_destroyed'}]}
+
+        _, _, result = await terminal_match_result(Client(), 0, 0)
+        self.assertIsNone(result)
+
+    async def test_result_rejects_lost_events(self):
+        class Client:
+            async def tool(self, name, args):
+                return {'oldest': 2, 'next': 2, 'events': [{'seq': 2, 'event': 'match'}]}
+
+        with self.assertRaises(MCPError):
+            await terminal_match_result(Client(), 0, 0)
 
 
 if __name__ == "__main__":

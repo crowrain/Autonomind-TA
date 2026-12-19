@@ -212,7 +212,7 @@ class FirstBattlePolicy:
         nearby_enemy = (isinstance(pos, list) and len(pos) == 3 and any(
             u.get("owner") != player and isinstance(u.get("position"), list) and len(u["position"]) == 3
             and all(type(v) is int for v in (pos[0], pos[2], u["position"][0], u["position"][2]))
-            and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 360 ** 2
+            and (u["position"][0] - pos[0]) ** 2 + (u["position"][2] - pos[2]) ** 2 <= 600 ** 2
             for u in units))
         if (factory is None and commander.get("order") == "Standby" and not nearby_enemy
                 and not self.extra_solar_pending
@@ -444,6 +444,7 @@ async def execute(args: argparse.Namespace) -> None:
             previous_llm_observation = None
             last_applied_order = None
             previous_economy_task = None
+            commander_lost_deadline: int | None = None
             while observation["tick"] < end_tick:
                 if observation["game"].get("game_over"):
                     reason = "game_over"
@@ -454,7 +455,7 @@ async def execute(args: argparse.Namespace) -> None:
                     await asyncio.sleep(args.pace_ms / 1000)
                     if gate:
                         await gate.checkpoint(observation["tick"])
-                if profile and observation["tick"] >= next_plan_tick:
+                if profile and commander_lost_deadline is None and observation["tick"] >= next_plan_tick:
                     next_plan_tick = observation["tick"] + profile["interval_ticks"]
                     state = battle_context(observation, policy, build_options,
                                            previous_llm_observation, last_applied_order,
@@ -492,6 +493,13 @@ async def execute(args: argparse.Namespace) -> None:
                     journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback",
                                  "error": "plan_expired"})
                 phase, command, terminal = policy.decide(observation)
+                if terminal == "commander_lost":
+                    # OA may finish the match several ticks after the destruction event.
+                    # Wait without issuing orders; never infer a winner from the loss alone.
+                    if commander_lost_deadline is None:
+                        commander_lost_deadline = min(end_tick, observation["tick"] + 600)
+                    if observation["tick"] < commander_lost_deadline:
+                        terminal = None
                 solar_count = sum(u.get("owner") == player and u.get("type") == "ARMSOLAR"
                                   and u.get("build") == 100 for u in observation["units"])
                 economy_task = (policy.energy_target, bool(policy.extra_solar_pending),
@@ -514,6 +522,8 @@ async def execute(args: argparse.Namespace) -> None:
                     reason = terminal
                     break
                 step_ticks = min(args.sample_ticks, end_tick - observation["tick"])
+                if commander_lost_deadline is not None:
+                    step_ticks = min(step_ticks, commander_lost_deadline - observation["tick"])
                 if command is not None:
                     if phase == "build_armmex":
                         journal.append("metal_site", {"tick": observation["tick"], **policy.metal_site()})
@@ -589,6 +599,8 @@ async def execute(args: argparse.Namespace) -> None:
                     break
                 if ran != step_ticks:
                     raise MCPError("Clock stopped before the end of the requested step")
+            if reason == "tick_limit" and commander_lost_deadline is not None:
+                reason = "commander_lost"
             journal.append("run_finished", {"tick": final_tick,
                                             "reason": reason, "outcome": final_outcome,
                                             "phase": policy.phase, "observed_targets": len(policy.observed_targets),

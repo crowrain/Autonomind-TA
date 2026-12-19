@@ -28,7 +28,8 @@ const context = vm.createContext({
   window: {addEventListener() {}},
   sessionStorage: {getItem() { return null; }, setItem() {}, removeItem() {}},
   setInterval() {}, clearInterval() {},
-  fetch: (...args) => reply(...args),
+  fetch: (url, ...args) => url === '/unit-names.json'
+    ? Promise.resolve({ok: true, json: async () => ({})}) : reply(url, ...args),
   Intl, Number, Math, Date, JSON, Set, String, Error,
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../autonomind/web/center.js'), 'utf8'), context);
