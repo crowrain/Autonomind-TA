@@ -48,6 +48,7 @@ class FirstBattlePolicy:
         self.assigned_units: tuple[int, ...] = ()
         self.observed_targets: set[int] = set()
         self.attack_orders = 0
+        self.waves_ordered = 0
         self.phase = "prepare"
 
     def decide(self, observation: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str | None]:
@@ -76,22 +77,34 @@ class FirstBattlePolicy:
                           key=lambda u: u["id"])
         if not self.launched:
             self.phase = "produce_aircraft"
-            if len(aircraft) < 2:
+            if len(aircraft) < 3:
                 if self.pending_tick is None:
                     factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
                     if factory is None:
                         return self.phase, None, "factory_lost"
                     self.pending_tick = tick
+                    self.waves_ordered += 1
                     return self.phase, {"units": [factory["id"]], "kind": "factory",
-                                        "type": "ARMTHUND", "count": 2}, None
+                                        "type": "ARMTHUND", "count": 3}, None
                 if tick - self.pending_tick >= 18000:
                     return self.phase, None, "production_timeout"
                 return self.phase, None, None
             self.launched = True
             self.pending_tick = None
         if not aircraft:
-            self.phase = "aircraft_lost"
-            return self.phase, None, "aircraft_lost"
+            factory = next((u for u in own if u.get("type") == "ARMAP" and u.get("build") == 100), None)
+            if factory is None:
+                self.phase = "factory_lost"
+                return self.phase, None, "factory_lost"
+            self.phase = "produce_aircraft"
+            self.launched = False
+            self.pending_tick = tick
+            self.current_target = None
+            self.last_seen_tick = None
+            self.assigned_units = ()
+            self.waves_ordered += 1
+            return self.phase, {"units": [factory["id"]], "kind": "factory",
+                                "type": "ARMTHUND", "count": 3}, None
         unit_ids = tuple(u["id"] for u in aircraft[:64])
         enemies = [u for u in units if u.get("owner") != player and type(u.get("id")) is int
                    and type(u.get("health")) is int and u["health"] > 0]
@@ -132,6 +145,15 @@ def verify_catalog(commander: dict[str, Any], factory: dict[str, Any]) -> None:
             not {"ARMSOLAR", "ARMMEX", "ARMAP"}.issubset(set(armcom.get("builds", []))) or
             "ARMTHUND" not in armap.get("builds", [])):
         raise BattleError("Required build options are unavailable in this game content")
+
+
+def step_reports_game_over(step: dict[str, Any]) -> bool:
+    events = step.get("events")
+    return isinstance(events, list) and any(
+        event == "game_over" or (isinstance(event, dict) and
+        (event.get("event") == "game_over" or event.get("kind") == "game_over"))
+        for event in events
+    )
 
 
 async def execute(args: argparse.Namespace) -> None:
@@ -176,9 +198,11 @@ async def execute(args: argparse.Namespace) -> None:
             previous_phase = None
             reason = "tick_limit"
             final_tick = observation["tick"]
+            final_outcome = None
             while observation["tick"] < end_tick:
                 if observation["game"].get("game_over"):
                     reason = "game_over"
+                    final_outcome = observation["game"].get("outcome")
                     break
                 manual = await gate.checkpoint(observation["tick"]) if gate else False
                 if args.pace_ms and not manual:
@@ -188,7 +212,9 @@ async def execute(args: argparse.Namespace) -> None:
                 phase, command, terminal = policy.decide(observation)
                 if phase != previous_phase or command is not None:
                     journal.append("battle_decision", {"tick": observation["tick"], "phase": phase,
-                                                       "action": command.get("kind") if command else None})
+                                                       "action": command.get("kind") if command else None,
+                                                       "waves_ordered": policy.waves_ordered,
+                                                       "attack_orders": policy.attack_orders})
                     previous_phase = phase
                 if terminal:
                     reason = terminal
@@ -212,14 +238,12 @@ async def execute(args: argparse.Namespace) -> None:
                     raise MCPError("Invalid clock step result")
                 journal.append("step_result", {"tick": tick, "ran": ran})
                 final_tick = tick
-                if ran != step_ticks:
-                    step_events = step.get("events", [])
-                    if isinstance(step_events, list) and any(event == "game_over" or
-                            (isinstance(event, dict) and (event.get("event") == "game_over" or event.get("kind") == "game_over"))
-                            for event in step_events):
-                        reason = "game_over"
-                        break
-                    raise MCPError("Clock stopped before the end of the requested step")
+                if step_reports_game_over(step):
+                    # OA 0.9.7 may tear down the match before units.list can run.
+                    # The step event confirms the end, but does not identify a winner.
+                    journal.append("terminal_event", {"tick": tick, "event": "game_over"})
+                    reason = "game_over"
+                    break
                 observation = await observe(client)
                 if observation["tick"] != tick:
                     raise MCPError("Observation does not match the step tick")
@@ -227,10 +251,17 @@ async def execute(args: argparse.Namespace) -> None:
                 for event in events:
                     journal.append("event", event)
                 journal.append("observation", observation)
+                if observation["game"].get("game_over"):
+                    reason = "game_over"
+                    final_outcome = observation["game"].get("outcome")
+                    break
+                if ran != step_ticks:
+                    raise MCPError("Clock stopped before the end of the requested step")
             journal.append("run_finished", {"tick": final_tick,
-                                            "reason": reason, "outcome": observation["game"].get("outcome"),
+                                            "reason": reason, "outcome": final_outcome,
                                             "phase": policy.phase, "observed_targets": len(policy.observed_targets),
-                                            "attack_orders": policy.attack_orders})
+                                            "attack_orders": policy.attack_orders,
+                                            "waves_ordered": policy.waves_ordered})
         journal.close()
         if gate:
             try:

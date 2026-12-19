@@ -1,6 +1,6 @@
 import unittest
 
-from autonomind.battle import BattleError, FirstBattlePolicy, verify_catalog
+from autonomind.battle import BattleError, FirstBattlePolicy, step_reports_game_over, verify_catalog
 
 
 def unit(ident, typ, owner=0, **extra):
@@ -23,8 +23,8 @@ class FirstBattleTests(unittest.TestCase):
             self.assertIsNone(self.decide(tick * 100 + 1)[1])
             self.own.append(unit(10 + tick, typ))
         _, command, _ = self.decide(400)
-        self.assertEqual((command["kind"], command["type"], command["count"]), ("factory", "ARMTHUND", 2))
-        self.own += [unit(20, "ARMTHUND"), unit(21, "ARMTHUND")]
+        self.assertEqual((command["kind"], command["type"], command["count"]), ("factory", "ARMTHUND", 3))
+        self.own += [unit(20, "ARMTHUND"), unit(21, "ARMTHUND"), unit(24, "ARMTHUND")]
         _, command, _ = self.decide(500)
         self.assertEqual(command["kind"], "move")
 
@@ -44,10 +44,28 @@ class FirstBattleTests(unittest.TestCase):
         self.own.clear()
         self.assertEqual(self.decide(6001)[2], "commander_lost")
 
-    def test_aircraft_loss(self):
+    def test_aircraft_loss_starts_a_new_wave(self):
         self.launch()
         self.own = [u for u in self.own if u["type"] != "ARMTHUND"]
-        self.assertEqual(self.decide(600)[2], "aircraft_lost")
+        phase, command, terminal = self.decide(600)
+        self.assertEqual(phase, "produce_aircraft")
+        self.assertEqual((command["kind"], command["count"]), ("factory", 3))
+        self.assertIsNone(terminal)
+        self.assertEqual(self.policy.waves_ordered, 2)
+        self.assertIsNone(self.decide(720)[1])
+        self.own += [unit(22, "ARMTHUND"), unit(23, "ARMTHUND"), unit(25, "ARMTHUND")]
+        self.assertEqual(self.decide(840)[1]["kind"], "move")
+
+    def test_lost_factory_ends_after_aircraft_loss(self):
+        self.launch()
+        self.own = [u for u in self.own if u["type"] not in ("ARMTHUND", "ARMAP")]
+        self.assertEqual(self.decide(600)[2], "factory_lost")
+
+    def test_game_over_step_event(self):
+        self.assertTrue(step_reports_game_over({"events": ["game_over"]}))
+        self.assertTrue(step_reports_game_over({"events": [{"event": "game_over"}]}))
+        self.assertFalse(step_reports_game_over({"events": []}))
+        self.assertFalse(step_reports_game_over({"events": None}))
 
     def test_catalog_validation(self):
         commander = {"types": [{"type": "ARMCOM", "builds": ["ARMSOLAR", "ARMMEX", "ARMAP"]}]}
