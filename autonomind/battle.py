@@ -13,7 +13,7 @@ from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
-from .defense import CommanderDefense, armed_types, point as unit_point
+from .defense import CommanderDefense, armed_types, load_weapon_ranges, unit_ranges, point as unit_point
 from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
@@ -78,7 +78,7 @@ class FirstBattlePolicy:
 
     def __init__(self, commander: dict[str, Any], width: int, height: int, *, coordinate_economy: bool = False,
                  metal_map: dict[str, Any] | None = None, defense_catalog: dict[str, Any] | None = None,
-                 defense_enabled: bool = True):
+                 defense_enabled: bool = True, defense_ranges: dict[str, int] | None = None):
         if commander.get("type") != "ARMCOM" or not isinstance(commander.get("position"), list):
             raise BattleError("First battle requires the ARM commander")
         if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
@@ -121,7 +121,8 @@ class FirstBattlePolicy:
         catalog = defense_catalog if defense_catalog is not None else {'types': [{'type': 'ARMCOM', 'weapons': ['unknown']}]}
         self.defense = CommanderDefense(width, height, armed_types(catalog),
             {u['type'].upper() for u in catalog['types'] if isinstance(u, dict) and isinstance(u.get('type'), str)
-             and isinstance(u.get('weapons'), list) and all(isinstance(w, str) for w in u['weapons'])})
+             and isinstance(u.get('weapons'), list) and all(isinstance(w, str) for w in u['weapons'])},
+            unit_ranges(catalog, defense_ranges or {}))
         self.defense_enabled = defense_enabled
         self.defense_status: dict[str, Any] | None = None
 
@@ -174,6 +175,7 @@ class FirstBattlePolicy:
             action, state = self.defense.evaluate(tick, commander, enemies, task)
             if state != 'none':
                 self.defense_status = {'state': state, 'reason': self.defense.reason,
+                                       'reason_details': self.defense.reason_details,
                                        'point': self.defense.destination,
                                        'task': self.defense.interrupted}
             if state in ('retreat', 'waiting'):
@@ -452,6 +454,9 @@ async def execute(args: argparse.Namespace) -> None:
                   "knowledge_mode": args.knowledge_mode if profile else None,
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
+        ranges_requested = getattr(args, 'experimental_defense_ranges', False)
+        ranges = load_weapon_ranges(config['game_data_sha256'], config['oa_sha256']) if ranges_requested else {}
+        config['defense_ranges'] = 'active' if ranges else ('unavailable' if ranges_requested else 'off')
         if profile:
             config["llm"] = profile
         journal.append("run_started", config)
@@ -482,7 +487,8 @@ async def execute(args: argparse.Namespace) -> None:
                 raise BattleError("Expected one local ARM commander")
             policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"),
                                        coordinate_economy=bool(profile), metal_map=map_info if profile else None,
-                                       defense_catalog=defense_catalog)
+                                       defense_catalog=defense_catalog,
+                                       defense_ranges=ranges)
             cursor, events = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
@@ -703,6 +709,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--llm-profile", type=Path)
+    parser.add_argument("--experimental-defense-ranges", action="store_true",
+                        help="Experiment with content-specific weapon ranges for commander defense")
     parser.add_argument("--knowledge-mode", choices=("on", "off"), default="on",
                         help="Include the curated Core Prime mechanics in llm-air-battle prompts")
     args = parser.parse_args()

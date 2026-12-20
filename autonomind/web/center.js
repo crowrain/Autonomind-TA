@@ -339,7 +339,9 @@ function render(result) {
   const defenseStates = {retreat: 'Отступает', waiting: 'Ожидает безопасности', resume: 'Возвращается к задачам', resuming: 'Возобновляет строительство', completed: 'Строительство завершено', order_refused: 'Приказ отклонён'};
   const defenseReason = defense && defense.reason && (defense.reason.startsWith('visible_threat:')
     ? `видимая угроза: ${unitName({type: defense.reason.split(':')[1]})}` : 'потеря прочности, источник неизвестен');
-  text('commander-defense', defense ? `${defenseStates[defense.state] || defense.state} · ${defenseReason}${Array.isArray(defense.point) ? ` · точка ${defense.point.join(', ')}` : ''}${defense.task ? ` · задача: ${unitName({type: defense.task.type})}` : ''}` : 'Защитных действий пока нет');
+  const details = defense && defense.reason_details;
+  const distance = details && Number.isFinite(details.distance) ? ` · расстояние: ${details.distance} · радиус реакции: ${details.trigger_radius}${Number.isFinite(details.weapon_range) ? ` · дальность оружия: ${details.weapon_range}` : ' · дальность не учтена'}` : '';
+  text('commander-defense', defense ? `${defenseStates[defense.state] || defense.state} · ${defenseReason}${distance}${Array.isArray(defense.point) ? ` · точка ${defense.point.join(', ')}` : ''}${defense.task ? ` · задача: ${unitName({type: defense.task.type})}` : ''}` : 'Защитных действий пока нет');
   text('commander-position', commander && Array.isArray(commander.position) ? commander.position.join(', ') : '—');
   renderResource('metal', observation && observation.economy && observation.economy.metal);
   renderResource('energy', observation && observation.economy && observation.economy.energy);

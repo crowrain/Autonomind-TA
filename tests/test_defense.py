@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from autonomind.defense import CommanderDefense, armed_types
+from autonomind.defense import CommanderDefense, armed_types, load_weapon_ranges, unit_ranges
 from autonomind.battle import FirstBattlePolicy
 from autonomind.center import journal_view
 
@@ -13,6 +13,24 @@ def unit(i, typ, owner=0, **extra):
     return {'id': i, 'type': typ, 'owner': owner, 'build': 100, 'health': 3000, **extra}
 
 class DefenseTests(unittest.TestCase):
+    def test_range_data_is_bound_to_content_and_unknown_weapons_fall_back(self):
+        self.assertEqual(load_weapon_ranges('other-content', 'other-engine'), {})
+        data_hash = '3620a6287c33d6cf408b5d85fa25cbfb7298ea80862b09e8387e8b3e454786c8'
+        engine_hash = '9a1be208f994b6b5b8896164f4f93497f645b2d5af02c4c13dcd15ebb35747dd'
+        self.assertEqual(load_weapon_ranges(data_hash, 'other-engine'), {})
+        self.assertEqual(load_weapon_ranges(data_hash, engine_hash)['CORVTOL_MISSILE'], 502)
+        self.assertEqual(unit_ranges(CAT, {'CANNON': 320}), {'CORLEVLR': 320})
+        self.assertEqual(unit_ranges(CAT, {}), {})
+        commander = unit(1, 'ARMCOM', position=[1000, 1, 1000], order='Standby')
+        enemy = unit(2, 'CORLEVLR', owner=1, position=[1500, 1, 1000])
+        ranged = CommanderDefense(3000, 3000, armed_types(CAT), {'CORMEX', 'CORLEVLR'}, {'CORLEVLR': 320})
+        fallback = CommanderDefense(3000, 3000, armed_types(CAT), {'CORMEX', 'CORLEVLR'})
+        self.assertEqual(ranged.evaluate(0, commander, [enemy], None)[1], 'none')
+        self.assertEqual(fallback.evaluate(0, commander, [enemy], None)[1], 'retreat')
+        enemy['position'][0] = 1460
+        self.assertEqual(ranged.evaluate(120, commander, [enemy], None)[1], 'retreat')
+        self.assertEqual(ranged.reason_details, {'distance': 460, 'weapon_range': 320, 'trigger_radius': 470})
+
     def test_only_real_weapons_count_and_unknown_types_are_conservative(self):
         self.assertEqual(armed_types(CAT), {'CORLEVLR'})
         d = CommanderDefense(3000, 3000, armed_types(CAT), {'CORMEX', 'CORLEVLR'})

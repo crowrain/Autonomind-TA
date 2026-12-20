@@ -2,6 +2,34 @@
 from __future__ import annotations
 
 from typing import Any
+import json
+from pathlib import Path
+
+
+def load_weapon_ranges(game_data_sha256: str, oa_sha256: str) -> dict[str, int]:
+    """Use inspected ranges only with the examined game data and engine."""
+    try:
+        data = json.loads((Path(__file__).parent / 'data' / 'weapon-ranges.json').read_text(encoding='utf-8'))
+        if (data.get('game_data_sha256') != game_data_sha256 or data.get('oa_sha256') != oa_sha256
+                or not isinstance(data.get('weapons'), dict)):
+            return {}
+        return {k.upper(): v for k, v in data['weapons'].items()
+                if isinstance(k, str) and type(v) is int and 0 < v <= 10000}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def unit_ranges(catalog: dict[str, Any], weapons: dict[str, int]) -> dict[str, int]:
+    result = {}
+    for unit in catalog.get('types', []):
+        if not isinstance(unit, dict) or not isinstance(unit.get('type'), str) or not isinstance(unit.get('weapons'), list):
+            continue
+        if not all(isinstance(w, str) and w for w in unit['weapons']):
+            continue
+        names = [w.upper() for w in unit['weapons'] if w.upper() != 'NOWEAPON']
+        if names and all(w in weapons for w in names):
+            result[unit['type'].upper()] = max(weapons[w] for w in names)
+    return result
 
 
 def armed_types(catalog: dict[str, Any]) -> set[str]:
@@ -19,7 +47,7 @@ def point(unit: dict[str, Any]) -> tuple[int, int] | None:
 
 
 class CommanderDefense:
-    def __init__(self, width: int, height: int, armed: set[str], known: set[str]):
+    def __init__(self, width: int, height: int, armed: set[str], known: set[str], ranges: dict[str, int] | None = None):
         self.width, self.height, self.armed, self.known = width, height, armed, known
         self.last_health: int | None = None
         self.active = False
@@ -28,6 +56,8 @@ class CommanderDefense:
         self.last_threat: tuple[int, int] | None = None
         self.last_threat_tick = -99999
         self.reason = ''
+        self.reason_details: dict[str, Any] = {}
+        self.ranges = ranges or {}
         self.interrupted: dict[str, Any] | None = None
         self.destination: list[int] | None = None
 
@@ -54,9 +84,11 @@ class CommanderDefense:
             if typ in self.known and typ not in self.armed:
                 continue
             dist = (pos[0] - ep[0]) ** 2 + (pos[1] - ep[1]) ** 2
-            if dist <= 600 ** 2:
+            weapon_range = self.ranges.get(typ)
+            radius = max(350, weapon_range + 150) if weapon_range is not None else 600
+            if dist <= radius ** 2:
                 ident = enemy.get('id')
-                threats.append((dist, ident if type(ident) is int else 0, ep, typ))
+                threats.append((dist, ident if type(ident) is int else 0, ep, typ, weapon_range, radius))
         threats.sort(key=lambda t: (t[0], t[1]))
         if threats:
             self.last_threat, self.last_threat_tick = threats[0][2], tick
@@ -65,6 +97,8 @@ class CommanderDefense:
                 self.interrupted = dict(task) if task else None
             self.active = True
             self.reason = ('visible_threat:' + threats[0][3]) if threats else 'health_drop_unknown_source'
+            self.reason_details = ({'distance': int(threats[0][0] ** 0.5), 'weapon_range': threats[0][4],
+                                    'trigger_radius': threats[0][5]} if threats else {})
             self.hold_until = tick + 600
         if not self.active:
             return None, 'none'
