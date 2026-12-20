@@ -19,6 +19,7 @@ from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, MCPToolError, OAClient
 from .metal import metal_cell_size
 from .policy import Action, BaselineError, BaselinePolicy, DEFAULT_CONFIG
+from .survival import SurvivalPolicy
 from .terrain import terrain_from_map
 from .visibility import VisibilityError
 
@@ -91,7 +92,7 @@ async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journ
 
 def apply_llm_fallback(policy: BaselinePolicy) -> None:
     for key in ("attack_group", "factory_queue", "max_builders"):
-        policy.config[key] = DEFAULT_CONFIG[key]
+        policy.config[key] = getattr(policy, "fallback_config", DEFAULT_CONFIG)[key]
     policy.allow_risky_actions = False
 
 
@@ -119,7 +120,8 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         data_hash = fingerprint(args.game_dir.resolve())
         if args.sample_ticks is not None and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
             raise ValueError("Baseline exceeds the limit of 5000 decision steps")
-        config = {"format": 4, "mode": "llm-baseline" if profile else "baseline", "seed": args.seed,
+        scenario = getattr(args, "survival", None)
+        config = {"format": 4, "mode": ("llm-" if profile else "") + "survival-" + scenario if scenario else "llm-baseline" if profile else "baseline", "seed": args.seed,
                   "expected_map": args.map_name or args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
@@ -131,7 +133,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             map_info = await client.tool("map.info", {"cell": 64})
             metal_map = await client.tool("map.info", {"cell": metal_cell_size(map_info)})
             catalog = await client.tool("units.types")
-            policy = BaselinePolicy(catalog, metal_map, supplied)
+            policy = SurvivalPolicy(catalog, metal_map, scenario) if scenario else BaselinePolicy(catalog, metal_map, supplied)
             config["policy"] = dict(policy.config)
             if profile:
                 config["llm"] = profile
@@ -222,7 +224,9 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     break
             journal.append("run_finished", {"tick": final_tick,
                 "game_over": terminal_event or bool(observation["game"].get("game_over")),
-                "outcome": None if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary()})
+                "outcome": None if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary(),
+                **({"survival": {"style": scenario, "commander_alive": any(u.get("owner") == observation["player"] and u.get("type") == "ARMCOM" for u in observation["units"]),
+                                   "time_limit_reached": not finished}} if scenario and not terminal_event else {})})
         journal.close()
         if gate:
             try:
@@ -251,6 +255,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file; never overwritten")
     parser.add_argument("--source", type=Path, help="Complete baseline JSONL journal to replay")
     parser.add_argument("--config", type=Path, help="JSON overrides for deterministic baseline settings")
+    parser.add_argument("--survival", choices=("defense", "offense"), help="ARM survival strategy")
     parser.add_argument("--seed", type=int, default=4242)
     parser.add_argument("--expected-map", default="Canal Crossing")
     parser.add_argument("--map", dest="map_name", help="Select a map from OA’s skirmish map list")
@@ -263,7 +268,7 @@ def main() -> int:
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
-    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record"):
+    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record") or (args.survival and (args.mode != "record" or args.config)):
         parser.error("--timeout must be positive; --source is required only for replay")
     try:
         expected = load_journal(args.source) if args.source else None

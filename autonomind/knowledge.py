@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 
-KNOWLEDGE_VERSION = "coreprime-ta-economy-3"
+KNOWLEDGE_VERSION = "coreprime-ta-survival-4"
 KNOWLEDGE_CHECKED = "2026-12-19"
 
 RULES: tuple[dict[str, Any], ...] = (
@@ -38,6 +38,12 @@ RULES: tuple[dict[str, Any], ...] = (
         "text": "Каркас, над которым не работают, начинает распадаться примерно через секунду; металл частично возвращается, потраченная энергия — нет. Не оставляй строительство незавершённым без наблюдаемой причины и не считай выданный приказ завершением постройки.",
         "source": "https://guide.coreprime.net/ru/ta/mechanics/build-power/",
     },
+    {
+        "id": "cp-ta-arm-light-laser-tower",
+        "tags": ("defense", "energy"),
+        "text": "Лёгкая лазерная башня ARM строится командиром; её лазер расходует энергию при стрельбе. Защиту и энергоснабжение нужно развивать вместе.",
+        "source": "https://guide.coreprime.net/ru/ta/units/armllt/",
+    },
 )
 
 
@@ -57,10 +63,15 @@ def relevant_rules(observation: dict[str, Any], policy: Any, *, enabled: bool = 
             resources[name + "_storage_fraction"] = round(amount / storage, 3) if type(amount) in (int, float) else None
 
     phase = str(getattr(policy, "phase", ""))
-    task_active = getattr(policy, "extra_solar_pending", None) is not None
+    tasks = getattr(policy, "tasks", {})
+    task_active = (getattr(policy, "extra_solar_pending", None) is not None
+                   or isinstance(tasks, dict) and any(getattr(task, "status", None) == "assigned"
+                                                      for task in tasks.values()))
     selected = [RULES[0], RULES[1], RULES[2], RULES[3]]
     if task_active or phase.startswith("build_"):
         selected.append(RULES[4])
+    if getattr(policy, "style", None) == "defense":
+        selected.append(RULES[5])
     return {
         "enabled": True,
         "version": KNOWLEDGE_VERSION,

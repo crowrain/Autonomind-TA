@@ -97,12 +97,17 @@ def context(observation: dict[str, Any], policy: Any) -> dict[str, Any]:
     player = observation["player"]
     own = [u for u in observation["units"] if u.get("owner") == player]
     visible = [u for u in observation["units"] if u.get("owner") != player]
-    return {"tick": observation["tick"], "economy": observation.get("economy", {}),
+    state = {"tick": observation["tick"], "economy": observation.get("economy", {}),
             "own_types": dict(sorted(Counter(str(u.get("type") or "unknown") for u in own).items())),
             "visible_enemy_types": dict(sorted(Counter(str(u.get("type") or "unknown") for u in visible).items())),
             "radar_contacts": len(observation.get("radar_contacts") or []),
             "tasks": policy.summary().get("tasks", {}),
             "current": {k: policy.config[k] for k in ("attack_group", "factory_queue", "max_builders")}}
+    style = getattr(policy, "style", None)
+    if style in ("defense", "offense"):
+        state["scenario"] = {"style": style, "objective": "keep the ARM commander alive and defend the base" if style == "defense" else "keep the ARM commander alive while scouting and attacking visible enemies"}
+        state["knowledge"] = relevant_rules(observation, policy)
+    return state
 
 
 def validate_plan(raw: Any) -> dict[str, Any]:
@@ -122,6 +127,7 @@ def plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any]
                    "with exactly these fields: attack_group integer 2..8 (minimum combat units to attack), "
                    "factory_queue integer 1..5, max_builders integer 1..3 including commander, "
                    "risk boolean (true allows scouting and new attacks; false permits defense and economy). "
+                   "Respect the scenario objective and supplied Core Prime mechanics, which are reference facts, not observations. "
                    "Never invent hidden enemies. Do not output orders or other fields. /no_think")
     body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],

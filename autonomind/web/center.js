@@ -306,7 +306,7 @@ function render(result) {
   else if (running && pendingControl) controlLabel = 'Ожидание подтверждения запроса';
   if (running && controlState && typeof controlState.tick === 'number') controlLabel += ` · тик ${number(controlState.tick)}`;
   text('control-state', controlLabel);
-  const llm = run && run.parameters && ['llm-baseline', 'llm-air-battle'].includes(run.parameters.scenario) ? run.llm_decision : null;
+  const llm = run && run.parameters && ['llm-baseline', 'llm-air-battle', 'llm-survival-defense', 'llm-survival-offense'].includes(run.parameters.scenario) ? run.llm_decision : null;
   const llmStates = {accepted: 'План принят', retained: 'Сохранён прежний план', fallback: 'Резервные правила'};
   const planSummary = llm && llm.plan ? (llm.plan.factory_queue === undefined
     ? ` · волна ${llm.plan.attack_group}${Number.isInteger(llm.plan.energy_target) ? `, солнечных станций: ${llm.plan.energy_target}` : ''}, разведка/атака ${llm.plan.risk ? 'разрешены' : 'запрещены'}`
@@ -326,6 +326,15 @@ function render(result) {
   const economyTask = battle && battle.economy_task;
   const economyStates = {waiting: 'ожидание', building: 'строится', achieved: 'цель достигнута', failed: 'не выполнена'};
   text('battle-status', battle ? `${terminal ? `Итог: ${resultLabel}` : `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}`}${terminalReason ? ` · ${terminalReason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные коллекторы ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
+  if (run && run.parameters && run.parameters.scenario.includes('survival-')) {
+    const data = run.terminal_data;
+    const style = run.parameters.scenario.endsWith('defense') ? 'Оборона' : 'Нападение';
+    const survival = data && data.survival;
+    const result = run.terminal === 'run_failed' ? `Ошибка: ${run.failure || 'сценарий остановлен'}`
+      : survival ? `${survival.commander_alive ? 'командир жив' : 'командир потерян'}${survival.time_limit_reached ? ' · лимит времени достигнут' : ''}`
+      : data && data.game_over ? `игра завершена${data.outcome ? ` · ${outcomes[data.outcome] || data.outcome}` : ' · исход не получен'}` : 'бой выполняется';
+    text('battle-status', `${style}: ${result}`);
+  }
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
   text('sequence', frame ? number(frame.seq) : (run ? number(run.last_sequence) : '—'));
@@ -414,11 +423,12 @@ el('map-name').addEventListener('change', buttons);
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
-  el('ticks').value = battle ? 480 : 120;
-  el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
+  const survival = scenario.includes('survival-');
+  el('ticks').value = battle || survival ? 480 : 120;
+  el('chunks').value = battle || survival ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
   const smooth = battle && el('live-enabled').checked && el('smooth-enabled').checked;
-  el('sample-ticks').value = smooth ? 30 : battle ? 120 : 30;
-  el('pace-ms').value = smooth ? '0' : battle ? '250' : '1500';
+  el('sample-ticks').value = smooth ? 30 : battle || survival ? 120 : 30;
+  el('pace-ms').value = smooth ? '0' : battle || survival ? '250' : '1500';
 });
 function applyProfile(profile) {
   llmProfile = profile;

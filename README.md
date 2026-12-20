@@ -13,6 +13,7 @@ LLM определяет стратегию и задачи, а детермин
 - [Сравнение Qwen3 и Qwen4](docs/experiments/llm-qwen3-vs-basalt.md) — первые парные матчи и одинаковые контексты.
 - [Авиационный бой с LLM](docs/experiments/llm-air-battle.md) — трёхseedовая серия Qwen3/Qwen4 и контроль baseline.
 - [Baseline без LLM](docs/baseline.md) — фиксированная стратегия, настройки, запись и повтор матча.
+- [Выживание: оборона и нападение](docs/survival.md) — два сценария ARM с детерминированным или LLM-планировщиком и справочником Core Prime.
 - [Первый автономный бой](docs/first-battle.md) — запуск, стратегия и ограничения.
 - [Командный центр](docs/command-center.md) — запуск матча, карта, состояние агента и статистика.
 - [Установка и проверка OA](docs/open-annihilation-setup.md) — headless и MCP.
