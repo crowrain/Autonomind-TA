@@ -399,6 +399,76 @@ class ReactiveEconomyTests(unittest.TestCase):
         self.assertEqual(solar.arguments["point"], [350, 300])
 
 
+class IdleBuilderTests(unittest.TestCase):
+    def policy(self, feature=None):
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},
+                          {"x": 12, "z": 6, "amount": 400}]}
+        if feature is not None:
+            data["features"] = [feature]
+        return BaselinePolicy(catalog(), data)
+
+    def idle_own(self):
+        # The whole build sequence is complete; the commander and one K-bot have no tasks.
+        return [unit(1, "ARMCOM", (100, 100)),
+                unit(2, "ARMMEX", (1500, 1500)), unit(3, "ARMMEX", (1500, 1600)),
+                unit(4, "ARMMEX", (1600, 1500)),
+                unit(5, "ARMSOLAR", (1700, 1500)), unit(6, "ARMSOLAR", (1700, 1600)),
+                unit(7, "ARMSOLAR", (1800, 1500)), unit(8, "ARMLAB", (1500, 1700)),
+                unit(9, "ARMCK", (600, 600))]
+
+    def test_idle_builder_repairs_damaged_unit(self):
+        policy = self.policy()
+        own = self.idle_own()
+        pw = unit(10, "ARMPW", (700, 700))
+        pw["health"] = 250
+        own.append(pw)
+        policy.decide(observation(own, 0), {})
+        pw["health"] = 200
+        decision = policy.decide(observation(own, 30), {})
+        repairs = [action for action in decision.actions if action.arguments.get("kind") == "repair"]
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(repairs[0].arguments["target"], 10)
+        self.assertEqual(repairs[0].arguments["units"], [1])
+
+    def test_idle_builder_reclaims_nearest_feature(self):
+        tree = {"name": "Tree4", "x": 592, "z": 592, "footprint_x": 4, "footprint_z": 4}
+        policy = self.policy(feature=tree)
+        decision = policy.decide(observation(self.idle_own(), 0), {})
+        reclaims = [action for action in decision.actions if action.arguments.get("kind") == "reclaim"]
+        self.assertEqual(len(reclaims), 1)
+        # The tree covers (592..656, 592..656); its center is (624, 624). The commander
+        # at (100, 100) is beyond reclaim_radius, the nearby K-bot claims it.
+        self.assertEqual(reclaims[0].arguments["point"], [624, 624])
+        self.assertEqual(reclaims[0].arguments["units"], [9])
+
+    def test_repair_precedes_reclaim(self):
+        tree = {"name": "Tree4", "x": 592, "z": 592, "footprint_x": 4, "footprint_z": 4}
+        policy = self.policy(feature=tree)
+        own = self.idle_own()
+        pw = unit(10, "ARMPW", (610, 610))
+        pw["health"] = 250
+        own.append(pw)
+        policy.decide(observation(own, 0), {})
+        pw["health"] = 200
+        decision = policy.decide(observation(own, 30), {})
+        repairs = [action for action in decision.actions if action.arguments.get("kind") == "repair"]
+        reclaims = [action for action in decision.actions if action.arguments.get("kind") == "reclaim"]
+        self.assertEqual(len(repairs), 1)   # the commander repairs the damaged unit
+        self.assertEqual(len(reclaims), 1)  # the K-bot reclaims the tree instead
+
+    def test_busy_builder_does_not_reclaim(self):
+        tree = {"name": "Tree4", "x": 592, "z": 592, "footprint_x": 4, "footprint_z": 4}
+        policy = self.policy(feature=tree)
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(9, "ARMCK", (600, 600))
+        decision = policy.decide(observation([commander, constructor]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [9])
+        self.assertFalse([action for action in decision.actions
+                          if action.arguments.get("kind") == "reclaim"])
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)
