@@ -602,14 +602,13 @@ class BaselinePolicy:
         # next to the lab parks a constructor on the exit and head-blocks
         # production, so those centers are skipped while a factory stands.
         factory_type = self.role_types.get("factory")
-        if centers and factory_type:
-            factory_positions = [self._position(factory)
-                                 for factory in self._completed(own, factory_type)]
-            if factory_positions:
-                clearance = self.config["factory_clear_radius"] ** 2
-                centers = [center for center in centers
-                           if not any(self._distance((center[0], center[1]), factory) < clearance
-                                      for factory in factory_positions)]
+        factory_positions = ([self._position(factory) for factory in self._completed(own, factory_type)]
+                             if factory_type else [])
+        clearance = self.config["factory_clear_radius"] ** 2
+        if centers and factory_positions:
+            centers = [center for center in centers
+                       if not any(self._distance((center[0], center[1]), factory) < clearance
+                                  for factory in factory_positions)]
         for unit_id in sorted(builders):
             if unit_id in assigned:
                 continue
@@ -629,9 +628,26 @@ class BaselinePolicy:
                                            "append": False},
                                           f"builder {unit_id} repairs damaged unit {target}"))
                 continue
+            position = self._position(builders[unit_id])
+            # Evict idle builders from the factory spawn exit: a constructor
+            # parked on the exit head-blocks production. Builders that have
+            # reclaim work leave the zone on their own; only those with nothing
+            # to do inside the clearance are pushed out.
+            if factory_positions:
+                near = [fpos for fpos in factory_positions
+                        if self._distance(position, fpos) < clearance]
+                if near:
+                    has_work = bool(centers) and \
+                        min(self._distance(position, (c[0], c[1])) for c in centers) <= radius
+                    if not has_work:
+                        target = self._evict_point(position, near[0])
+                        if target is not None and not self._has_point(orders, target, ("move",)):
+                            actions.append(Action({"units": [unit_id], "kind": "move",
+                                                   "point": [target[0], target[1]], "append": False},
+                                                  f"builder {unit_id} clears factory exit"))
+                            continue
             if not centers:
                 continue
-            position = self._position(builders[unit_id])
             nearest = min(centers, key=lambda item: (self._distance(position, item), item))
             point = (nearest[0], nearest[1])
             if self._distance(position, point) > radius or self._has_point(orders, point, ("reclaim",)):
@@ -639,6 +655,22 @@ class BaselinePolicy:
             actions.append(Action({"units": [unit_id], "kind": "reclaim",
                                    "point": [point[0], point[1]], "append": False},
                                   f"builder {unit_id} reclaims feature at ({point[0]}, {point[1]})"))
+
+    def _evict_point(self, position: Point, factory: Point) -> Point | None:
+        """Point just outside the factory clearance zone, away from the factory."""
+        reach = self.config["factory_clear_radius"] + 64
+        dx = position[0] - factory[0]
+        dz = position[1] - factory[1]
+        dist_sq = dx * dx + dz * dz
+        if dist_sq == 0:
+            dx, dz = 1, 0
+            dist_sq = 1
+        scale = reach / (dist_sq ** 0.5)
+        tx = int(factory[0] + dx * scale)
+        tz = int(factory[1] + dz * scale)
+        if not (0 <= tx < self.width and 0 <= tz < self.height):
+            return None
+        return (tx, tz)
 
     def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
         if task.point is None:

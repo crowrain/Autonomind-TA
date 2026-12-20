@@ -751,6 +751,46 @@ class FactoryExitGuardTests(unittest.TestCase):
         decision = policy.decide(observation(own, 9600), {})
         self.assertTrue(any("spawn exit likely blocked" in note for note in decision.notes))
 
+    def test_idle_builder_evicted_from_factory_exit(self):
+        policy = BaselinePolicy(catalog(), map_info())
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        factory = unit(4, "ARMLAB", (500, 500))
+        builder = unit(6, "ARMCK", (520, 510))
+        own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+        actions = []
+        policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
+        moves = [action for action in actions if action.arguments.get("kind") == "move"]
+        self.assertEqual(len(moves), 1)
+        tx, tz = moves[0].arguments["point"]
+        # The eviction target lies outside the factory clearance zone.
+        self.assertGreater(policy._distance((tx, tz), (500, 500)),
+                           policy.config["factory_clear_radius"] ** 2)
+
+    def test_builder_with_reclaim_work_not_evicted(self):
+        info = map_info()
+        info["features"] = [{"x": 600, "z": 600, "footprint_x": 1, "footprint_z": 1, "name": "Tree"}]
+        policy = BaselinePolicy(catalog(), info)
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        factory = unit(4, "ARMLAB", (500, 500))
+        builder = unit(6, "ARMCK", (520, 510))
+        own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+        actions = []
+        policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
+        # The tree sits outside the factory clearance but within reclaim range:
+        # the builder reclaims it (leaving the exit on its own), no eviction.
+        self.assertEqual(len([a for a in actions if a.arguments.get("kind") == "reclaim"]), 1)
+        self.assertEqual(len([a for a in actions if a.arguments.get("kind") == "move"]), 0)
+
+    def test_builder_outside_factory_not_evicted(self):
+        policy = BaselinePolicy(catalog(), map_info())
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        factory = unit(4, "ARMLAB", (500, 500))
+        builder = unit(6, "ARMCK", (900, 900))
+        own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+        actions = []
+        policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
+        self.assertEqual(actions, [])
+
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
