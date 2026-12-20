@@ -63,6 +63,13 @@ async def own_queues(client: OAClient, observation: dict[str, Any]) -> dict[int,
 async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journal,
                         actions: list[Action], tick: int, ticks: int) -> dict[str, Any]:
     """Apply orders and advance the clock, separating refusals from unknown outcomes."""
+    # OA 0.9.8 accepts at most eight held calls, including clock.step.
+    # Leave one extra slot available and reconsider unsent actions next observation.
+    actions, deferred = actions[:6], actions[6:]
+    for action in deferred:
+        policy.defer(action)
+        journal.append("order_deferred", {"tick": tick, "reason": action.reason,
+                                          "arguments": action.arguments})
     for action in actions:
         journal.append("order_intent", {"tick": tick, "reason": action.reason,
                                        "arguments": action.arguments})

@@ -63,11 +63,12 @@ class SurvivalPolicy(BaselinePolicy):
         if not commanders:
             return []
         commander = commanders[0]["id"]
-        return [Action({"units": [u["id"]], "kind": "guard", "target": commander, "append": False},
-                       "defensive reserve guards commander")
-                for u in own if u.get("build") == 100 and u.get("id") not in used
-                and str(u.get("type", "")).upper() in self.combat_types
-                and not self._has_target(self._queue(queues, u["id"]), commander, ("guard",))]
+        ids = [u["id"] for u in own if u.get("build") == 100 and u.get("id") not in used
+               and str(u.get("type", "")).upper() in self.combat_types
+               and not self._has_target(self._queue(queues, u["id"]), commander, ("guard",))]
+        return [Action({"units": ids[start:start + 64], "kind": "guard", "target": commander,
+                        "append": False}, "defensive reserve guards commander")
+                for start in range(0, len(ids), 64)]
 
     def summary(self) -> dict[str, Any]:
         return {**super().summary(), "survival_style": self.style}

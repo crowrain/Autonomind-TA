@@ -336,6 +336,15 @@ class BaselinePolicy:
         if arguments.get("kind") == "factory" and len(units) == 1:
             self.rejected_production.add((units[0], str(arguments.get("type", "")).upper()))
 
+    def defer(self, action: Action) -> None:
+        """Undo the local reservation for a build order that was not sent."""
+        if action.task_id is None:
+            return
+        task = self.tasks[action.task_id]
+        task.builder_id = None
+        task.status = "pending"
+        task.attempts = max(0, task.attempts - 1)
+
     def _factory_orders(self, own: list[dict[str, Any]], queues: dict[int, dict[str, Any]]) -> list[Action]:
         actions: list[Action] = []
         if not self.builder_type:
