@@ -65,6 +65,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "max_builders": 2,
     "factory_queue": 3,
     "attack_group": 3,
+    "attack_point_hold": 128,
     "build_stall_ticks": 600,
     "max_build_attempts": 4,
     "commander_danger_radius": 360,
@@ -135,6 +136,11 @@ class BaselinePolicy:
         self.scout_sequence = 0
         self.scout_targets: list[Point] = []
         self.last_tick = 0
+        # Committed combat target with hysteresis: the army keeps pursuing the
+        # same enemy while it stays visible instead of re-targeting every
+        # decision and turning around mid-march.
+        self._combat_target_id: int | None = None
+        self._combat_point: Point | None = None
         # Defense placement may prefer map corridors (chokepoints) over fixed
         # offsets; enabled by survival defense, off for the plain baseline.
         self.terrain_defense = False
@@ -685,12 +691,31 @@ class BaselinePolicy:
             target: dict[str, Any] | None = None
             target_point: Point | None = None
             if enemies:
-                target = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
+                # Keep pursuing the committed enemy while it is still visible;
+                # re-targeting every decision turns the army around whenever
+                # the nearest enemy flickers between decisions.
+                target = next((enemy for enemy in enemies if enemy["id"] == self._combat_target_id), None)
+                if target is None:
+                    target = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
+                self._combat_target_id = target["id"]
+                self._combat_point = None
             elif radar:
                 contacts = [(contact["x"], contact["z"]) for contact in radar
                             if type(contact.get("x")) is int and type(contact.get("z")) is int]
                 if contacts:
-                    target_point = min(contacts, key=lambda point: (self._distance(self.base, point), point))
+                    # A jittering radar contact must not drag the army back and
+                    # forth; hold the committed point while contacts stay near it.
+                    hold = self.config["attack_point_hold"] ** 2
+                    if (self._combat_point is not None
+                            and any(self._distance(point, self._combat_point) <= hold for point in contacts)):
+                        target_point = self._combat_point
+                    else:
+                        target_point = min(contacts, key=lambda point: (self._distance(self.base, point), point))
+                        self._combat_point = target_point
+                    self._combat_target_id = None
+            else:
+                self._combat_target_id = None
+                self._combat_point = None
             for unit in remaining:
                 orders = self._queue(queues, unit["id"])
                 if target is not None and self._has_target(orders, target["id"], ("attack", "suppress")):
@@ -708,6 +733,8 @@ class BaselinePolicy:
                     continue
                 actions.append(Action(arguments, reason))
         else:
+            self._combat_target_id = None
+            self._combat_point = None
             commanders = self._completed(own, self.commander_type) if self.commander_type else []
             guard = commanders[0]["id"] if commanders else None
             if guard is not None:
