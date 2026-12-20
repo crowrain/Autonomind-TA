@@ -118,7 +118,7 @@ class FirstBattlePolicy:
         self.coordinate_economy = coordinate_economy
         self.wave_started = False
         self.width, self.height = width, height
-        catalog = defense_catalog or {'types': [{'type': 'ARMCOM', 'weapons': ['unknown']}]}
+        catalog = defense_catalog if defense_catalog is not None else {'types': [{'type': 'ARMCOM', 'weapons': ['unknown']}]}
         self.defense = CommanderDefense(width, height, armed_types(catalog),
             {u['type'].upper() for u in catalog['types'] if isinstance(u, dict) and isinstance(u.get('type'), str)
              and isinstance(u.get('weapons'), list) and all(isinstance(w, str) for w in u['weapons'])})

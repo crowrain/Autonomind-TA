@@ -106,17 +106,21 @@ async def start_skirmish(client: OAClient, expected_map: str, *, select_map: boo
         result = await client.tool(name, args)
         if name == "ui.wait" and not result.get("ok"):
             raise MCPError(f"Screen did not appear: {args['screen']}")
-    if select_map:
-        await client.tool("ui.click", {"name": "SelectMap", "expect_screen": "skirmish"})
-        selected = await client.tool("ui.wait", {"screen": "map_selection", "timeout_ms": 20000})
-        if not selected.get("ok"):
-            raise MCPError("Map selection screen did not appear")
-        await select_skirmish_map(client, expected_map)
-        await client.tool("ui.click", {"name": "LOAD", "expect_screen": "map_selection"})
-        returned = await client.tool("ui.wait", {"screen": "skirmish", "timeout_ms": 20000})
-        if not returned.get("ok"):
-            raise MCPError("Skirmish setup did not return after map selection")
-    setup = visible_controls((await client.tool("ui.tree"))["roots"])
+    setup = {}
+    for _ in range(2 if select_map else 1):
+        if select_map:
+            await client.tool("ui.click", {"name": "SelectMap", "expect_screen": "skirmish"})
+            selected = await client.tool("ui.wait", {"screen": "map_selection", "timeout_ms": 20000})
+            if not selected.get("ok"):
+                raise MCPError("Map selection screen did not appear")
+            await select_skirmish_map(client, expected_map)
+            await client.tool("ui.click", {"name": "LOAD", "expect_screen": "map_selection"})
+            returned = await client.tool("ui.wait", {"screen": "skirmish", "timeout_ms": 20000})
+            if not returned.get("ok"):
+                raise MCPError("Skirmish setup did not return after map selection")
+        setup = visible_controls((await client.tool("ui.tree"))["roots"])
+        if setup.get("MapName") == expected_map:
+            break
     if setup.get("MapName") != expected_map:
         raise MCPError(f"Expected default map {expected_map!r}, got {setup.get('MapName')!r}")
     if setup.get("Player0") != "Player" or setup.get("Player1") != "Computer":

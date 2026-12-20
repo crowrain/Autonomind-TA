@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from autonomind.__main__ import select_skirmish_map, visible_controls
+from autonomind.__main__ import select_skirmish_map, start_skirmish, visible_controls
 from autonomind.mcp import MCPError, MCPToolError, OAClient
 
 
@@ -53,6 +53,21 @@ class SetupTests(unittest.TestCase):
 
 
 class MapSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_loaded_wrong_map_and_verifies_before_start(self):
+        class Client:
+            loads = 0
+            async def tool(self, name, args=None):
+                if name == 'ui.wait': return {'ok': True}
+                if name == 'ui.click' and args.get('name') == 'LOAD': self.loads += 1
+                if name == 'ui.tree':
+                    values = {'MapName': 'wrong' if self.loads == 1 else 'The Pass',
+                              'Player0': 'Player', 'Player1': 'Computer'}
+                    return {'roots': [{'visible': True, 'name': k, 'text': v} for k, v in values.items()]}
+                return {}
+        client = Client()
+        setup = await start_skirmish(client, 'The Pass', select_map=True)
+        self.assertEqual((client.loads, setup['MapName']), (2, 'The Pass'))
+
     class Client:
         def __init__(self, *, stuck=False, reject=False):
             self.items = [f"Map {i}" for i in range(100)]

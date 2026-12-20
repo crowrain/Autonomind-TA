@@ -55,7 +55,8 @@ class CommanderDefense:
                 continue
             dist = (pos[0] - ep[0]) ** 2 + (pos[1] - ep[1]) ** 2
             if dist <= 600 ** 2:
-                threats.append((dist, enemy.get('id', 0), ep, typ))
+                ident = enemy.get('id')
+                threats.append((dist, ident if type(ident) is int else 0, ep, typ))
         threats.sort(key=lambda t: (t[0], t[1]))
         if threats:
             self.last_threat, self.last_threat_tick = threats[0][2], tick

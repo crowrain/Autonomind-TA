@@ -1,6 +1,10 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from autonomind.defense import CommanderDefense, armed_types
 from autonomind.battle import FirstBattlePolicy
+from autonomind.center import journal_view
 
 CAT = {'types': [{'type': 'CORMEX', 'weapons': ['NOWEAPON']},
                  {'type': 'CORLEVLR', 'weapons': ['NOWEAPON', 'CANNON']}]}
@@ -44,6 +48,14 @@ class DefenseTests(unittest.TestCase):
         phase, command, terminal = decide(720, [frame])
         self.assertEqual((phase, command['kind'], command['target'], terminal), ('resume_construction', 'repair', 2, None))
         self.assertIsNone(decide(840, [frame])[1])
+
+    def test_center_reads_latest_defense_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'run.jsonl'
+            records = [{'seq': 1, 'kind': 'defense', 'data': {'tick': 120, 'state': 'retreat', 'reason': 'visible_threat:CORLEVLR'}},
+                       {'seq': 2, 'kind': 'defense', 'data': {'tick': 240, 'state': 'waiting', 'reason': 'visible_threat:CORLEVLR'}}]
+            path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+            self.assertEqual(journal_view(path)['defense']['state'], 'waiting')
 
 if __name__ == '__main__':
     unittest.main()
