@@ -589,7 +589,17 @@ async function updateLive() {
   finally { liveBusy = false; }
 }
 setInterval(updateLive, 700);
-el('live-fullscreen').addEventListener('click', () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else el('live-screen').requestFullscreen().catch(() => notice('Полноэкранный режим недоступен', true));
+function updateLiveFullscreen() {
+  const active = document.fullscreenElement === el('live-card');
+  text('live-fullscreen', active ? 'Свернуть' : 'На весь экран');
+  el('live-fullscreen').setAttribute('aria-pressed', String(active));
+  el('live-fullscreen').setAttribute('aria-label', active ? 'Выйти из полноэкранного режима' : 'Развернуть трансляцию на весь экран');
+}
+el('live-fullscreen').addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement === el('live-card')) await document.exitFullscreen();
+    else if (!document.fullscreenElement) await el('live-card').requestFullscreen();
+    else notice('Сначала выйдите из текущего полноэкранного режима', true);
+  } catch { notice('Полноэкранный режим недоступен в этом браузере', true); }
 });
+window.addEventListener('fullscreenchange', updateLiveFullscreen);
