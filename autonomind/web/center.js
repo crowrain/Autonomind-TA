@@ -325,7 +325,7 @@ function render(result) {
   const resultLabel = terminal ? (outcomes[terminal.outcome] || (terminal.reason === 'tick_limit' ? 'Победитель не определён' : terminal.reason === 'game_over' ? 'Победитель неизвестен' : 'Сценарий остановлен')) : null;
   const economyTask = battle && battle.economy_task;
   const economyStates = {waiting: 'ожидание', building: 'строится', achieved: 'цель достигнута', failed: 'не выполнена'};
-  text('battle-status', battle ? `${terminal ? `Итог: ${resultLabel}` : `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}`}${terminalReason ? ` · ${terminalReason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные коллекторы ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
+  text('battle-status', battle ? `${battle.parameters.until_game_over ? 'Режим «до победы». ' : ''}${terminal ? `Итог: ${resultLabel}` : `Текущий бой: ${decision ? (battlePhases[decision.phase] || decision.phase) : 'подготовка'}`}${terminalReason ? ` · ${terminalReason}${Number.isInteger(terminal.tick) ? `, тик ${number(terminal.tick)}` : ''}` : ''}${decision && Number.isInteger(decision.attack_orders) ? ` · приказов атаки: ${decision.attack_orders}` : ''}${decision && Number.isInteger(decision.waves_ordered) ? ` · заказано волн: ${decision.waves_ordered}` : ''}${economyTask ? ` · солнечные коллекторы ${number(economyTask.completed)}/${number(economyTask.energy_target)}: ${economyStates[economyTask.status] || economyTask.status}` : ''}` : '');
   if (run && run.parameters && run.parameters.scenario.includes('survival-')) {
     const data = run.terminal_data;
     const style = run.parameters.scenario.endsWith('defense') ? 'Оборона' : 'Нападение';
@@ -420,6 +420,11 @@ async function loadMaps(force) {
 }
 el('maps-refresh').addEventListener('click', () => loadMaps(true));
 el('map-name').addEventListener('change', buttons);
+function battleHorizonInputs() {
+  const untilVictory = el('until-game-over').checked;
+  el('ticks').disabled = untilVictory;
+  el('chunks').disabled = untilVictory;
+}
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
   const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
@@ -429,7 +434,11 @@ el('scenario-select').addEventListener('change', () => {
   const smooth = battle && el('live-enabled').checked && el('smooth-enabled').checked;
   el('sample-ticks').value = smooth ? 30 : battle || survival ? 120 : 30;
   el('pace-ms').value = smooth ? '0' : battle || survival ? '250' : '1500';
+  el('until-game-over-row').hidden = !battle;
+  if (!battle) el('until-game-over').checked = false;
+  battleHorizonInputs();
 });
+el('until-game-over').addEventListener('change', battleHorizonInputs);
 function applyProfile(profile) {
   llmProfile = profile;
   el('llm-url').value = profile.base_url; el('llm-timeout').value = profile.timeout;
@@ -478,6 +487,7 @@ el('run-form').addEventListener('submit', async event => {
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value), live_view: el('live-enabled').checked};
     pending.map_name = el('map-name').value;
+    pending.until_game_over = el('until-game-over').checked && ['first-battle', 'llm-air-battle'].includes(pending.scenario);
     pending.smooth_playback = pending.live_view && ['first-battle', 'llm-air-battle'].includes(pending.scenario) && el('smooth-enabled').checked;
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }

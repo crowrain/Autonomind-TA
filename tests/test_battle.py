@@ -1,6 +1,9 @@
+import argparse
 import unittest
 
-from autonomind.battle import BattleError, FirstBattlePolicy, opening_metal_sites, step_reports_game_over, terminal_match_result, verify_catalog
+from autonomind.battle import (BattleError, FirstBattlePolicy, UNTIL_GAME_OVER_TICKS, battle_end_tick,
+                               opening_metal_sites, observation_budget_ok, step_reports_game_over,
+                               terminal_match_result, verify_catalog)
 from autonomind.mcp import MCPError
 
 
@@ -232,6 +235,28 @@ class TerminalResultTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(MCPError):
             await terminal_match_result(Client(), 0, 0)
+
+
+class UntilGameOverTests(unittest.TestCase):
+    def args(self, **overrides):
+        base = {"ticks": 240, "chunks": 100, "sample_ticks": 120}
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_default_horizon_is_ticks_times_chunks(self):
+        self.assertEqual(battle_end_tick(0, self.args()), 24_000)
+        self.assertTrue(observation_budget_ok(self.args()))
+        self.assertFalse(observation_budget_ok(self.args(ticks=100_000, sample_ticks=1)))
+
+    def test_until_game_over_uses_safety_cap_and_skips_step_budget(self):
+        args = self.args(until_game_over=True, ticks=100_000, sample_ticks=1)
+        self.assertEqual(battle_end_tick(10, args), 10 + UNTIL_GAME_OVER_TICKS)
+        self.assertTrue(observation_budget_ok(args))
+
+    def test_missing_flag_defaults_to_bounded_run(self):
+        args = argparse.Namespace(ticks=240, chunks=100, sample_ticks=120)
+        self.assertEqual(battle_end_tick(0, args), 24_000)
+        self.assertTrue(observation_budget_ok(args))
 
 
 if __name__ == "__main__":

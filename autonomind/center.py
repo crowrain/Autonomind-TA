@@ -39,7 +39,7 @@ class CenterError(ValueError):
 
 def run_parameters(data: Any) -> dict[str, Any]:
     required = {"request_id", "seed", "ticks", "chunks", "scenario"}
-    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode", "live_view", "smooth_playback"}:
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode", "live_view", "smooth_playback", "until_game_over"}:
         raise CenterError("Expected request_id, seed, ticks, chunks, scenario and optional observation settings")
     try:
         request_id = str(uuid.UUID(data["request_id"]))
@@ -54,6 +54,11 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("Unknown scenario")
     if data["scenario"] == "commander-moves" and chunks < 3:
         raise CenterError("commander-moves requires at least three chunks")
+    until_game_over = data.get("until_game_over", False)
+    if type(until_game_over) is not bool:
+        raise CenterError("until_game_over must be a boolean")
+    if until_game_over and data["scenario"] not in ("first-battle", "llm-air-battle"):
+        raise CenterError("until_game_over is supported only for air battle scenarios")
     knowledge_mode = data.get("knowledge_mode", "on")
     if knowledge_mode not in ("on", "off"):
         raise CenterError("knowledge_mode must be 'on' or 'off'")
@@ -64,7 +69,8 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("map_name must be a non-empty map name of at most 120 characters")
     sample_ticks, pace_ms = data.get("sample_ticks"), data.get("pace_ms", 0)
     if sample_ticks is not None and (type(sample_ticks) is not int or not 1 <= sample_ticks <= 100_000
-                                     or chunks * ((ticks + sample_ticks - 1) // sample_ticks) > 5000):
+                                     or (not until_game_over
+                                         and chunks * ((ticks + sample_ticks - 1) // sample_ticks) > 5000)):
         raise CenterError("Invalid sampling interval or more than 5000 observation steps")
     if type(pace_ms) is not int or not 0 <= pace_ms <= 10_000:
         raise CenterError("Invalid observation delay")
@@ -79,7 +85,8 @@ def run_parameters(data: Any) -> dict[str, Any]:
     return {"request_id": request_id, "seed": seed, "ticks": ticks,
             "chunks": chunks, "scenario": data["scenario"],
             "sample_ticks": sample_ticks, "pace_ms": pace_ms, "map_name": map_name,
-            "knowledge_mode": knowledge_mode, "live_view": live_view, "smooth_playback": smooth_playback}
+            "knowledge_mode": knowledge_mode, "live_view": live_view, "smooth_playback": smooth_playback,
+            "until_game_over": until_game_over}
 
 
 def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
@@ -244,6 +251,8 @@ class Center:
                 command.extend(("--knowledge-mode", params["knowledge_mode"]))
             if params['smooth_playback']:
                 command.append('--smooth-playback')
+            if params["scenario"] in ("first-battle", "llm-air-battle") and params["until_game_over"]:
+                command.append("--until-game-over")
             if params["scenario"] in ("survival-defense", "survival-offense", "llm-survival-defense", "llm-survival-offense"):
                 command.extend(("--survival", params["scenario"].rsplit("-", 1)[1]))
             if params["scenario"] in ("llm-baseline", "llm-air-battle", "llm-survival-defense", "llm-survival-offense"):

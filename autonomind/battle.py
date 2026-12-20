@@ -27,6 +27,23 @@ class BattleError(ValueError):
     pass
 
 
+UNTIL_GAME_OVER_TICKS = 10_000_000
+
+
+def battle_end_tick(start_tick: int, args: argparse.Namespace) -> int:
+    """Horizon of the battle: ticks × chunks, or a generous safety cap in until-victory mode."""
+    if getattr(args, "until_game_over", False):
+        return start_tick + UNTIL_GAME_OVER_TICKS
+    return start_tick + args.ticks * args.chunks
+
+
+def observation_budget_ok(args: argparse.Namespace) -> bool:
+    """Until-victory runs do not know the step count in advance; the safety cap bounds them."""
+    if getattr(args, "until_game_over", False):
+        return True
+    return args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) <= 5000
+
+
 def opening_metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
                         width: int, height: int) -> list[dict[str, Any]]:
     bx, bz = origin
@@ -441,7 +458,7 @@ async def execute(args: argparse.Namespace) -> None:
         profile = validate_profile(json.loads(args.llm_profile.read_text(encoding="utf-8"))) if args.llm_profile else None
         if args.control_prefix is not None:
             gate = StepGate(args.control_prefix)
-        if args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
+        if not observation_budget_ok(args):
             raise BattleError("Scenario exceeds the limit of 5000 observation steps")
         expected_map = args.map_name or args.expected_map
         config = {"format": 4, "scenario": "llm-air-battle" if profile else "first-battle", "seed": args.seed,
@@ -451,6 +468,8 @@ async def execute(args: argparse.Namespace) -> None:
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
         config['smooth_playback'] = getattr(args, 'smooth_playback', False)
+        if getattr(args, "until_game_over", False):
+            config["until_game_over"] = True
         ranges_requested = getattr(args, 'experimental_defense_ranges', False)
         ranges = load_weapon_ranges(config['game_data_sha256'], config['oa_sha256']) if ranges_requested else {}
         config['defense_ranges'] = 'active' if ranges else ('unavailable' if ranges_requested else 'off')
@@ -491,7 +510,7 @@ async def execute(args: argparse.Namespace) -> None:
             journal.append("observation", observation)
             for event in events:
                 journal.append("event", event)
-            end_tick = observation["tick"] + args.ticks * args.chunks
+            end_tick = battle_end_tick(observation["tick"], args)
             previous_phase = None
             next_plan_tick = observation["tick"]
             plan_valid_until = -1
@@ -702,6 +721,8 @@ def main() -> int:
     parser.add_argument("--map", dest="map_name", help="Select a map from OA's skirmish map list")
     parser.add_argument("--ticks", type=int, default=240, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=100, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--until-game-over", action="store_true",
+                        help="Ignore the tick limit and run until OA decides the match (annihilation or commander death)")
     parser.add_argument("--sample-ticks", type=int, default=120, choices=range(1, 100001), metavar="1..100000")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
     parser.add_argument("--smooth-playback", action="store_true", help="Pace battle at approximately 30 game ticks per second")
