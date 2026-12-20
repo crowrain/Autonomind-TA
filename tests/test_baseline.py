@@ -607,6 +607,63 @@ class AttackEfficiencyTests(unittest.TestCase):
         self.assertTrue(all(action.arguments.get("target") == 20 for action in attacks))
 
 
+class SweepTests(unittest.TestCase):
+    def policy(self):
+        return BaselinePolicy(catalog(), map_info())
+
+    def army(self):
+        return [unit(1, "ARMCOM", (100, 100)),
+                unit(2, "ARMPW", (170, 150)), unit(3, "ARMPW", (180, 150)),
+                unit(4, "ARMPW", (190, 150)), unit(5, "ARMPW", (200, 150))]
+
+    def sweep_moves(self, decision):
+        return [action for action in decision.actions
+                if action.arguments.get("kind") == "move" and len(action.arguments.get("units", [])) > 1]
+
+    def test_sweep_advances_after_enemy_silence(self):
+        policy = self.policy()
+        own = self.army()
+        enemy = unit(50, "CORAK", (1400, 1400), owner=1)
+        policy.decide(observation(own + [enemy], 0), {})
+        # Before the idle threshold the army holds position.
+        early = policy.decide(observation(own, 2400), {})
+        self.assertFalse([action for action in early.actions if action.arguments.get("kind") == "move"
+                          and action.arguments.get("point") == [1400, 1400]])
+        # After sweep_idle_ticks the army moves toward the last known position.
+        late = policy.decide(observation(own, 4800), {})
+        moves = [action for action in late.actions if action.arguments.get("kind") == "move"
+                 and action.arguments.get("point") == [1400, 1400]]
+        self.assertTrue(moves)
+        self.assertEqual(sorted(moves[0].arguments["units"]), [3, 4, 5])
+
+    def test_sweep_advances_to_distant_spot_after_visiting_last_known(self):
+        policy = self.policy()
+        enemy = unit(50, "CORAK", (1400, 1400), owner=1)
+        policy.decide(observation(self.army() + [enemy], 0), {})
+        near = [unit(2, "ARMPW", (1390, 1390)), unit(3, "ARMPW", (1400, 1400)),
+                unit(4, "ARMPW", (1410, 1390)), unit(5, "ARMPW", (1400, 1410))]
+        policy.decide(observation(near, 4800), {})
+        # The last known position was visited; the next target is the metal
+        # spot farthest from the base.
+        late = policy.decide(observation(near, 5280), {})
+        moves = self.sweep_moves(late)
+        self.assertTrue(moves)
+        self.assertIn(moves[0].arguments["point"], [[416, 800], [800, 416]])
+
+    def test_no_sweep_without_enemy_sighting(self):
+        policy = self.policy()
+        decision = policy.decide(observation(self.army(), 9600), {})
+        self.assertFalse(self.sweep_moves(decision))
+
+    def test_sweep_defers_while_enemy_visible(self):
+        policy = self.policy()
+        own = self.army()
+        enemy = unit(50, "CORAK", (1400, 1400), owner=1)
+        decision = policy.decide(observation(own + [enemy], 4800), {})
+        self.assertFalse(self.sweep_moves(decision))
+        self.assertTrue([action for action in decision.actions if action.arguments.get("kind") == "attack"])
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)

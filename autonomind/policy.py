@@ -72,6 +72,8 @@ DEFAULT_CONFIG: dict[str, int] = {
     "commander_build_range": 1024,
     "base_defense_radius": 900,
     "scout_arrival_radius": 96,
+    "sweep_idle_ticks": 4800,
+    "sweep_radius": 256,
     "contested_radius": 192,
     "feature_clearance": 32,
     "energy_crisis_percent": 15,
@@ -141,6 +143,12 @@ class BaselinePolicy:
         # decision and turning around mid-march.
         self._combat_target_id: int | None = None
         self._combat_point: Point | None = None
+        # Enemy sighting memory and sweep state: a silent enemy hides in its
+        # base, so the army advances toward the last known position instead of
+        # waiting at home forever.
+        self._last_enemy_seen: tuple[int, Point] | None = None
+        self._sweep_target: Point | None = None
+        self._sweep_visited: list[Point] = []
         # Defense placement may prefer map corridors (chokepoints) over fixed
         # offsets; enabled by survival defense, off for the plain baseline.
         self.terrain_defense = False
@@ -595,6 +603,43 @@ class BaselinePolicy:
         task.status = "pending"
         task.attempts = max(0, task.attempts - 1)
 
+    def _sweep(self, remaining: list[dict[str, Any]]) -> list[Action]:
+        """Advance the army toward the last known enemy position, then toward
+        distant metal spots, while the enemy stays silent. A turtling enemy
+        otherwise stalls the match forever: no visible target, no radar
+        contact, and the army waits at home. One batched move order per 64
+        units keeps the step budget free for everything else.
+        """
+        if self._last_enemy_seen is None or self.base is None:
+            return []
+        seen_tick, seen_point = self._last_enemy_seen
+        if self.last_tick - seen_tick < self.config["sweep_idle_ticks"]:
+            return []
+        target = self._sweep_target
+        if target is None:
+            if seen_point not in self._sweep_visited:
+                target = seen_point
+            else:
+                candidates = [point for point in sorted(self.metal, key=lambda p: (-self._distance(self.base, p), p))
+                              if point not in self._sweep_visited]
+                target = candidates[0] if candidates else seen_point
+            self._sweep_target = target
+        radius = self.config["sweep_radius"] ** 2
+        positions = [self._position(unit) for unit in remaining]
+        if all(self._distance(pos, target) <= radius for pos in positions):
+            self._sweep_visited.append(target)
+            self._sweep_target = None
+            return []
+        moving = [unit["id"] for unit in remaining if self._distance(self._position(unit), target) > radius]
+        actions: list[Action] = []
+        for start in range(0, len(moving), 64):
+            batch = moving[start:start + 64]
+            if batch:
+                actions.append(Action({"units": batch, "kind": "move", "point": list(target),
+                                       "append": False},
+                                      f"army sweeps toward {target} after enemy silence"))
+        return actions
+
     def _factory_orders(self, own: list[dict[str, Any]], queues: dict[int, dict[str, Any]]) -> list[Action]:
         actions: list[Action] = []
         if not self.builder_type:
@@ -699,6 +744,7 @@ class BaselinePolicy:
                     target = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
                 self._combat_target_id = target["id"]
                 self._combat_point = None
+                self._sweep_target = None
             elif radar:
                 contacts = [(contact["x"], contact["z"]) for contact in radar
                             if type(contact.get("x")) is int and type(contact.get("z")) is int]
@@ -716,22 +762,25 @@ class BaselinePolicy:
             else:
                 self._combat_target_id = None
                 self._combat_point = None
-            for unit in remaining:
-                orders = self._queue(queues, unit["id"])
-                if target is not None and self._has_target(orders, target["id"], ("attack", "suppress")):
-                    continue
-                if target_point is not None and self._has_point(orders, target_point, ("attack",)):
-                    continue
-                arguments: dict[str, Any] = {"units": [unit["id"]], "kind": "attack", "append": False}
-                if target is not None:
-                    arguments["target"] = target["id"]
-                    reason = f"army attacks visible unit {target['id']}"
-                elif target_point is not None:
-                    arguments["point"] = list(target_point)
-                    reason = "army attacks ground at an unidentified radar contact"
-                else:
-                    continue
-                actions.append(Action(arguments, reason))
+            if target is None and target_point is None:
+                actions.extend(self._sweep(remaining))
+            else:
+                for unit in remaining:
+                    orders = self._queue(queues, unit["id"])
+                    if target is not None and self._has_target(orders, target["id"], ("attack", "suppress")):
+                        continue
+                    if target_point is not None and self._has_point(orders, target_point, ("attack",)):
+                        continue
+                    arguments: dict[str, Any] = {"units": [unit["id"]], "kind": "attack", "append": False}
+                    if target is not None:
+                        arguments["target"] = target["id"]
+                        reason = f"army attacks visible unit {target['id']}"
+                    elif target_point is not None:
+                        arguments["point"] = list(target_point)
+                        reason = "army attacks ground at an unidentified radar contact"
+                    else:
+                        continue
+                    actions.append(Action(arguments, reason))
         else:
             self._combat_target_id = None
             self._combat_point = None
@@ -756,6 +805,9 @@ class BaselinePolicy:
         own = [unit for unit in units if unit.get("owner") == player]
         enemies = [unit for unit in units if unit.get("owner") != player]
         self._ensure_roles(own)
+        if enemies and self.base is not None:
+            seen = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
+            self._last_enemy_seen = (tick, self._position(seen))
         notes: list[str] = []
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
