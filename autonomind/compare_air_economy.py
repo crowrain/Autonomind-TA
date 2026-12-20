@@ -44,9 +44,18 @@ def main() -> int:
                 class ExperimentPolicy(original_policy):
                     def __init__(self, *positional: object, **keyword: object):
                         keyword["coordinate_economy"] = enabled if args.compare == "coordination" else True
-                        if args.compare == "coordination" or not enabled:
-                            keyword["metal_map"] = None
                         super().__init__(*positional, **keyword)
+
+                    def metal_site(self) -> dict | None:
+                        if args.compare == "metal-sites" and not enabled:
+                            x, z = self.origin
+                            return {"point": [x, z + 160], "source": "experiment_fixed"}
+                        return super().metal_site()
+
+                    def retry_metal_site(self) -> bool:
+                        if args.compare == "metal-sites" and not enabled:
+                            return False
+                        return super().retry_metal_site()
 
                 battle.FirstBattlePolicy = ExperimentPolicy
                 sys.argv = ["battle", "--oa-bin", str(args.oa_bin), "--game-dir", str(args.game_dir),

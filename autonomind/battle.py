@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import hashlib
 import json
-import statistics
 import sys
 import time
 from pathlib import Path
@@ -19,6 +18,7 @@ from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, MCPToolError, OAClient
+from .metal import metal_cell_size, metal_sites
 from .visibility import VisibilityError, player_events
 from .terrain import terrain_from_map
 
@@ -29,39 +29,9 @@ class BattleError(ValueError):
 
 def opening_metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
                         width: int, height: int) -> list[dict[str, Any]]:
-    """Rank nearby metal-rich map cells; the cell total is not an extractor yield."""
-    if not isinstance(map_info, dict):
-        return []
-    cell, spots = map_info.get("cell"), map_info.get("metal")
-    if type(cell) is not int or cell <= 0 or not isinstance(spots, list):
-        return []
-    valid = [s for s in spots if isinstance(s, dict) and type(s.get("x")) is int
-             and type(s.get("z")) is int and type(s.get("amount")) is int and s["amount"] > 0]
-    if not valid:
-        return []
-    background = statistics.median(s["amount"] for s in valid)
     bx, bz = origin
-    reserved = [(bx + 150, bz), (bx + 250, bz + 200)]
-    ranked = []
-    for spot in valid:
-        x, z = spot["x"] * cell + cell // 2, spot["z"] * cell + cell // 2
-        distance = (x - bx) ** 2 + (z - bz) ** 2
-        if (spot["amount"] <= 2 * background or not (64 <= x < width - 64 and 64 <= z < height - 64)
-                or not 100 ** 2 <= distance <= 800 ** 2
-                or any((x - rx) ** 2 + (z - rz) ** 2 < 160 ** 2 for rx, rz in reserved)):
-            continue
-        ranked.append({"point": [x, z], "cell_metal": spot["amount"],
-                       "cell_size": cell, "background_median": background, "distance_squared": distance})
-    ranked.sort(key=lambda s: (-s["cell_metal"], s["distance_squared"], s["point"]))
-    selected = []
-    for candidate in ranked:
-        x, z = candidate["point"]
-        if all((x - other["point"][0]) ** 2 + (z - other["point"][1]) ** 2 >= 128 ** 2
-               for other in selected):
-            selected.append(candidate)
-            if len(selected) == 3:
-                break
-    return selected
+    return metal_sites(map_info, origin, width, height, limit=32,
+                       reserved=((bx + 150, bz), (bx + 250, bz + 200), origin))
 
 
 class FirstBattlePolicy:
@@ -93,7 +63,6 @@ class FirstBattlePolicy:
         self.origin = (x, z)
         self.metal_sites = opening_metal_sites(metal_map, self.origin, width, height)
         self.metal_site_index = 0
-        self.metal_fallback = [x, z + 160]
         self.destination = [max(0, min(width - 1, width - x - 300)),
                             max(0, min(height - 1, height - z - 300))]
         self.index = 0
@@ -127,18 +96,18 @@ class FirstBattlePolicy:
         self.defense_enabled = defense_enabled
         self.defense_status: dict[str, Any] | None = None
 
-    def metal_site(self) -> dict[str, Any]:
+    def metal_site(self) -> dict[str, Any] | None:
         if self.metal_site_index < len(self.metal_sites):
             return {**self.metal_sites[self.metal_site_index], "source": "map.info"}
-        return {"point": self.metal_fallback, "source": "opening_fallback"}
+        return None
 
     def _remember_opening_point(self, point: list[int]) -> list[int]:
         self.opening_point = point
         return point
 
     def retry_metal_site(self) -> bool:
-        """Advance to another candidate (then the original fixed site) after a failed placement."""
-        if self.metal_site_index < len(self.metal_sites):
+        """Advance to another mapped candidate after a failed placement."""
+        if self.metal_site_index + 1 < len(self.metal_sites):
             self.metal_site_index += 1
             self.pending_tick = None
             return True
@@ -211,7 +180,10 @@ class FirstBattlePolicy:
             if self.pending_tick is None:
                 self.pending_tick = tick
                 if typ == "ARMMEX":
-                    point = self.metal_site()["point"]
+                    site = self.metal_site()
+                    if site is None:
+                        return self.phase, None, "construction_no_site:ARMMEX"
+                    point = site["point"]
                 else:
                     offsets = self.opening_offsets[typ]
                     while True:
@@ -502,6 +474,7 @@ async def execute(args: argparse.Namespace) -> None:
                                        if unit.get("type") == typ)
                              for typ, catalog in (("ARMCOM", commander_catalog), ("ARMAP", factory_catalog))}
             map_info = await client.tool("map.info", {"cell": 64})
+            metal_map = await client.tool("map.info", {"cell": metal_cell_size(map_info)})
             journal.append("match_started", {"setup": setup, "server": client.server,
                                              "map": {"width": map_info.get("width"), "height": map_info.get("height")},
                                              "terrain": terrain_from_map(map_info)})
@@ -511,7 +484,7 @@ async def execute(args: argparse.Namespace) -> None:
             if len(commanders) != 1:
                 raise BattleError("Expected one local ARM commander")
             policy = FirstBattlePolicy(commanders[0], map_info.get("width"), map_info.get("height"),
-                                       coordinate_economy=bool(profile), metal_map=map_info if profile else None,
+                                       coordinate_economy=bool(profile), metal_map=metal_map,
                                        defense_catalog=defense_catalog,
                                        defense_ranges=ranges)
             cursor, events = await read_events(client, 0, player)

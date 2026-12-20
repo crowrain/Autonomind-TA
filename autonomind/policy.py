@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from .metal import metal_sites
+
 
 Point = tuple[int, int]
 
@@ -102,17 +104,8 @@ class BaselinePolicy:
         self.width, self.height = map_info.get("width"), map_info.get("height")
         if any(type(value) is not int or value <= 0 for value in (self.width, self.height)):
             raise BaselineError("Invalid map dimensions")
+        self.metal_map = map_info
         self.metal: list[Point] = []
-        for spot in map_info.get("metal") or []:
-            if not isinstance(spot, dict):
-                continue
-            x, z = spot.get("x"), spot.get("z")
-            cell = map_info.get("cell")
-            if type(cell) is int and cell > 0 and type(x) is int and type(z) is int:
-                x, z = x * cell + cell // 2, z * cell + cell // 2
-            if type(x) is int and type(z) is int and 0 <= x < self.width and 0 <= z < self.height:
-                self.metal.append((x, z))
-        self.metal = sorted(set(self.metal))
 
         self.tasks: dict[str, BuildTask] = {}
         self.blocked_points: set[Point] = set()
@@ -161,6 +154,8 @@ class BaselinePolicy:
             raise BaselineError("The ground factory has no mobile combat unit")
         x, _, z = commander["position"]
         self.base = (x, z)
+        self.metal = [tuple(site["point"]) for site in
+                      metal_sites(self.metal_map, self.base, self.width, self.height)]
         self.scout_targets = sorted(self.metal, key=lambda point: (self._distance(self.base, point), point))
         self.scout_targets.extend(point for point in [(self.width // 2, self.height // 2),
                                   (0, 0), (self.width - 1, 0), (0, self.height - 1),
@@ -285,10 +280,10 @@ class BaselinePolicy:
                     and item.status in ("pending", "assigned")]
         if task.role == "metal":
             for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
-                if point in self.blocked_points or point in reserved:
+                if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
                     continue
                 if any(str(unit.get("type", "")).upper() == task.unit_type
-                       and self._distance(self._position(unit), point) <= 32 ** 2 for unit in own):
+                       and self._distance(self._position(unit), point) < 128 ** 2 for unit in own):
                     continue
                 return point
             return None
