@@ -119,8 +119,9 @@ function renderResource(name, resource) {
   const fraction = typeof resource.amount === 'number' && typeof resource.storage === 'number' && resource.storage > 0 ? Math.max(0, Math.min(1, resource.amount / resource.storage)) : 0;
   el(`${name}-bar`).style.width = `${fraction * 100}%`;
 }
-function renderEvents(events) {
-  const list = el('event-list');
+const eventNames = {unit_damaged: 'Повреждение', order_done: 'Приказ выполнен', unit_idle: 'Ожидает приказа', unit_created: 'Создан юнит', build_done: 'Строительство завершено', unit_destroyed: 'Уничтожен', match: 'Матч'};
+function renderEvents(events, listId = 'event-list', useHistory = true) {
+  const list = el(listId);
   list.replaceChildren();
   if (!events.length) {
     const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = 'Событий пока нет'; list.append(empty); return;
@@ -131,7 +132,7 @@ function renderEvents(events) {
     const description = document.createElement('span');
     // IDs may be reused after a unit dies; use the nearest recorded snapshot
     // on the correct side of the event, never the current unit with that ID.
-    const snapshots = frames.slice(0, frameIndex + 1);
+    const snapshots = useHistory ? frames.slice(0, frameIndex + 1) : [];
     const afterCreation = event.event === 'unit_created';
     const candidates = afterCreation ? snapshots : snapshots.reverse();
     const nearby = candidates.find(frame => {
@@ -139,7 +140,7 @@ function renderEvents(events) {
       return Number.isFinite(tick) && (afterCreation ? tick >= event.tick && tick - event.tick <= 600 : tick <= event.tick && event.tick - tick <= 600);
     });
     const unit = nearby && (nearby.observation.units || []).find(item => item.id === event.unit && (event.owner === undefined || item.owner === event.owner));
-    description.textContent = `${event.event || 'Событие'}${event.unit !== undefined ? ` · ${unit ? unitName(unit) : 'юнит'} #${event.unit}` : ''}${event.order ? ` · ${event.order}` : ''}`;
+    description.textContent = `${eventNames[event.event] || event.event || 'Событие'}${event.unit !== undefined ? ` · ${unit ? unitName(unit) : 'юнит'} #${event.unit}` : ''}${event.order ? ` · ${event.order}` : ''}`;
     row.append(tick, description); list.append(row);
   }
 }
@@ -351,6 +352,7 @@ function render(result) {
   const events = run && selectedRun === activeId && observation && Array.isArray(run.events) ? run.events.filter(event => typeof event.tick === 'number' && event.tick <= observation.tick) : [];
   text('events-label', selectedRun && selectedRun !== activeId ? 'События архива пока недоступны' : 'До 50 последних событий текущего запуска');
   text('event-count', run ? number(events.length) : '—'); renderEvents(events);
+  renderEvents(run && Array.isArray(run.events) ? run.events : [], 'live-event-list', selectedRun === activeId && followLatest);
   renderUnitCounts('own-types', own); renderUnitCounts('enemy-types', enemies); drawMap(observation);
   if (!connected) notice('Нет связи с API. Последний снимок может устареть.', true);
   else if (run && run.view_error) notice(`Данные журнала недоступны: ${run.view_error}`, true);
@@ -414,8 +416,9 @@ el('scenario-select').addEventListener('change', () => {
   const battle = ['first-battle', 'llm-air-battle'].includes(scenario);
   el('ticks').value = battle ? 480 : 120;
   el('chunks').value = battle ? 100 : ['baseline', 'llm-baseline'].includes(scenario) ? 50 : 3;
-  el('sample-ticks').value = battle ? 120 : 30;
-  el('pace-ms').value = battle ? '250' : '1500';
+  const smooth = battle && el('live-enabled').checked && el('smooth-enabled').checked;
+  el('sample-ticks').value = smooth ? 30 : battle ? 120 : 30;
+  el('pace-ms').value = smooth ? '0' : battle ? '250' : '1500';
 });
 function applyProfile(profile) {
   llmProfile = profile;
@@ -465,6 +468,7 @@ el('run-form').addEventListener('submit', async event => {
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value), live_view: el('live-enabled').checked};
     pending.map_name = el('map-name').value;
+    pending.smooth_playback = pending.live_view && ['first-battle', 'llm-air-battle'].includes(pending.scenario) && el('smooth-enabled').checked;
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }
   posting = true; buttons();
@@ -555,8 +559,9 @@ fetch('/unit-names.json', {cache: 'no-store'}).then(response => {
 if (token) refresh();
 setInterval(refresh, 1000);
 
-let liveBusy = false, liveUrl = null, liveSelected = false, cameraBusy = false;
+let liveBusy = false, liveUrl = null, liveSelected = false, cameraBusy = false, liveFrameTimes = [];
 function selectView(live) {
+  if (!live) stopCamera();
   liveSelected = live; el('live-card').hidden = !live; el('map-card').hidden = live; el('events').hidden = live;
   for (const [id, selected] of [['tab-map', !live], ['tab-live', live]]) { el(id).classList.toggle('selected', selected); el(id).setAttribute('aria-pressed', String(selected)); }
   if (live) updateLive();
@@ -565,15 +570,40 @@ el('tab-map').addEventListener('click', () => selectView(false));
 el('tab-live').addEventListener('click', () => selectView(true));
 el('live-pause').addEventListener('click', () => sendControl('pause'));
 el('live-resume').addEventListener('click', () => sendControl('resume'));
-for (const button of document.querySelectorAll('[data-camera]')) button.addEventListener('click', async () => {
-  if (!connected || !running || cameraBusy) return; cameraBusy = true;
-  try { await request('/api/v1/camera', 'POST', {direction: button.dataset.camera}); }
-  catch (error) { notice(`Камера: ${error.message}`, true); } finally { cameraBusy = false; }
+let cameraTimer = null, cameraDirection = null;
+async function moveCamera(direction) {
+  if (!connected || !running || cameraBusy || !liveSelected) return;
+  cameraBusy = true;
+  try { await request('/api/v1/camera', 'POST', {direction}); }
+  catch (error) { stopCamera(); notice(`Камера: ${error.message}`, true); }
+  finally { cameraBusy = false; }
+}
+function startCamera(direction) {
+  if (cameraDirection === direction) return;
+  stopCamera(); cameraDirection = direction; moveCamera(direction);
+  cameraTimer = setInterval(() => moveCamera(direction), 220);
+}
+function stopCamera() {
+  if (cameraTimer) clearInterval(cameraTimer);
+  cameraTimer = null; cameraDirection = null;
+}
+for (const button of document.querySelectorAll('[data-camera]')) {
+  button.addEventListener('pointerdown', event => { event.preventDefault(); button.setPointerCapture(event.pointerId); startCamera(button.dataset.camera); });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) button.addEventListener(event, stopCamera);
+  button.addEventListener('click', event => { if (event.detail === 0) moveCamera(button.dataset.camera); });
+}
+const cameraKeys = {ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down'};
+el('live-card').addEventListener('keydown', event => {
+  if (cameraKeys[event.key] && !['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) {
+    event.preventDefault(); startCamera(cameraKeys[event.key]);
+  }
 });
+el('live-card').addEventListener('keyup', event => { if (cameraKeys[event.key]) { event.preventDefault(); stopCamera(); } });
+window.addEventListener('blur', stopCamera);
 async function updateLive() {
   if (liveBusy || !liveSelected) return;
   if (!connected || !running || !lastState || !lastState.run || !lastState.run.parameters || !lastState.run.parameters.live_view) {
-    el('live-image').hidden = true; el('live-empty').hidden = false;
+    el('live-image').hidden = true; el('live-empty').hidden = false; liveFrameTimes = [];
     text('live-status', running ? 'Эфир не включён' : 'Ожидание запуска'); return;
   }
   liveBusy = true;
@@ -584,11 +614,14 @@ async function updateLive() {
     if (blob.type !== 'image/png') throw new Error('Неизвестный формат кадра');
     const url = URL.createObjectURL(blob);
     el('live-image').src = url; el('live-image').hidden = false; el('live-empty').hidden = true;
-    if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = url; text('live-status', 'В эфире');
+    if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = url;
+    const now = performance.now(); liveFrameTimes.push(now); liveFrameTimes = liveFrameTimes.filter(t => now - t < 3000);
+    const rate = liveFrameTimes.length > 1 ? (liveFrameTimes.length - 1) * 1000 / (now - liveFrameTimes[0]) : 0;
+    text('live-status', `В эфире · ${number(rate)} обновл./с`);
   } catch (error) { text('live-status', error.message); }
   finally { liveBusy = false; }
 }
-setInterval(updateLive, 700);
+setInterval(updateLive, 100);
 function updateLiveFullscreen() {
   const active = document.fullscreenElement === el('live-card');
   text('live-fullscreen', active ? 'Свернуть' : 'На весь экран');

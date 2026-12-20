@@ -8,6 +8,7 @@ import hashlib
 import json
 import statistics
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -414,6 +415,29 @@ def step_reports_game_over(step: dict[str, Any]) -> bool:
     )
 
 
+async def advance_clock(client: OAClient, start_tick: int, ticks: int, smooth: bool) -> dict[str, Any]:
+    """Advance in small, paced chunks for viewing while preserving observation intervals."""
+    if not smooth:
+        return await client.tool('clock.step', {'ticks': ticks})
+    total, events = 0, []
+    while total < ticks:
+        before = time.monotonic()
+        count = min(3, ticks - total)
+        result = await client.tool('clock.step', {'ticks': count})
+        ran, tick = result.get('ran'), result.get('tick')
+        if type(ran) is not int or type(tick) is not int or not 0 <= ran <= count or tick != start_tick + total + ran:
+            raise MCPError('Invalid clock step result')
+        if isinstance(result.get('events'), list):
+            events.extend(result['events'])
+        total += ran
+        if step_reports_game_over(result):
+            break
+        if ran != count:
+            raise MCPError('Clock stopped before the end of the requested step')
+        await asyncio.sleep(max(0, count / 30 - (time.monotonic() - before)))
+    return {'ran': total, 'tick': start_tick + total, 'events': events}
+
+
 async def terminal_match_result(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
     """Read the final result event, which remains available after OA tears down the match."""
     response = await client.tool("events.read", {"after": cursor})
@@ -454,6 +478,7 @@ async def execute(args: argparse.Namespace) -> None:
                   "knowledge_mode": args.knowledge_mode if profile else None,
                   "oa_sha256": hashlib.sha256(args.oa_bin.read_bytes()).hexdigest(),
                   "game_data_sha256": fingerprint(args.game_dir.resolve())}
+        config['smooth_playback'] = getattr(args, 'smooth_playback', False)
         ranges_requested = getattr(args, 'experimental_defense_ranges', False)
         ranges = load_weapon_ranges(config['game_data_sha256'], config['oa_sha256']) if ranges_requested else {}
         config['defense_ranges'] = 'active' if ranges else ('unavailable' if ranges_requested else 'off')
@@ -595,7 +620,7 @@ async def execute(args: argparse.Namespace) -> None:
                 if command is not None:
                     order_task = asyncio.create_task(client.tool("orders.issue", command))
                     await asyncio.sleep(0)
-                    step_task = asyncio.create_task(client.tool("clock.step", {"ticks": step_ticks}))
+                    step_task = asyncio.create_task(advance_clock(client, observation['tick'], step_ticks, config['smooth_playback']))
                     order, step = await asyncio.gather(order_task, step_task, return_exceptions=True)
                     if isinstance(step, BaseException):
                         raise step
@@ -632,7 +657,7 @@ async def execute(args: argparse.Namespace) -> None:
                         if "type" in command:
                             last_applied_order["type"] = command["type"]
                 else:
-                    step = await client.tool("clock.step", {"ticks": step_ticks})
+                    step = await advance_clock(client, observation['tick'], step_ticks, config['smooth_playback'])
                 ran, tick = step.get("ran"), step.get("tick")
                 if type(ran) is not int or type(tick) is not int or not 0 <= ran <= step_ticks or tick != observation["tick"] + ran:
                     raise MCPError("Invalid clock step result")
@@ -706,6 +731,7 @@ def main() -> int:
     parser.add_argument("--chunks", type=int, default=100, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--sample-ticks", type=int, default=120, choices=range(1, 100001), metavar="1..100000")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
+    parser.add_argument("--smooth-playback", action="store_true", help="Pace battle at approximately 30 game ticks per second")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--llm-profile", type=Path)

@@ -50,6 +50,7 @@ class LiveDisplay:
         self.path = Path(self.tmp.name)
         self.process: subprocess.Popen | None = None
         self.lock = threading.Lock()
+        self.camera_lock = threading.Lock()
         self.cached: bytes | None = None
         self.cached_at = 0.0
         # FamilyWild matches the local X display without relying on xauth.
@@ -89,13 +90,13 @@ class LiveDisplay:
             if not self.process or self.process.poll() is not None:
                 raise LiveError('Live display is not running')
             now = time.monotonic()
-            if self.cached is None or now - self.cached_at >= 0.4:
+            if self.cached is None or now - self.cached_at >= 0.08:
                 self.cached = xwd_to_png((self.path / 'Xvfb_screen0').read_bytes())
                 self.cached_at = now
             return self.cached
 
     def close(self) -> None:
-        with self.lock:
+        with self.camera_lock, self.lock:
             if self.process and self.process.poll() is None:
                 self.process.terminate()
                 try:

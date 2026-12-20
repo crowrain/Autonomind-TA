@@ -39,7 +39,7 @@ class CenterError(ValueError):
 
 def run_parameters(data: Any) -> dict[str, Any]:
     required = {"request_id", "seed", "ticks", "chunks", "scenario"}
-    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode", "live_view"}:
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode", "live_view", "smooth_playback"}:
         raise CenterError("Expected request_id, seed, ticks, chunks, scenario and optional observation settings")
     try:
         request_id = str(uuid.UUID(data["request_id"]))
@@ -71,10 +71,15 @@ def run_parameters(data: Any) -> dict[str, Any]:
     live_view = data.get('live_view', False)
     if type(live_view) is not bool:
         raise CenterError('live_view must be a boolean')
+    smooth_playback = data.get('smooth_playback', False)
+    if type(smooth_playback) is not bool or (smooth_playback and (not live_view or data['scenario'] not in ('first-battle', 'llm-air-battle'))):
+        raise CenterError('Smooth playback requires a live air battle')
+    if smooth_playback and sample_ticks is not None and sample_ticks > 120:
+        raise CenterError('Smooth playback requires snapshots at least every 120 ticks')
     return {"request_id": request_id, "seed": seed, "ticks": ticks,
             "chunks": chunks, "scenario": data["scenario"],
             "sample_ticks": sample_ticks, "pace_ms": pace_ms, "map_name": map_name,
-            "knowledge_mode": knowledge_mode, "live_view": live_view}
+            "knowledge_mode": knowledge_mode, "live_view": live_view, "smooth_playback": smooth_playback}
 
 
 def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
@@ -237,6 +242,8 @@ class Center:
                 command.extend(("--map", params["map_name"]))
             if params["scenario"] == "llm-air-battle":
                 command.extend(("--knowledge-mode", params["knowledge_mode"]))
+            if params['smooth_playback']:
+                command.append('--smooth-playback')
             if params["scenario"] in ("llm-baseline", "llm-air-battle"):
                 profile = self.llm_profile()
                 descriptor = os.open(llm_snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -270,7 +277,7 @@ class Center:
                 threading.Thread(target=release_display, daemon=True).start()
             self.current = {"request_id": params["request_id"], "parameters": params,
                             "journal": journal, "log": log, "command": command_path,
-                            "control_state": state_path, "control_pending": None}
+                            "control_state": state_path, "control_pending": None, "match_started": False}
             self.requests[params["request_id"]] = params
             self.stopped = False
             return {"accepted": True, "duplicate": False, "request_id": params["request_id"]}
@@ -283,6 +290,8 @@ class Center:
             try:
                 view = journal_view(self.current["journal"])
                 view_error = None
+                if (view.get('observation') or {}).get('game', {}).get('in_match'):
+                    self.current['match_started'] = True
             except (OSError, UnicodeError, CenterError) as error:
                 view = {"last_sequence": 0, "observation": None, "events": [],
                         "terminal": None, "failure": None, "battle_decision": None, "terminal_data": None, "llm_decision": None, "economy_task": None}
@@ -408,21 +417,22 @@ class Center:
             display = self.live_display
             if not display or not self.process or self.process.poll() is not None or not self.current:
                 raise CenterError('No live match')
-            observation = journal_view(self.current['journal']).get('observation')
-            if not observation or not observation.get('game', {}).get('in_match'):
+            if not self.current.get('match_started'):
                 raise CenterError('The match has not started')
-            env = os.environ.copy()
-            env.update(display.environment())
-            env['DISPLAY'] = display.display
-            with display.lock:
-                try:
-                    result = subprocess.run([sys.executable, '-m', 'autonomind.camera', data['direction']],
-                                            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-                except subprocess.TimeoutExpired as error:
-                    raise CenterError('Camera control timed out') from error
-            if result.returncode:
-                raise CenterError('Camera control is unavailable')
+        env = os.environ.copy()
+        env.update(display.environment())
+        env['DISPLAY'] = display.display
+        with display.camera_lock:
+            if not display.process or display.process.poll() is not None:
+                raise CenterError('Live display is not running')
+            try:
+                result = subprocess.run([sys.executable, '-m', 'autonomind.camera', data['direction']],
+                                        cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            except subprocess.TimeoutExpired as error:
+                raise CenterError('Camera control timed out') from error
+        if result.returncode:
+            raise CenterError('Camera control is unavailable')
         return {'accepted': True}
 
 
