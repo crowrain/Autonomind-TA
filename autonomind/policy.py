@@ -79,6 +79,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "synth_energy_net_min": 70,
     "synth_metal_net_max": 3,
     "synth_metal_fraction_max": 30,
+    "reclaim_radius": 640,
 }
 
 
@@ -140,6 +141,9 @@ class BaselinePolicy:
         # Optional metal synthesizer (side+"MAKR"); None when the side cannot build one.
         self.synth_type: str | None = None
         self._feature_rects: list[tuple[int, int, int, int]] | None = None
+        # Health of own units as of the previous decision, for damage detection.
+        self._prev_health: dict[int, int] = {}
+        self._feature_centers: list[tuple[int, int, str]] | None = None
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -264,6 +268,21 @@ class BaselinePolicy:
         return any(x >= x0 - clearance and x <= x1 + clearance
                    and z >= z0 - clearance and z <= z1 + clearance
                    for x0, z0, x1, z1 in self._feature_rects)
+
+    def _centers(self) -> list[tuple[int, int, str]]:
+        """Center of every static map feature, in map pixels, from map.info."""
+        if self._feature_centers is None:
+            centers: list[tuple[int, int, str]] = []
+            for feature in self.metal_map.get("features") or []:
+                if (isinstance(feature, dict) and type(feature.get("x")) is int
+                        and type(feature.get("z")) is int
+                        and type(feature.get("footprint_x")) is int
+                        and type(feature.get("footprint_z")) is int):
+                    centers.append((feature["x"] + feature["footprint_x"] * 8,
+                                    feature["z"] + feature["footprint_z"] * 8,
+                                    str(feature.get("name", ""))))
+            self._feature_centers = centers
+        return self._feature_centers
 
     def _ensure_tasks(self, tick: int, own: list[dict[str, Any]]) -> None:
         builders = [unit for unit in own if unit.get("build") == 100
@@ -464,6 +483,47 @@ class BaselinePolicy:
         if (slack and metal_pressure and active == 0 and failures < 3
                 and completed < self.config["synth_max"]):
             self._new_task(tick, "synth")
+
+    def _idle_builder_work(self, own: list[dict[str, Any]], builders: dict[Any, dict[str, Any]],
+                           assigned: set[int], queues: dict[int, dict[str, Any]],
+                           actions: list[Action]) -> None:
+        """Put unassigned builders to work: repair damaged units first, then
+        reclaim nearby static features. OA exposes both orders; an idle
+        constructor is pure waste, while a reclaimed tree feeds the energy
+        grid and a repaired unit stays in the fight.
+        """
+        repaired: set[int] = set()
+        radius = self.config["reclaim_radius"] ** 2
+        centers = self._centers()
+        for unit_id in sorted(builders):
+            if unit_id in assigned:
+                continue
+            orders = self._queue(queues, unit_id)
+            damaged = sorted(
+                (unit for unit in own if unit.get("build") == 100
+                 and unit["id"] != unit_id and unit["id"] not in repaired
+                 and type(unit.get("health")) in (int, float)
+                 and unit["id"] in self._prev_health
+                 and unit["health"] < self._prev_health[unit["id"]]),
+                key=lambda unit: (unit["health"] - self._prev_health[unit["id"]], unit["id"]))
+            if damaged:
+                target = int(damaged[0]["id"])
+                if not self._has_target(orders, target, ("repair",)):
+                    repaired.add(target)
+                    actions.append(Action({"units": [unit_id], "kind": "repair", "target": target,
+                                           "append": False},
+                                          f"builder {unit_id} repairs damaged unit {target}"))
+                continue
+            if not centers:
+                continue
+            position = self._position(builders[unit_id])
+            nearest = min(centers, key=lambda item: (self._distance(position, item), item))
+            point = (nearest[0], nearest[1])
+            if self._distance(position, point) > radius or self._has_point(orders, point, ("reclaim",)):
+                continue
+            actions.append(Action({"units": [unit_id], "kind": "reclaim",
+                                   "point": [point[0], point[1]], "append": False},
+                                  f"builder {unit_id} reclaims feature at ({point[0]}, {point[1]})"))
 
     def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
         if task.point is None:
@@ -711,6 +771,9 @@ class BaselinePolicy:
         radar = observation.get("radar_contacts") or []
         if self.allow_risky_actions:
             actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
+        self._idle_builder_work(own, builders, assigned_builders, queues, actions)
+        self._prev_health = {int(unit["id"]): int(unit["health"]) for unit in own
+                             if "id" in unit and type(unit.get("health")) in (int, float)}
         return Decision(actions, notes, [task.view() for task in self.tasks.values()])
 
     def summary(self) -> dict[str, Any]:

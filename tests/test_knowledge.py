@@ -19,7 +19,7 @@ def ids(result):
 
 class KnowledgeTests(unittest.TestCase):
     def test_version_and_provenance(self):
-        self.assertEqual(KNOWLEDGE_VERSION, "coreprime-ta-base-5")
+        self.assertEqual(KNOWLEDGE_VERSION, "coreprime-ta-base-6")
         self.assertRegex(KNOWLEDGE_CHECKED, r"^\d{4}-\d{2}-\d{2}$")
         seen = set()
         for rule in RULES:
@@ -76,6 +76,36 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("cp-ta-concentrated-fire", ids(relevant_rules(with_enemy, FakePolicy(style="defense"))))
         alone = observation([unit(1, "ARMCOM", (100, 100))])
         self.assertNotIn("cp-ta-concentrated-fire", ids(relevant_rules(alone, FakePolicy(style="defense"))))
+
+    def test_survival_style_adds_idle_builder_rules(self):
+        obs = observation([unit(1, "ARMCOM", (100, 100))])
+        selected = ids(relevant_rules(obs, FakePolicy(style="offense")))
+        self.assertIn("cp-ta-reclaim-static", selected)
+        self.assertIn("cp-ta-repair-rate", selected)
+
+    def test_low_metal_adds_synthesizer(self):
+        obs = observation([unit(1, "ARMCOM", (100, 100))])
+        obs["economy"] = {"metal": {"amount": 100, "storage": 1000}}
+        self.assertIn("cp-ta-metal-synthesizer", ids(relevant_rules(obs, FakePolicy())))
+
+    def test_low_energy_adds_wind_alternative(self):
+        obs = observation([unit(1, "ARMCOM", (100, 100))])
+        obs["economy"] = {"energy": {"amount": 100, "storage": 1000}}
+        selected = ids(relevant_rules(obs, FakePolicy()))
+        self.assertIn("cp-ta-energy-depletion-cascade", selected)
+        self.assertIn("cp-ta-arm-wind-generator", selected)
+
+    def test_late_tick_adds_t2_chain(self):
+        obs = observation([unit(1, "ARMCOM", (100, 100))], tick=12000)
+        self.assertIn("cp-ta-t2-energy-chain", ids(relevant_rules(obs, FakePolicy())))
+        early = observation([unit(1, "ARMCOM", (100, 100))], tick=1000)
+        self.assertNotIn("cp-ta-t2-energy-chain", ids(relevant_rules(early, FakePolicy())))
+
+    def test_building_adds_kbot_and_storage_rules(self):
+        obs = observation([unit(1, "ARMCOM", (100, 100))])
+        selected = ids(relevant_rules(obs, FakePolicy(phase="build_metal")))
+        self.assertIn("cp-ta-arm-ck-output-storage", selected)
+        self.assertIn("cp-ta-storage-capacity", selected)
 
 
 if __name__ == "__main__":
