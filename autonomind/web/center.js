@@ -420,10 +420,31 @@ async function loadMaps(force) {
 }
 el('maps-refresh').addEventListener('click', () => loadMaps(true));
 el('map-name').addEventListener('change', buttons);
+function updateSurvivalDuration() {
+  const minutesField = el('survival-minutes'), secondsField = el('survival-seconds');
+  const minutes = Number(minutesField.value), seconds = Number(secondsField.value);
+  const valid = minutesField.value !== '' && secondsField.value !== '' &&
+    Number.isInteger(minutes) && Number.isInteger(seconds) && minutes >= 0 && minutes <= 100 &&
+    seconds >= 0 && seconds <= 59 && minutes * 60 + seconds >= 1 && minutes * 60 + seconds <= 6000;
+  secondsField.setCustomValidity(valid ? '' : 'Укажите длительность от 1 секунды до 100 минут.');
+  if (!valid) return;
+  const totalTicks = (minutes * 60 + seconds) * 30;
+  const chunks = totalTicks > 100000 ? 2 : 1;
+  el('ticks').value = totalTicks / chunks;
+  el('chunks').value = chunks;
+}
+for (const id of ['survival-minutes', 'survival-seconds']) el(id).addEventListener('input', updateSurvivalDuration);
 function battleHorizonInputs() {
   const untilVictory = el('until-game-over').checked;
+  const survival = el('scenario-select').value.includes('survival-');
   el('ticks').disabled = untilVictory;
   el('chunks').disabled = untilVictory;
+  el('ticks').readOnly = survival; el('chunks').readOnly = survival;
+  el('survival-duration').hidden = !survival || untilVictory;
+  for (const id of ['survival-minutes', 'survival-seconds']) {
+    el(id).disabled = !survival || untilVictory; el(id).required = survival && !untilVictory;
+  }
+  if (survival && !untilVictory) updateSurvivalDuration();
 }
 el('scenario-select').addEventListener('change', () => {
   const scenario = el('scenario-select').value;
@@ -706,3 +727,4 @@ el('live-fullscreen').addEventListener('click', async () => {
   } catch { notice('Полноэкранный режим недоступен в этом браузере', true); }
 });
 window.addEventListener('fullscreenchange', updateLiveFullscreen);
+
