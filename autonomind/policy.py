@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from .metal import metal_sites
+from .metal import extractor_point, metal_sites
 
 
 Point = tuple[int, int]
@@ -154,7 +154,7 @@ class BaselinePolicy:
             raise BaselineError("The ground factory has no mobile combat unit")
         x, _, z = commander["position"]
         self.base = (x, z)
-        self.metal = [tuple(site["point"]) for site in
+        self.metal = [tuple(extractor_point(self.metal_map, site)) for site in
                       metal_sites(self.metal_map, self.base, self.width, self.height)]
         self.scout_targets = sorted(self.metal, key=lambda point: (self._distance(self.base, point), point))
         self.scout_targets.extend(point for point in [(self.width // 2, self.height // 2),

@@ -17,7 +17,7 @@ from .llm import LLMError, context as llm_context, plan as llm_plan, validate_pr
 from .experiment import observe, read_events
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, MCPToolError, OAClient
-from .metal import metal_cell_size
+from .metal import metal_grid
 from .policy import Action, BaselineError, BaselinePolicy, DEFAULT_CONFIG
 from .survival import SurvivalPolicy
 from .terrain import terrain_from_map
@@ -149,7 +149,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
             setup = await start_skirmish(client, args.map_name or args.expected_map, select_map=bool(args.map_name))
             map_info = await client.tool("map.info", {"cell": 64})
-            metal_map = await client.tool("map.info", {"cell": metal_cell_size(map_info)})
+            metal_map = await metal_grid(client, map_info)
             catalog = await client.tool("units.types")
             policy = SurvivalPolicy(catalog, metal_map, scenario) if scenario else BaselinePolicy(catalog, metal_map, supplied)
             config["policy"] = dict(policy.config)

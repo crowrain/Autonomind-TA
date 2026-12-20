@@ -18,7 +18,7 @@ from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, MCPToolError, OAClient
-from .metal import metal_cell_size, metal_sites
+from .metal import extractor_point, metal_grid, metal_sites
 from .visibility import VisibilityError, player_events
 from .terrain import terrain_from_map
 
@@ -47,8 +47,11 @@ def observation_budget_ok(args: argparse.Namespace) -> bool:
 def opening_metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
                         width: int, height: int) -> list[dict[str, Any]]:
     bx, bz = origin
-    return metal_sites(map_info, origin, width, height, limit=32,
-                       reserved=((bx + 150, bz), (bx + 250, bz + 200), origin))
+    sites = metal_sites(map_info, origin, width, height, limit=32,
+                        reserved=((bx + 150, bz), (bx + 250, bz + 200), origin))
+    for site in sites:
+        site["point"] = extractor_point(map_info, site)
+    return sites
 
 
 class FirstBattlePolicy:
@@ -493,7 +496,7 @@ async def execute(args: argparse.Namespace) -> None:
                                        if unit.get("type") == typ)
                              for typ, catalog in (("ARMCOM", commander_catalog), ("ARMAP", factory_catalog))}
             map_info = await client.tool("map.info", {"cell": 64})
-            metal_map = await client.tool("map.info", {"cell": metal_cell_size(map_info)})
+            metal_map = await metal_grid(client, map_info)
             journal.append("match_started", {"setup": setup, "server": client.server,
                                              "map": {"width": map_info.get("width"), "height": map_info.get("height")},
                                              "terrain": terrain_from_map(map_info)})
