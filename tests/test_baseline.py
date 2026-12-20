@@ -28,8 +28,9 @@ def catalog():
 
 
 def map_info():
-    return {"width": 2048, "height": 2048,
-            "metal": [{"x": 800, "z": 800}, {"x": 400, "z": 400}, {"x": 600, "z": 400}]}
+    return {"width": 2048, "height": 2048, "cell": 64,
+            "metal": [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},
+                      {"x": 12, "z": 6, "amount": 400}]}
 
 
 def observation(units, tick=0, radar=None):
@@ -56,6 +57,7 @@ class PolicyTests(unittest.TestCase):
         data = {"width": 2048, "height": 2048, "cell": 64,
                 "metal": [{"x": 4, "z": 6, "amount": 10}]}
         policy = BaselinePolicy(catalog(), data)
+        policy.decide(observation([unit(1, "ARMCOM", (100, 100))]), {})
         self.assertEqual(policy.metal, [(288, 416)])
 
     def test_factory_site_avoids_existing_building(self):
@@ -76,17 +78,17 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(len(first.actions), 1)
         action = first.actions[0]
         self.assertEqual(action.arguments["type"], "ARMMEX")
-        self.assertEqual(action.arguments["point"], [400, 400])
+        self.assertEqual(action.arguments["point"], [416, 416])
         self.assertEqual(first.tasks[0]["status"], "assigned")
 
-        queues = {1: {"primary": [build_order("ARMMEX", (400, 400))], "secondary": []}}
+        queues = {1: {"primary": [build_order("ARMMEX", (416, 416))], "secondary": []}}
         waiting = policy.decide(observation([commander], 30), queues)
         self.assertFalse(waiting.actions)
-        incomplete = unit(2, "ARMMEX", (400, 400), build=40)
+        incomplete = unit(2, "ARMMEX", (416, 416), build=40)
         progress = policy.decide(observation([commander, incomplete], 60), queues)
         self.assertEqual(progress.tasks[0]["progress"], 40)
 
-        complete = unit(2, "ARMMEX", (400, 400))
+        complete = unit(2, "ARMMEX", (416, 416))
         second = policy.decide(observation([commander, complete], 90), {})
         self.assertIn("completed ARMMEX", " ".join(second.notes))
         solar = next(action for action in second.actions if action.task_id is not None)
@@ -199,7 +201,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_two_policies_make_identical_decisions(self):
         states = [(observation([unit(1, "ARMCOM", (100, 100))]), {}),
-                  (observation([unit(1, "ARMCOM", (100, 100)), unit(2, "ARMMEX", (400, 400))], 30), {})]
+                  (observation([unit(1, "ARMCOM", (100, 100)), unit(2, "ARMMEX", (416, 416))], 30), {})]
         decisions = []
         for _ in range(2):
             policy = self.policy()
