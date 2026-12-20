@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .metal import deposit_cells, extractor_point, metal_sites, over_deposit
+from .terrain_placement import defense_sites
 
 
 Point = tuple[int, int]
@@ -123,6 +124,10 @@ class BaselinePolicy:
         self.scout_sequence = 0
         self.scout_targets: list[Point] = []
         self.last_tick = 0
+        # Defense placement may prefer map corridors (chokepoints) over fixed
+        # offsets; enabled by survival defense, off for the plain baseline.
+        self.terrain_defense = False
+        self._terrain_sites: list[Point] | None = None
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -274,6 +279,22 @@ class BaselinePolicy:
                 task.updated_tick = tick
                 task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
 
+    def _point_ok(self, point: Point, builder: dict[str, Any], own: list[dict[str, Any]],
+                  reserved: list[Point]) -> bool:
+        """Shared validity check for a non-metal building point."""
+        if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
+            return False
+        if over_deposit(self.deposits, self.metal_map.get("cell"), point):
+            return False
+        if point in self.blocked_points:
+            return False
+        if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
+            return False
+        if any(unit.get("id") != builder.get("id") and self._distance(point, self._position(unit)) <= 160 ** 2
+               for unit in own):
+            return False
+        return True
+
     def _choose_point(self, task: BuildTask, builder: dict[str, Any], own: list[dict[str, Any]]) -> Point | None:
         origin = self._position(builder)
         reserved = [item.point for item in self.tasks.values()
@@ -289,24 +310,20 @@ class BaselinePolicy:
                 return point
             return None
         assert self.base is not None
+        if task.role == "defense" and self.terrain_defense:
+            if self._terrain_sites is None:
+                self._terrain_sites = defense_sites(self.metal_map, self.base, self.width, self.height)
+            for point in self._terrain_sites:
+                if self._point_ok(point, builder, own, reserved):
+                    return point
         offsets = [(150, 0), (250, 200), (0, 160), (250, 0), (0, 250), (96, 0), (0, 96), (-96, 0), (0, -96), (96, 96), (-96, 96),
                    (96, -96), (-96, -96), (192, 0), (0, 192), (-192, 0), (0, -192),
                    (192, 96), (96, 192), (-192, 96), (-96, 192), (192, -96),
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
-            if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
-                continue
-            if over_deposit(self.deposits, self.metal_map.get("cell"), point):
-                continue
-            if point in self.blocked_points:
-                continue
-            if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
-                continue
-            if any(unit.get("id") != builder.get("id") and self._distance(point, self._position(unit)) <= 160 ** 2
-                   for unit in own):
-                continue
-            return point
+            if self._point_ok(point, builder, own, reserved):
+                return point
         return None
 
     def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
