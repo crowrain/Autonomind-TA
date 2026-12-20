@@ -68,6 +68,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "build_stall_ticks": 600,
     "max_build_attempts": 4,
     "commander_danger_radius": 360,
+    "commander_build_range": 1024,
     "base_defense_radius": 900,
     "scout_arrival_radius": 96,
 }
@@ -301,14 +302,13 @@ class BaselinePolicy:
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
         if task.role == "metal":
-            for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
-                if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
-                    continue
-                if any(str(unit.get("type", "")).upper() == task.unit_type
-                       and self._distance(self._position(unit), point) < 128 ** 2 for unit in own):
-                    continue
-                return point
-            return None
+            # The commander stays near base; distant deposits are left to the
+            # constructors so the most valuable unit never marches across the map.
+            limit = None
+            if (self.base is not None
+                    and str(builder.get("type", "")).upper() == self.commander_type):
+                limit = self.config["commander_build_range"] ** 2
+            return self._metal_point(origin, task.unit_type, own, reserved, limit)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
@@ -325,6 +325,27 @@ class BaselinePolicy:
             if self._point_ok(point, builder, own, reserved):
                 return point
         return None
+
+    def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
+                     reserved: list[Point], limit: int | None) -> Point | None:
+        """Nearest unclaimed metal site; `limit` caps its squared distance from base."""
+        for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
+            if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
+                continue
+            if any(str(unit.get("type", "")).upper() == unit_type
+                   and self._distance(self._position(unit), point) < 128 ** 2 for unit in own):
+                continue
+            if limit is not None and self.base is not None and self._distance(self.base, point) > limit:
+                continue
+            return point
+        return None
+
+    def _has_unclaimed_metal(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
+        """True when some metal site is still free for a constructor to claim."""
+        reserved = [item.point for item in self.tasks.values()
+                    if item.task_id != task.task_id and item.point is not None
+                    and item.status in ("pending", "assigned")]
+        return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, None) is not None
 
     def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
         if task.point is None:
@@ -533,14 +554,35 @@ class BaselinePolicy:
                 available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
                 if not available:
                     continue
-                builder = min(available, key=lambda unit: unit["id"])
-                if task.point is None:
-                    task.point = self._choose_point(task, builder, own)
-                if task.point is None:
+                # Dedicated constructors take construction work first; the commander is
+                # the last resort, so it stays near base instead of marching across the
+                # map to a far deposit.
+                available.sort(key=lambda unit: (
+                    1 if str(unit.get("type", "")).upper() == self.commander_type else 0,
+                    unit["id"]))
+                chosen = None
+                for candidate in available:
+                    point = task.point
+                    if point is None:
+                        point = self._choose_point(task, candidate, own)
+                    elif (task.role == "metal" and self.base is not None
+                            and str(candidate.get("type", "")).upper() == self.commander_type
+                            and self._distance(self.base, point) > self.config["commander_build_range"] ** 2):
+                        point = None  # a stale far site the commander must not travel to
+                    if point is not None:
+                        chosen = (candidate, point)
+                        break
+                if chosen is None:
+                    # Only a range-limited commander was free. Keep the task queued while
+                    # metal remains for a constructor to claim; otherwise it has no site.
+                    if task.role == "metal" and self._has_unclaimed_metal(task, own):
+                        continue
                     task.status = "failed"
                     task.last_error = "no_available_site"
                     notes.append(f"{task.task_id}: no available construction site")
                     continue
+                builder, point = chosen
+                task.point = point
                 action = self._issue_build(task, builder["id"], tick)
                 if action is not None:
                     actions.append(action)

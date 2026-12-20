@@ -235,6 +235,52 @@ class PolicyTests(unittest.TestCase):
         task = BuildTask("factory", "factory", "ARMLAB", 0)
         self.assertEqual(policy._choose_point(task, commander, [commander]), (250, 100))
 
+    def test_constructor_preferred_over_commander_for_builds(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        decision = policy.decide(observation([commander, constructor]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [3])
+
+    def test_commander_waits_for_constructor_when_only_distant_metal(self):
+        data = {"width": 4096, "height": 4096, "cell": 64,
+                "metal": [{"x": 30, "z": 30, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy.decide(observation([commander]), {})
+        task = policy.tasks["build-001"]
+        self.assertEqual(task.status, "pending")
+        self.assertIsNone(task.builder_id)
+
+    def test_distant_metal_goes_to_constructor_not_commander(self):
+        data = {"width": 4096, "height": 4096, "cell": 64,
+                "metal": [{"x": 30, "z": 30, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        decision = policy.decide(observation([commander, constructor]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [3])
+        self.assertEqual(metal.arguments["point"], [1952, 1952])
+
+    def test_commander_builds_metal_within_build_range(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        decision = policy.decide(observation([commander]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [1])
+        self.assertEqual(metal.arguments["point"], [416, 416])
+
+    def test_metal_task_fails_when_map_has_no_metal(self):
+        data = {"width": 2048, "height": 2048, "cell": 64, "metal": []}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy.decide(observation([commander]), {})
+        task = policy.tasks["build-001"]
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.last_error, "no_available_site")
+
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
