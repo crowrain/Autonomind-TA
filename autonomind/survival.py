@@ -15,6 +15,10 @@ class SurvivalPolicy(BaselinePolicy):
         self.config.update({"attack_group": 5 if style == "defense" else 2,
                             "factory_queue": 3 if style == "defense" else 5,
                             "max_builders": 2})
+        # Defense towers prefer map corridors (chokepoints) over fixed offsets;
+        # the baseline fixed-offset placement remains the fallback.
+        if style == "defense":
+            self.terrain_defense = True
         self.fallback_config = {key: self.config[key] for key in
                                 ("attack_group", "factory_queue", "max_builders")}
 
