@@ -8,10 +8,16 @@ def unit(ident, typ, owner=0, **extra):
     return {"id": ident, "type": typ, "owner": owner, "build": 100, "health": 1000, **extra}
 
 
+def battle_metal_map():
+    """Two mapped cells away from the planned ARM opening structures."""
+    return {"cell": 64, "metal": [{"x": 5, "z": 23, "amount": 2500},
+                                  {"x": 2, "z": 22, "amount": 2500}]}
+
+
 class FirstBattleTests(unittest.TestCase):
     def setUp(self):
         self.commander = unit(1, "ARMCOM", position=[304, 86, 1744])
-        self.policy = FirstBattlePolicy(self.commander, 8192, 8704)
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, metal_map=battle_metal_map())
         self.own = [self.commander]
 
     def decide(self, tick, *others):
@@ -133,26 +139,26 @@ class FirstBattleTests(unittest.TestCase):
 
     def test_map_selects_rich_nearby_cell_away_from_other_planned_structures(self):
         info = {'cell': 64, 'metal': [
-            {'x': 2, 'z': 27, 'amount': 2056}, {'x': 6, 'z': 25, 'amount': 1192},
-            {'x': 10, 'z': 10, 'amount': 5000}, {'x': 4, 'z': 27, 'amount': 112},
-            {'x': 5, 'z': 27, 'amount': 112}, {'x': 4, 'z': 28, 'amount': 112},
-            {'x': 3, 'z': 26, 'amount': 112}, {'x': 3, 'z': 25, 'amount': 112}]}
+            {'x': 2, 'z': 24, 'amount': 2500},   # rich and clear of every reserved point
+            {'x': 7, 'z': 27, 'amount': 4000},   # rich, but on the planned solar pad
+            {'x': 12, 'z': 8, 'amount': 3000},   # rich and far away
+            {'x': 4, 'z': 27, 'amount': 112}, {'x': 5, 'z': 27, 'amount': 112},
+            {'x': 4, 'z': 28, 'amount': 112}, {'x': 3, 'z': 26, 'amount': 112}]}
         candidates = opening_metal_sites(info, (304, 1744), 8192, 8704)
-        self.assertEqual(candidates[0]['point'], [160, 1760])
-        self.assertEqual(candidates[0]['cell_metal'], 2056)
-        self.assertTrue(all(c['point'] != [416, 1632] for c in candidates))
+        self.assertEqual([c['point'] for c in candidates], [[160, 1568], [800, 544]])
+        self.assertEqual(candidates[0]['cell_metal'], 2500)
         self.policy = FirstBattlePolicy(self.commander, 8192, 8704, coordinate_economy=True, metal_map=info)
         self.policy.index = 1
-        self.assertEqual(self.decide(0)[1]['point'], [160, 1760])
+        self.assertEqual(self.decide(0)[1]['point'], [160, 1568])
 
-    def test_map_fallback_and_metal_site_retry_are_bounded(self):
-        info = {'cell': 64, 'metal': [{'x': 2, 'z': 27, 'amount': 500},
-                                     *({'x': x, 'z': 27, 'amount': 10} for x in range(3, 10))]}
+    def test_metal_site_retry_is_bounded(self):
+        info = {'cell': 64, 'metal': [{'x': 2, 'z': 24, 'amount': 2500},
+                                      {'x': 6, 'z': 22, 'amount': 2500}]}
         self.policy = FirstBattlePolicy(self.commander, 8192, 8704, metal_map=info)
         self.policy.index = 1
-        self.assertEqual(self.decide(0)[1]['point'], [160, 1760])
+        self.assertEqual(self.decide(0)[1]['point'], [160, 1568])
         self.assertIsNone(self.decide(6000)[1])
-        self.assertEqual(self.decide(6120)[1]['point'], [304, 1904])
+        self.assertEqual(self.decide(6120)[1]['point'], [416, 1440])
         self.assertEqual(self.decide(12120)[2], 'construction_timeout:ARMMEX')
         self.assertEqual(opening_metal_sites({'cell': 64, 'metal': []}, (304, 1744), 8192, 8704), [])
 
