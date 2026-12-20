@@ -64,6 +64,9 @@ DEFAULT_CONFIG: dict[str, int] = {
     "energy_target": 3,
     "max_builders": 2,
     "factory_queue": 3,
+    "factory_water_margin": 128,
+    "factory_clear_radius": 128,
+    "factory_stall_ticks": 9600,
     "attack_group": 3,
     "attack_point_hold": 128,
     "build_stall_ticks": 600,
@@ -152,6 +155,13 @@ class BaselinePolicy:
         self._sweep_target: Point | None = None
         self._sweep_target_since: int | None = None
         self._sweep_visited: list[Point] = []
+        # Factory exit guard: water-aware siting, builder clearance around the
+        # spawn exit, and production-drought detection (a blocked exit
+        # head-blocks the whole factory queue).
+        self._water_cache: set[tuple[int, int]] | None = None
+        self._prev_combat_count: int | None = None
+        self._combat_output_tick: int = 0
+        self._factory_stall_notified = False
         # Defense placement may prefer map corridors (chokepoints) over fixed
         # offsets; enabled by survival defense, off for the plain baseline.
         self.terrain_defense = False
@@ -302,6 +312,41 @@ class BaselinePolicy:
             self._feature_centers = centers
         return self._feature_centers
 
+    def _water_cells(self) -> set[tuple[int, int]]:
+        """Water cells (height < sea, the Total Annihilation .tnt rule) from
+        map.info, used to keep factory spawn exits off the water.
+        """
+        if self._water_cache is None:
+            cells: set[tuple[int, int]] = set()
+            info = self.metal_map
+            heights = info.get("heights")
+            nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+            if (isinstance(heights, list) and type(nx) is int and type(nz) is int
+                    and type(sea) is int and type(cell) is int and len(heights) == nx * nz):
+                for cz in range(nz):
+                    for cx in range(nx):
+                        if heights[cz * nx + cx] < sea:
+                            cells.add((cx, cz))
+            self._water_cache = cells
+        return self._water_cache
+
+    def _near_water(self, point: Point, margin: int) -> bool:
+        """True when a water cell centre lies within `margin` pixels of `point`."""
+        cell = self.metal_map.get("cell")
+        if type(cell) is not int or cell <= 0:
+            return False
+        water = self._water_cells()
+        if not water:
+            return False
+        px, pz = point
+        reach = margin * margin
+        for cz in range((pz - margin) // cell, (pz + margin) // cell + 1):
+            for cx in range((px - margin) // cell, (px + margin) // cell + 1):
+                centre = (cx * cell + cell // 2, cz * cell + cell // 2)
+                if (cx, cz) in water and self._distance(point, centre) <= reach:
+                    return True
+        return False
+
     def _ensure_tasks(self, tick: int, own: list[dict[str, Any]]) -> None:
         builders = [unit for unit in own if unit.get("build") == 100
                     and (str(unit.get("type", "")).upper() == self.commander_type
@@ -358,13 +403,15 @@ class BaselinePolicy:
                 task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
 
     def _point_ok(self, point: Point, builder: dict[str, Any], own: list[dict[str, Any]],
-                  reserved: list[Point]) -> bool:
+                  reserved: list[Point], avoid_water: bool = False) -> bool:
         """Shared validity check for a non-metal building point."""
         if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
             return False
         if over_deposit(self.deposits, self.metal_map.get("cell"), point):
             return False
         if self._on_feature(point, self.config["feature_clearance"]):
+            return False
+        if avoid_water and self._near_water(point, self.config["factory_water_margin"]):
             return False
         if point in self.blocked_points:
             return False
@@ -396,18 +443,32 @@ class BaselinePolicy:
             for point in self._terrain_sites:
                 if self._point_ok(point, builder, own, reserved):
                     return point
+        if task.role == "factory":
+            point = self._base_area_point(builder, own, reserved, avoid_water=True)
+            if point is not None:
+                return point
+        return self._base_area_point(builder, own, reserved, avoid_water=False)
+
+    def _base_area_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
+                         reserved: list[Point], avoid_water: bool) -> Point | None:
+        """First buildable point among the fixed base offsets, then the wide
+        grid search. Factories try water-free sites first: a spawn exit facing
+        water head-blocks production, so water-adjacent spots are only used as
+        a last resort when nothing else is placeable.
+        """
+        assert self.base is not None
         offsets = [(150, 0), (250, 200), (0, 160), (250, 0), (0, 250), (96, 0), (0, 96), (-96, 0), (0, -96), (96, 96), (-96, 96),
                    (96, -96), (-96, -96), (192, 0), (0, 192), (-192, 0), (0, -192),
                    (192, 96), (96, 192), (-192, 96), (-96, 192), (192, -96),
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
-            if self._point_ok(point, builder, own, reserved):
+            if self._point_ok(point, builder, own, reserved, avoid_water):
                 return point
-        return self._search_point(builder, own, reserved)
+        return self._search_point(builder, own, reserved, avoid_water)
 
     def _search_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
-                      reserved: list[Point]) -> Point | None:
+                      reserved: list[Point], avoid_water: bool = False) -> Point | None:
         """Deterministic wide search for any buildable point around the base.
 
         Fixed offsets can all be blocked on feature-dense maps or by a crowded
@@ -426,7 +487,7 @@ class BaselinePolicy:
                 grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
         grid.sort()
         for _, point in grid:
-            if self._point_ok(point, builder, own, reserved):
+            if self._point_ok(point, builder, own, reserved, avoid_water):
                 return point
         return None
 
@@ -537,6 +598,18 @@ class BaselinePolicy:
         repaired: set[int] = set()
         radius = self.config["reclaim_radius"] ** 2
         centers = self._centers()
+        # Keep builders off the factory spawn exit: reclaiming a feature right
+        # next to the lab parks a constructor on the exit and head-blocks
+        # production, so those centers are skipped while a factory stands.
+        factory_type = self.role_types.get("factory")
+        if centers and factory_type:
+            factory_positions = [self._position(factory)
+                                 for factory in self._completed(own, factory_type)]
+            if factory_positions:
+                clearance = self.config["factory_clear_radius"] ** 2
+                centers = [center for center in centers
+                           if not any(self._distance((center[0], center[1]), factory) < clearance
+                                      for factory in factory_positions)]
         for unit_id in sorted(builders):
             if unit_id in assigned:
                 continue
@@ -691,6 +764,30 @@ class BaselinePolicy:
             actions.append(Action({"units": [factory_id], "kind": "factory", "type": product,
                                    "count": 1, "append": True}, f"factory {factory_id}: {product}"))
         return actions
+
+    def _note_production_stall(self, tick: int, own: list[dict[str, Any]],
+                               enemies: list[dict[str, Any]], notes: list[str]) -> None:
+        """Flag a production drought: with a factory standing and no enemy
+        around to explain losses, the factory should keep turning out combat
+        units. A long drought means the spawn exit is blocked and head-blocking
+        the queue, so it is reported once per episode.
+        """
+        factory_type = self.role_types.get("factory")
+        has_factory = bool(factory_type) and bool(self._completed(own, factory_type))
+        combat_count = sum(1 for unit in own if unit.get("build") == 100
+                           and str(unit.get("type", "")).upper() in self.combat_types)
+        if self._prev_combat_count is not None and combat_count > self._prev_combat_count:
+            self._combat_output_tick = tick
+            self._factory_stall_notified = False
+        self._prev_combat_count = combat_count
+        if enemies:
+            self._factory_stall_notified = False
+            return
+        if (has_factory and not self._factory_stall_notified
+                and tick - self._combat_output_tick >= self.config["factory_stall_ticks"]):
+            notes.append(f"no combat output for {tick - self._combat_output_tick} ticks with a factory "
+                         f"and no enemies; spawn exit likely blocked")
+            self._factory_stall_notified = True
 
     def _defense(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
                  queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
@@ -896,6 +993,7 @@ class BaselinePolicy:
         if self.allow_risky_actions:
             actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
         self._idle_builder_work(own, builders, assigned_builders, queues, actions)
+        self._note_production_stall(tick, own, enemies, notes)
         self._prev_health = {int(unit["id"]): int(unit["health"]) for unit in own
                              if "id" in unit and type(unit.get("health")) in (int, float)}
         return Decision(actions, notes, [task.view() for task in self.tasks.values()])

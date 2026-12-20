@@ -36,6 +36,16 @@ def map_info():
                       {"x": 12, "z": 6, "amount": 400}]}
 
 
+def water_map_info():
+    """2048x2048 map with a water region on the right (cells x >= 20, px >= 1280)."""
+    nx = nz = 32
+    sea = 10
+    heights = [0 if cx >= 20 else 50 for cz in range(nz) for cx in range(nx)]
+    return {"width": 2048, "height": 2048, "cell": 64,
+            "cells_x": nx, "cells_z": nz, "sea": sea, "heights": heights,
+            "metal": [{"x": 6, "z": 6, "amount": 400}]}
+
+
 def observation(units, tick=0, radar=None):
     return {"tick": tick, "player": 0, "units": units,
             "game": {"in_match": True, "game_over": False, "outcome": None},
@@ -695,6 +705,51 @@ class SweepTests(unittest.TestCase):
         moves = self.sweep_moves(after)
         self.assertTrue(moves)
         self.assertIn(moves[0].arguments["point"], [[416, 800], [800, 416]])
+
+
+class FactoryExitGuardTests(unittest.TestCase):
+    def test_near_water_detects_water_cells(self):
+        policy = BaselinePolicy(catalog(), water_map_info())
+        self.assertTrue(policy._near_water((1300, 500), 128))
+        self.assertFalse(policy._near_water((500, 500), 128))
+
+    def test_factory_point_avoids_water(self):
+        policy = BaselinePolicy(catalog(), water_map_info())
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        from autonomind.policy import BuildTask
+        # The first base offset sits beside the water and must be skipped.
+        self.assertTrue(policy._near_water((1350, 100), policy.config["factory_water_margin"]))
+        task = BuildTask("factory", "factory", "ARMLAB", 0)
+        point = policy._choose_point(task, commander, [commander])
+        self.assertIsNotNone(point)
+        self.assertFalse(policy._near_water(point, policy.config["factory_water_margin"]))
+
+    def test_builder_avoids_reclaim_near_factory(self):
+        info = map_info()
+        info["features"] = [
+            {"x": 300, "z": 300, "footprint_x": 1, "footprint_z": 1, "name": "Tree"},
+            {"x": 702, "z": 302, "footprint_x": 1, "footprint_z": 1, "name": "Tree"},
+        ]
+        policy = BaselinePolicy(catalog(), info)
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        factory = unit(4, "ARMLAB", (320, 320))
+        builder = unit(6, "ARMCK", (310, 310))
+        own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+        actions = []
+        policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
+        reclaim = [action for action in actions if action.arguments.get("kind") == "reclaim"]
+        # The tree beside the factory exit is skipped; the far tree is reclaimed.
+        self.assertEqual(len(reclaim), 1)
+        self.assertEqual(reclaim[0].arguments["point"], [710, 310])
+
+    def test_production_stall_noted(self):
+        policy = BaselinePolicy(catalog(), map_info())
+        own = [unit(1, "ARMCOM", (100, 100)), unit(4, "ARMLAB", (300, 300))]
+        first = policy.decide(observation(own, 0), {})
+        self.assertFalse(any("spawn exit blocked" in note for note in first.notes))
+        decision = policy.decide(observation(own, 9600), {})
+        self.assertTrue(any("spawn exit likely blocked" in note for note in decision.notes))
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
