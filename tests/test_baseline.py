@@ -469,6 +469,63 @@ class IdleBuilderTests(unittest.TestCase):
                           if action.arguments.get("kind") == "reclaim"])
 
 
+class PointSearchTests(unittest.TestCase):
+    # Two feature bands block every fixed offset around the base (100,100):
+    # the eastern one covers x 68..644, the western one x -32..80. The nearest
+    # grid point that stays clear of both is (36,356).
+    BLOCKING = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 6, "z": 6, "amount": 400}],
+                "features": [{"name": "Tree4", "x": 100, "z": 0, "footprint_x": 32, "footprint_z": 32},
+                             {"name": "RockMetal3", "x": 0, "z": 0, "footprint_x": 3, "footprint_z": 19}]}
+
+    def policy(self):
+        data = catalog()
+        data["types"][0]["builds"].append("ARMMAKR")
+        return BaselinePolicy(data, self.BLOCKING)
+
+    def test_wide_search_places_synth_when_all_offsets_are_blocked(self):
+        policy = self.policy()
+        observed = observation([unit(1, "ARMCOM", (100, 100)), unit(2, "ARMMEX", (416, 416))], 100)
+        observed["economy"] = {"energy": {"amount": 900, "storage": 1000, "income": 100, "expense": 20},
+                               "metal": {"amount": 200, "storage": 1000, "income": 5, "expense": 3}}
+        decision = policy.decide(observed, {})
+        synth = next(task for task in decision.tasks if task["role"] == "synth")
+        self.assertEqual(synth["status"], "assigned")
+        self.assertEqual(synth["point"], [36, 356])
+
+    def test_wide_search_places_crisis_solar_when_all_offsets_are_blocked(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        crisis = {"energy": {"amount": 90, "storage": 1000, "income": 60, "expense": 95},
+                  "metal": {"amount": 500, "storage": 1000, "income": 5, "expense": 2}}
+        first = observation([commander], 0)
+        first["economy"] = crisis
+        policy.decide(first, {})
+        queues = {1: {"primary": [build_order("ARMMEX", (416, 416))], "secondary": []}}
+        second = observation([commander, unit(2, "ARMMEX", (416, 416))], 30)
+        second["economy"] = crisis
+        decision = policy.decide(second, queues)
+        energy = [task for task in decision.tasks if task["role"] == "energy"]
+        self.assertEqual(len(energy), 1)
+        self.assertEqual(energy[0]["status"], "assigned")
+        self.assertEqual(energy[0]["point"], [36, 356])
+
+    def test_task_fails_when_no_point_is_buildable(self):
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 6, "z": 6, "amount": 400}],
+                "features": [{"name": "Tree4", "x": 0, "z": 0, "footprint_x": 128, "footprint_z": 128}]}
+        data_catalog = catalog()
+        data_catalog["types"][0]["builds"].append("ARMMAKR")
+        policy = BaselinePolicy(data_catalog, data)
+        observed = observation([unit(1, "ARMCOM", (100, 100)), unit(2, "ARMMEX", (416, 416))], 100)
+        observed["economy"] = {"energy": {"amount": 900, "storage": 1000, "income": 100, "expense": 20},
+                               "metal": {"amount": 200, "storage": 1000, "income": 5, "expense": 3}}
+        decision = policy.decide(observed, {})
+        synth = next(task for task in decision.tasks if task["role"] == "synth")
+        self.assertEqual(synth["status"], "failed")
+        self.assertEqual(synth["last_error"], "no_available_site")
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)

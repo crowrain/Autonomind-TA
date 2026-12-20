@@ -80,6 +80,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "synth_metal_net_max": 3,
     "synth_metal_fraction_max": 30,
     "reclaim_radius": 640,
+    "point_search_radius": 640,
 }
 
 
@@ -384,6 +385,30 @@ class BaselinePolicy:
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
+            if self._point_ok(point, builder, own, reserved):
+                return point
+        return self._search_point(builder, own, reserved)
+
+    def _search_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
+                      reserved: list[Point]) -> Point | None:
+        """Deterministic wide search for any buildable point around the base.
+
+        Fixed offsets can all be blocked on feature-dense maps or by a crowded
+        base; the grid search keeps economy buildings placeable instead of
+        failing the task outright. Points are checked nearest-first, and the
+        (distance, point) order keeps repeated runs identical.
+        """
+        assert self.base is not None
+        radius = self.config["point_search_radius"]
+        grid: list[tuple[int, Point]] = []
+        for dx in range(-radius, radius + 1, 64):
+            for dz in range(-radius, radius + 1, 64):
+                distance = dx * dx + dz * dz
+                if distance == 0 or distance > radius * radius:
+                    continue
+                grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
+        grid.sort()
+        for _, point in grid:
             if self._point_ok(point, builder, own, reserved):
                 return point
         return None
