@@ -10,3 +10,7 @@
 .badge.status-badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 .badge.status-badge.is-ok{color:#86d99b;border-color:rgba(134,217,155,.4);background:rgba(65,150,89,.12)}
 .badge.status-badge.is-error{color:#ef9c91;border-color:rgba(239,156,145,.4);background:rgba(180,75,65,.1)}
+
+.live-screen{position:relative;background:#050707;display:grid;place-items:center;min-height:260px;aspect-ratio:4/3;overflow:hidden}.live-screen img{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}.live-screen:fullscreen{height:100vh;aspect-ratio:auto}.live-hint{padding:9px 16px}.live-option{display:flex;align-items:center;gap:8px}.live-option input{width:auto!important;margin:0!important}
+
+.view-tabs,.live-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.view-tabs button.selected{border-color:var(--accent);color:var(--warm)}.live-controls{padding:10px 16px}.live-controls button{padding:5px 9px}.live-spacer{flex:1}

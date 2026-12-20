@@ -40,7 +40,10 @@ class OAClient:
         self._scratch = tempfile.TemporaryDirectory(prefix="autonomind-oa-")
         scratch = Path(self._scratch.name)
         env = os.environ.copy()
-        env.update(SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
+        display = env.pop("AUTONOMIND_LIVE_DISPLAY", None)
+        env.update(SDL_VIDEO_DRIVER="x11" if display else "dummy", SDL_AUDIO_DRIVER="dummy")
+        if display:
+            env["DISPLAY"] = display
         try:
             self.process = await asyncio.create_subprocess_exec(
                 str(self.executable), "--game-dir", str(self.game_dir), "--mcp",

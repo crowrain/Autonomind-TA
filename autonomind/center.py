@@ -25,6 +25,7 @@ from .control import read_control, write_atomic
 from .maps import installed_maps
 from .mcp import MCPError
 from .llm import DEFAULT_PROFILE, models as llm_models, plan as llm_plan, validate_profile
+from .live import LiveDisplay, LiveError
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +39,7 @@ class CenterError(ValueError):
 
 def run_parameters(data: Any) -> dict[str, Any]:
     required = {"request_id", "seed", "ticks", "chunks", "scenario"}
-    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode"}:
+    if not isinstance(data, dict) or not required <= set(data) or set(data) - required - {"sample_ticks", "pace_ms", "map_name", "knowledge_mode", "live_view"}:
         raise CenterError("Expected request_id, seed, ticks, chunks, scenario and optional observation settings")
     try:
         request_id = str(uuid.UUID(data["request_id"]))
@@ -67,10 +68,13 @@ def run_parameters(data: Any) -> dict[str, Any]:
         raise CenterError("Invalid sampling interval or more than 5000 observation steps")
     if type(pace_ms) is not int or not 0 <= pace_ms <= 10_000:
         raise CenterError("Invalid observation delay")
+    live_view = data.get('live_view', False)
+    if type(live_view) is not bool:
+        raise CenterError('live_view must be a boolean')
     return {"request_id": request_id, "seed": seed, "ticks": ticks,
             "chunks": chunks, "scenario": data["scenario"],
             "sample_ticks": sample_ticks, "pace_ms": pace_ms, "map_name": map_name,
-            "knowledge_mode": knowledge_mode}
+            "knowledge_mode": knowledge_mode, "live_view": live_view}
 
 
 def history_page(path: Path, after: int, limit: int = 25) -> dict[str, Any]:
@@ -165,6 +169,7 @@ class Center:
         self.requests: dict[str, dict[str, Any]] = {}
         self.control_requests: dict[str, tuple[str, str]] = {}
         self.stopped = False
+        self.live_display: LiveDisplay | None = None
         self.maps_lock = threading.Lock()
         self.maps_cache: list[str] | None = None
 
@@ -240,10 +245,29 @@ class Center:
                 command.extend(("--llm-profile", str(llm_snapshot)))
             if params["scenario"] == "commander-moves":
                 command.extend(("--scenario", str(ROOT / "examples" / "commander-moves.json")))
-            with log.open("xb") as output:
-                self.process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
-                                                stdout=output, stderr=subprocess.STDOUT,
-                                                start_new_session=True)
+            display = LiveDisplay() if params['live_view'] else None
+            env = os.environ.copy()
+            if display:
+                env.update(display.environment())
+            try:
+                with log.open("xb") as output:
+                    self.process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                                    stdout=output, stderr=subprocess.STDOUT,
+                                                    start_new_session=True, env=env)
+            except BaseException:
+                if display:
+                    display.close()
+                raise
+            self.live_display = display
+            if display:
+                process = self.process
+                def release_display() -> None:
+                    process.wait()
+                    with self.lock:
+                        if self.live_display is display:
+                            self.live_display = None
+                    display.close()
+                threading.Thread(target=release_display, daemon=True).start()
             self.current = {"request_id": params["request_id"], "parameters": params,
                             "journal": journal, "log": log, "command": command_path,
                             "control_state": state_path, "control_pending": None}
@@ -369,6 +393,38 @@ class Center:
                 self.process.wait()
             return True
 
+    def live_frame(self) -> bytes:
+        with self.lock:
+            display = self.live_display
+            active = self.process is not None and self.process.poll() is None
+        if not display or not active:
+            raise LiveError('No live video for the current run')
+        return display.frame()
+
+    def move_camera(self, data: Any) -> dict[str, bool]:
+        if not isinstance(data, dict) or set(data) != {'direction'} or data['direction'] not in ('left', 'right', 'up', 'down'):
+            raise CenterError('Invalid camera direction')
+        with self.lock:
+            display = self.live_display
+            if not display or not self.process or self.process.poll() is not None or not self.current:
+                raise CenterError('No live match')
+            observation = journal_view(self.current['journal']).get('observation')
+            if not observation or not observation.get('game', {}).get('in_match'):
+                raise CenterError('The match has not started')
+            env = os.environ.copy()
+            env.update(display.environment())
+            env['DISPLAY'] = display.display
+            with display.lock:
+                try:
+                    result = subprocess.run([sys.executable, '-m', 'autonomind.camera', data['direction']],
+                                            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                except subprocess.TimeoutExpired as error:
+                    raise CenterError('Camera control timed out') from error
+            if result.returncode:
+                raise CenterError('Camera control is unavailable')
+        return {'accepted': True}
+
 
 class Handler(BaseHTTPRequestHandler):
     server: CenterServer
@@ -422,13 +478,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
             self.end_headers()
             self.wfile.write(payload)
             return
         if not self.authorized():
             return
         try:
+            if self.path == '/api/v1/live-frame':
+                frame = self.server.center.live_frame()
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/png')
+                self.send_header('Content-Length', str(len(frame)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(frame)
+                return
             if self.path == "/api/v1/status":
                 result = self.server.center.status()
             elif self.path in ("/api/v1/maps", "/api/v1/maps?refresh=1"):
@@ -452,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.authorized():
             return
-        if self.path not in ("/api/v1/runs", "/api/v1/stop", "/api/v1/control", "/api/v1/llm/profile", "/api/v1/llm/models", "/api/v1/llm/probe"):
+        if self.path not in ("/api/v1/runs", "/api/v1/stop", "/api/v1/control", "/api/v1/llm/profile", "/api/v1/llm/models", "/api/v1/llm/probe", "/api/v1/camera"):
             self.send_json(404, {"error": "Not found"})
             return
         try:
@@ -464,6 +530,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if self.path == "/api/v1/runs":
                 result = self.server.center.start(data)
+            elif self.path == '/api/v1/camera':
+                result = self.server.center.move_camera(data)
             elif self.path == "/api/v1/control":
                 result = self.server.center.control(data)
             elif self.path == "/api/v1/llm/profile":

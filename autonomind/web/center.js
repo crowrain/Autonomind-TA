@@ -88,6 +88,9 @@ function buttons() {
   el('pause-match').disabled = busy || phase !== 'running';
   el('resume-match').disabled = busy || phase !== 'paused';
   el('step-match').disabled = busy || phase !== 'paused';
+  el('live-pause').disabled = busy || phase !== 'running';
+  el('live-resume').disabled = busy || phase !== 'paused';
+  text('live-control-state', phase === 'paused' ? 'Матч на паузе' : phase === 'running' ? 'Матч идёт' : 'Ожидание матча');
   el('retry-control').hidden = !pendingControl || !!(controlState && controlState.pending);
   el('retry-control').disabled = !connected || !running || posting;
 }
@@ -460,7 +463,7 @@ el('llm-form').addEventListener('submit', async event => {
 el('run-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!connected || running || posting) return;
   if (!pending) {
-    pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value)};
+    pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value), live_view: el('live-enabled').checked};
     pending.map_name = el('map-name').value;
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }
@@ -551,3 +554,42 @@ fetch('/unit-names.json', {cache: 'no-store'}).then(response => {
 }).then(names => { unitNames = names; if (lastState) render(lastState); }).catch(() => {});
 if (token) refresh();
 setInterval(refresh, 1000);
+
+let liveBusy = false, liveUrl = null, liveSelected = false, cameraBusy = false;
+function selectView(live) {
+  liveSelected = live; el('live-card').hidden = !live; el('map-card').hidden = live; el('events').hidden = live;
+  for (const [id, selected] of [['tab-map', !live], ['tab-live', live]]) { el(id).classList.toggle('selected', selected); el(id).setAttribute('aria-pressed', String(selected)); }
+  if (live) updateLive();
+}
+el('tab-map').addEventListener('click', () => selectView(false));
+el('tab-live').addEventListener('click', () => selectView(true));
+el('live-pause').addEventListener('click', () => sendControl('pause'));
+el('live-resume').addEventListener('click', () => sendControl('resume'));
+for (const button of document.querySelectorAll('[data-camera]')) button.addEventListener('click', async () => {
+  if (!connected || !running || cameraBusy) return; cameraBusy = true;
+  try { await request('/api/v1/camera', 'POST', {direction: button.dataset.camera}); }
+  catch (error) { notice(`Камера: ${error.message}`, true); } finally { cameraBusy = false; }
+});
+async function updateLive() {
+  if (liveBusy || !liveSelected) return;
+  if (!connected || !running || !lastState || !lastState.run || !lastState.run.parameters || !lastState.run.parameters.live_view) {
+    el('live-image').hidden = true; el('live-empty').hidden = false;
+    text('live-status', running ? 'Эфир не включён' : 'Ожидание запуска'); return;
+  }
+  liveBusy = true;
+  try {
+    const response = await fetch('/api/v1/live-frame', {headers: {'X-Autonomind-Token': token}, cache: 'no-store'});
+    if (!response.ok) throw new Error('Ожидание изображения');
+    const blob = await response.blob();
+    if (blob.type !== 'image/png') throw new Error('Неизвестный формат кадра');
+    const url = URL.createObjectURL(blob);
+    el('live-image').src = url; el('live-image').hidden = false; el('live-empty').hidden = true;
+    if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = url; text('live-status', 'В эфире');
+  } catch (error) { text('live-status', error.message); }
+  finally { liveBusy = false; }
+}
+setInterval(updateLive, 700);
+el('live-fullscreen').addEventListener('click', () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else el('live-screen').requestFullscreen().catch(() => notice('Полноэкранный режим недоступен', true));
+});

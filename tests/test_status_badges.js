@@ -24,7 +24,7 @@ function element(id) {
 }
 let reply;
 const context = vm.createContext({
-  document: {getElementById: element},
+  document: {getElementById: element, querySelectorAll() { return []; }},
   window: {addEventListener() {}},
   sessionStorage: {getItem() { return null; }, setItem() {}, removeItem() {}},
   setInterval() {}, clearInterval() {},
