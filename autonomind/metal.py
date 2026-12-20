@@ -5,6 +5,13 @@ from __future__ import annotations
 import statistics
 from typing import Any
 
+from .mcp import MCPToolError
+
+#: OA's map plot size in pixels (kPlotPixels in Open Annihilation). Metal
+#: deposits are clusters of plots, so a grid finer than one plot per cell
+#: cannot tell where inside a cell the deposit sits.
+PLOT_PIXELS = 16
+
 
 def metal_cell_size(map_info: dict[str, Any]) -> int:
     """Use a finer grid while keeping its dimensions at most 256 by 256."""
@@ -12,6 +19,62 @@ def metal_cell_size(map_info: dict[str, Any]) -> int:
     if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
         return 64
     return max(32, ((max(width, height) + 4095) // 4096) * 16)
+
+
+async def metal_grid(client: Any, map_info: dict[str, Any]) -> dict[str, Any]:
+    """Fetch the metal grid, preferring plot resolution.
+
+    Plot-resolution cells (16 px) let extractor sites be centred on the
+    deposit itself. OA's map.info refuses grids above 512 by 512 cells, so
+    large maps fall back to the coarser grid, where deposit positions inside
+    a cell are unknowable.
+    """
+    try:
+        return await client.tool("map.info", {"cell": PLOT_PIXELS})
+    except MCPToolError:
+        return await client.tool("map.info", {"cell": metal_cell_size(map_info)})
+
+
+def extractor_point(map_info: dict[str, Any] | None, site: dict[str, Any],
+                    footprint: int = 3) -> list[int]:
+    """Build point for a footprint-by-footprint extractor over a site's deposit.
+
+    The game centres the footprint on the ordered point, snapped to the plot
+    grid, so ordering the centre of a plot places the footprint on that plot
+    and its neighbours. Extraction scales with the metal under the footprint,
+    and deposits straddle coarse grid cells: a cell centre can leave part of
+    the deposit outside the footprint. At plot resolution the point is
+    therefore the centre of the block holding the most metal, preferring
+    blocks nearest the site — the same sum-under-footprint choice OA's own
+    AI makes. Coarser grids cannot locate the deposit inside a cell, so the
+    cell centre is returned unchanged.
+    """
+    point = site["point"]
+    if not isinstance(map_info, dict) or footprint < 1 or footprint % 2 == 0:
+        return list(point)
+    cell = map_info.get("cell")
+    if cell != PLOT_PIXELS:
+        return list(point)
+    spots = map_info.get("metal")
+    if not isinstance(spots, list):
+        return list(point)
+    cells: dict[tuple[int, int], int] = {}
+    for spot in spots:
+        if (isinstance(spot, dict) and type(spot.get("x")) is int and type(spot.get("z")) is int
+                and type(spot.get("amount")) is int and spot["amount"] > 0):
+            cells[(spot["x"], spot["z"])] = spot["amount"]
+    px, pz = point[0] // cell, point[1] // cell
+    half = footprint // 2
+    offsets = [(dx, dz) for dx in range(-half, half + 1) for dz in range(-half, half + 1)]
+    best: tuple[tuple[int, int, int, int], list[int]] | None = None
+    for dz in range(-footprint, footprint + 1):
+        for dx in range(-footprint, footprint + 1):
+            cx, cz = px + dx, pz + dz
+            total = sum(cells.get((cx + ox, cz + oz), 0) for ox, oz in offsets)
+            key = (-total, dx * dx + dz * dz, cx, cz)
+            if best is None or key < best[0]:
+                best = (key, [cx * cell + cell // 2, cz * cell + cell // 2])
+    return best[1]
 
 
 def metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
