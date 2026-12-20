@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from .metal import extractor_point, metal_sites
+from .metal import deposit_cells, extractor_point, metal_sites, over_deposit
 
 
 Point = tuple[int, int]
@@ -106,6 +106,7 @@ class BaselinePolicy:
             raise BaselineError("Invalid map dimensions")
         self.metal_map = map_info
         self.metal: list[Point] = []
+        self.deposits = deposit_cells(map_info)
 
         self.tasks: dict[str, BuildTask] = {}
         self.blocked_points: set[Point] = set()
@@ -295,6 +296,8 @@ class BaselinePolicy:
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
             if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
+                continue
+            if over_deposit(self.deposits, self.metal_map.get("cell"), point):
                 continue
             if point in self.blocked_points:
                 continue

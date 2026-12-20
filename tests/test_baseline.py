@@ -213,6 +213,29 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(decisions[0], decisions[1])
 
 
+    def test_non_metal_sites_avoid_deposits(self):
+        data = {"width": 2048, "height": 2048, "cell": 16,
+                "metal": [{"x": x, "z": z, "amount": 20} for x, z in ((0, 0), (1, 1), (2, 2))]
+                       + [{"x": 15, "z": 6, "amount": 222}, {"x": 21, "z": 18, "amount": 222}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy._ensure_roles([commander])
+        from autonomind.policy import BuildTask
+        task = BuildTask("factory", "factory", "ARMLAB", 0)
+        # offsets (150, 0) -> (250, 100) and (250, 200) -> (350, 300) sit on deposits
+        self.assertEqual(policy._choose_point(task, commander, [commander]), (100, 260))
+
+    def test_uniform_map_keeps_fixed_offsets(self):
+        data = {"width": 2048, "height": 2048, "cell": 16,
+                "metal": [{"x": x, "z": z, "amount": 20} for x in range(3) for z in range(3)]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy._ensure_roles([commander])
+        from autonomind.policy import BuildTask
+        task = BuildTask("factory", "factory", "ARMLAB", 0)
+        self.assertEqual(policy._choose_point(task, commander, [commander]), (250, 100))
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)

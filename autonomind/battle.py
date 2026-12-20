@@ -18,7 +18,7 @@ from .experiment import observe, read_events
 from .journal import Journal, JournalError
 from .llm import LLMError, apply_battle_economy_guard, battle_context, battle_plan, validate_profile
 from .mcp import MCPError, MCPToolError, OAClient
-from .metal import extractor_point, metal_grid, metal_sites
+from .metal import deposit_cells, extractor_point, metal_grid, metal_sites, over_deposit
 from .visibility import VisibilityError, player_events
 from .terrain import terrain_from_map
 
@@ -82,6 +82,8 @@ class FirstBattlePolicy:
             raise BattleError("Planned buildings are outside the map")
         self.origin = (x, z)
         self.metal_sites = opening_metal_sites(metal_map, self.origin, width, height)
+        self.deposits = deposit_cells(metal_map)
+        self.deposit_cell = metal_map.get("cell") if isinstance(metal_map, dict) else None
         self.metal_site_index = 0
         self.destination = [max(0, min(width - 1, width - x - 300)),
                             max(0, min(height - 1, height - z - 300))]
@@ -214,7 +216,9 @@ class FirstBattlePolicy:
                                       and type(u["position"][0]) is int and type(u["position"][2]) is int
                                       and (u["position"][0] - point[0]) ** 2 + (u["position"][2] - point[1]) ** 2 < 128 ** 2
                                       for u in own)
-                        if 32 <= point[0] < self.width - 32 and 32 <= point[1] < self.height - 32 and not blocked:
+                        if (32 <= point[0] < self.width - 32 and 32 <= point[1] < self.height - 32
+                                and not blocked
+                                and not over_deposit(self.deposits, self.deposit_cell, point)):
                             break
                         if not self.retry_opening_site(typ):
                             return self.phase, None, f"construction_no_site:{typ}"
@@ -275,7 +279,9 @@ class FirstBattlePolicy:
                      or not (aircraft_in_progress or factory_busy))):
             for dx, dz in ((-200, 0), (0, -200), (350, -200), (-200, 350), (500, 0), (0, 500)):
                 x, z = self.origin[0] + dx, self.origin[1] + dz
-                if not (32 <= x < self.width - 32 and 32 <= z < self.height - 32) or (x, z) in self.extra_solar_bad_sites:
+                if (not (32 <= x < self.width - 32 and 32 <= z < self.height - 32)
+                        or (x, z) in self.extra_solar_bad_sites
+                        or over_deposit(self.deposits, self.deposit_cell, [x, z])):
                     continue
                 occupied = any(isinstance(u.get("position"), list) and len(u["position"]) == 3
                                and type(u["position"][0]) is int and type(u["position"][2]) is int
