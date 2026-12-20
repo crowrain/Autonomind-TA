@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autonomind.baseline import apply_actions, own_queues, validate_step
+import argparse
+
+from autonomind.baseline import apply_actions, baseline_chunks, own_queues, validate_step
+from autonomind.battle import UNTIL_GAME_OVER_TICKS
 from autonomind.journal import Journal
 from autonomind.mcp import MCPError, MCPToolError
 from autonomind.policy import BaselineError, BaselinePolicy
@@ -264,6 +267,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             journal.close()
             self.assertFalse(policy.blocked_points)
             self.assertEqual(policy.tasks[action.task_id].status, "assigned")
+
+
+class BaselineChunksTests(unittest.TestCase):
+    def test_chunks_default_to_scenario_chunks(self):
+        self.assertEqual(baseline_chunks(argparse.Namespace(ticks=120, chunks=50)), 50)
+
+    def test_until_game_over_uses_safety_cap(self):
+        args = argparse.Namespace(ticks=480, chunks=100, until_game_over=True)
+        self.assertEqual(baseline_chunks(args), UNTIL_GAME_OVER_TICKS // 480 + 1)
+        args = argparse.Namespace(ticks=120, chunks=50, until_game_over=True)
+        self.assertEqual(baseline_chunks(args), UNTIL_GAME_OVER_TICKS // 120 + 1)
 
 
 if __name__ == "__main__":

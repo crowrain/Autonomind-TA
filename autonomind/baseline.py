@@ -12,7 +12,7 @@ from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
-from .battle import step_reports_game_over
+from .battle import UNTIL_GAME_OVER_TICKS, step_reports_game_over
 from .llm import LLMError, context as llm_context, plan as llm_plan, validate_profile
 from .experiment import observe, read_events
 from .journal import Journal, JournalError, load_journal
@@ -103,6 +103,13 @@ def apply_llm_fallback(policy: BaselinePolicy) -> None:
     policy.allow_risky_actions = False
 
 
+def baseline_chunks(args: argparse.Namespace) -> int:
+    """Number of scenario chunks; until-victory runs use a generous safety cap."""
+    if getattr(args, "until_game_over", False):
+        return UNTIL_GAME_OVER_TICKS // args.ticks + 1
+    return args.chunks
+
+
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
     gate: StepGate | None = None
@@ -125,13 +132,17 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             supplied = recorded_settings
         exe_hash = hashlib.sha256(args.oa_bin.read_bytes()).hexdigest()
         data_hash = fingerprint(args.game_dir.resolve())
-        if args.sample_ticks is not None and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000:
-            raise ValueError("Baseline exceeds the limit of 5000 decision steps")
         scenario = getattr(args, "survival", None)
+        until_game_over = getattr(args, "until_game_over", False)
+        if (not until_game_over and args.sample_ticks is not None
+                and args.chunks * ((args.ticks + args.sample_ticks - 1) // args.sample_ticks) > 5000):
+            raise ValueError("Baseline exceeds the limit of 5000 decision steps")
         config = {"format": 4, "mode": ("llm-" if profile else "") + "survival-" + scenario if scenario else "llm-baseline" if profile else "baseline", "seed": args.seed,
                   "expected_map": args.map_name or args.expected_map, "ticks": args.ticks, "chunks": args.chunks,
                   "sample_ticks": args.sample_ticks,
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
+        if until_game_over:
+            config["until_game_over"] = True
         async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
             missing = REQUIRED - client.tools.keys()
             if missing:
@@ -164,7 +175,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             terminal_event = False
             next_plan_tick = observation["tick"]
             plan_valid_until = -1
-            for _ in range(args.chunks):
+            for _ in range(baseline_chunks(args)):
                 remaining = args.ticks
                 while remaining:
                     step_ticks = min(remaining, args.sample_ticks or args.ticks)
@@ -268,6 +279,8 @@ def main() -> int:
     parser.add_argument("--map", dest="map_name", help="Select a map from OA’s skirmish map list")
     parser.add_argument("--ticks", type=int, default=120, choices=range(30, 100001), metavar="30..100000")
     parser.add_argument("--chunks", type=int, default=50, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--until-game-over", action="store_true",
+                        help="Ignore the tick limit and run until OA decides the match (annihilation or commander death); requires --survival")
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000",
                         help="Maximum ticks between baseline decisions")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
@@ -277,6 +290,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record") or (args.survival and (args.mode != "record" or args.config)):
         parser.error("--timeout must be positive; --source is required only for replay")
+    if args.until_game_over and not args.survival:
+        parser.error("--until-game-over is only supported for survival scenarios")
     try:
         expected = load_journal(args.source) if args.source else None
         asyncio.run(execute(args, expected))
