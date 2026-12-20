@@ -16,3 +16,4 @@
 .view-tabs,.live-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.view-tabs button.selected{border-color:var(--accent);color:var(--warm)}.live-controls{padding:10px 16px}.live-controls button{padding:5px 9px}.live-spacer{flex:1}
 
 .live-events{border-top:1px solid var(--border);flex-shrink:0}.live-events .card-head{min-height:32px;padding:7px 16px}.live-events .event-list{max-height:135px}.live-screen:focus-visible{outline:2px solid var(--warm);outline-offset:-2px}.live-controls [data-camera]{touch-action:none}.live-card:fullscreen .live-events .event-list{max-height:110px}@media(max-height:700px){.live-card:fullscreen .live-events .event-list{max-height:64px}.live-card:fullscreen .live-hint{display:none}}
+.live-screen{touch-action:none;cursor:grab;user-select:none}.live-screen.dragging{cursor:grabbing}.live-screen img{-webkit-user-drag:none;user-select:none}

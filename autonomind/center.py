@@ -413,8 +413,15 @@ class Center:
         return display.frame()
 
     def move_camera(self, data: Any) -> dict[str, bool]:
-        if not isinstance(data, dict) or set(data) != {'direction'} or data['direction'] not in ('left', 'right', 'up', 'down'):
-            raise CenterError('Invalid camera direction')
+        if not isinstance(data, dict):
+            raise CenterError('Invalid camera gesture')
+        if set(data) == {'direction'} and data['direction'] in ('left', 'right', 'up', 'down', 'zoom-in', 'zoom-out'):
+            gesture = [data['direction']]
+        elif (set(data) == {'dx', 'dy'} and all(type(data[k]) is int and -300 <= data[k] <= 300 for k in ('dx', 'dy'))
+              and (data['dx'] or data['dy'])):
+            gesture = ['pan', str(data['dx']), str(data['dy'])]
+        else:
+            raise CenterError('Invalid camera gesture')
         with self.lock:
             display = self.live_display
             if not display or not self.process or self.process.poll() is not None or not self.current:
@@ -428,7 +435,7 @@ class Center:
             if not display.process or display.process.poll() is not None:
                 raise CenterError('Live display is not running')
             try:
-                result = subprocess.run([sys.executable, '-m', 'autonomind.camera', data['direction']],
+                result = subprocess.run([sys.executable, '-m', 'autonomind.camera', *gesture],
                                         cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
             except subprocess.TimeoutExpired as error:

@@ -571,7 +571,7 @@ setInterval(refresh, 1000);
 
 let liveBusy = false, liveUrl = null, liveSelected = false, cameraBusy = false, liveFrameTimes = [];
 function selectView(live) {
-  if (!live) stopCamera();
+  if (!live) { stopCamera(); clearCameraGestures(); }
   liveSelected = live; el('live-card').hidden = !live; el('map-card').hidden = live; el('events').hidden = live;
   for (const [id, selected] of [['tab-map', !live], ['tab-live', live]]) { el(id).classList.toggle('selected', selected); el(id).setAttribute('aria-pressed', String(selected)); }
   if (live) updateLive();
@@ -581,13 +581,61 @@ el('tab-live').addEventListener('click', () => selectView(true));
 el('live-pause').addEventListener('click', () => sendControl('pause'));
 el('live-resume').addEventListener('click', () => sendControl('resume'));
 let cameraTimer = null, cameraDirection = null;
+let liveDrag = null, pendingPanX = 0, pendingPanY = 0, pendingZoom = 0, wheelDelta = 0;
 async function moveCamera(direction) {
   if (!connected || !running || cameraBusy || !liveSelected) return;
   cameraBusy = true;
-  try { await request('/api/v1/camera', 'POST', {direction}); }
-  catch (error) { stopCamera(); notice(`Камера: ${error.message}`, true); }
-  finally { cameraBusy = false; }
+  try { await request('/api/v1/camera', 'POST', typeof direction === 'string' ? {direction} : direction); }
+  catch (error) { stopCamera(); clearCameraGestures(); notice(`Камера: ${error.message}`, true); }
+  finally { cameraBusy = false; pumpCameraGestures(); }
 }
+function clearCameraGestures() {
+  liveDrag = null; pendingPanX = 0; pendingPanY = 0; pendingZoom = 0; wheelDelta = 0;
+  el('live-screen').classList.remove('dragging');
+}
+function pumpCameraGestures() {
+  if (cameraBusy || !connected || !running || !liveSelected) return;
+  if (pendingZoom) {
+    const direction = pendingZoom > 0 ? 'zoom-in' : 'zoom-out';
+    pendingZoom += pendingZoom > 0 ? -1 : 1;
+    moveCamera(direction);
+  } else {
+    const dx = Math.max(-300, Math.min(300, Math.round(pendingPanX)));
+    const dy = Math.max(-300, Math.min(300, Math.round(pendingPanY)));
+    if (!dx && !dy) return;
+    pendingPanX -= dx; pendingPanY -= dy;
+    moveCamera({dx, dy});
+  }
+}
+const liveScreen = el('live-screen');
+liveScreen.addEventListener('pointerdown', event => {
+  if (!connected || !running || !liveSelected || el('live-image').hidden || event.button !== 0 || liveDrag) return;
+  event.preventDefault(); liveScreen.focus();
+  liveDrag = {id: event.pointerId, x: event.clientX, y: event.clientY};
+  liveScreen.setPointerCapture(event.pointerId); liveScreen.classList.add('dragging');
+});
+liveScreen.addEventListener('pointermove', event => {
+  if (!liveDrag || event.pointerId !== liveDrag.id) return;
+  const image = el('live-image'), rect = image.getBoundingClientRect();
+  const width = Math.min(rect.width, rect.height * 1024 / 768);
+  if (width <= 0) return;
+  const scale = 1024 / width;
+  pendingPanX = Math.max(-600, Math.min(600, pendingPanX + (event.clientX - liveDrag.x) * scale));
+  pendingPanY = Math.max(-600, Math.min(600, pendingPanY + (event.clientY - liveDrag.y) * scale));
+  liveDrag.x = event.clientX; liveDrag.y = event.clientY;
+  pumpCameraGestures();
+});
+for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) liveScreen.addEventListener(name, event => {
+  if (liveDrag && liveDrag.id === event.pointerId) { liveDrag = null; liveScreen.classList.remove('dragging'); }
+});
+liveScreen.addEventListener('wheel', event => {
+  if (!connected || !running || !liveSelected || el('live-image').hidden) return;
+  event.preventDefault();
+  const amount = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 120 : event.deltaY;
+  wheelDelta = Math.max(-360, Math.min(360, wheelDelta + amount));
+  const steps = Math.trunc(wheelDelta / 60);
+  if (steps) { pendingZoom = Math.max(-6, Math.min(6, pendingZoom - steps)); wheelDelta -= steps * 60; pumpCameraGestures(); }
+}, {passive: false});
 function startCamera(direction) {
   if (cameraDirection === direction) return;
   stopCamera(); cameraDirection = direction; moveCamera(direction);
@@ -609,10 +657,11 @@ el('live-card').addEventListener('keydown', event => {
   }
 });
 el('live-card').addEventListener('keyup', event => { if (cameraKeys[event.key]) { event.preventDefault(); stopCamera(); } });
-window.addEventListener('blur', stopCamera);
+window.addEventListener('blur', () => { stopCamera(); clearCameraGestures(); });
 async function updateLive() {
   if (liveBusy || !liveSelected) return;
   if (!connected || !running || !lastState || !lastState.run || !lastState.run.parameters || !lastState.run.parameters.live_view) {
+    clearCameraGestures();
     el('live-image').hidden = true; el('live-empty').hidden = false; liveFrameTimes = [];
     text('live-status', running ? 'Эфир не включён' : 'Ожидание запуска'); return;
   }
