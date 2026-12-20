@@ -526,6 +526,87 @@ class PointSearchTests(unittest.TestCase):
         self.assertEqual(synth["last_error"], "no_available_site")
 
 
+class AttackEfficiencyTests(unittest.TestCase):
+    def policy(self):
+        return BaselinePolicy(catalog(), map_info())
+
+    def army(self):
+        # Commander plus four light lasers: one scouts, three form the attack group.
+        return [unit(1, "ARMCOM", (100, 100)),
+                unit(2, "ARMPW", (170, 150)), unit(3, "ARMPW", (180, 150)),
+                unit(4, "ARMPW", (190, 150)), unit(5, "ARMPW", (200, 150))]
+
+    @staticmethod
+    def attack_unit(target):
+        return {"kind": "AttackUnit", "target": target}
+
+    @staticmethod
+    def attack_ground(point):
+        return {"kind": "AttackGround", "point": [point[0], 0, point[1]]}
+
+    def test_army_keeps_committed_target_while_visible(self):
+        policy = self.policy()
+        own = self.army()
+        far = unit(20, "CORAK", (1500, 1500), owner=1)
+        near = unit(21, "CORAK", (1400, 1400), owner=1)
+        first = policy.decide(observation(own + [far, near], 0), {})
+        attacks = [action for action in first.actions if action.arguments.get("kind") == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(action.arguments.get("target") == 21 for action in attacks))
+        # The previously distant enemy is now nearer; the army must keep
+        # pursuing its committed target instead of turning around.
+        far["position"] = [1200, 0, 1200]
+        queues = {uid: {"primary": [self.attack_unit(21)], "secondary": []} for uid in (3, 4, 5)}
+        second = policy.decide(observation(own + [far, near], 30), queues)
+        self.assertFalse([action for action in second.actions if action.arguments.get("kind") == "attack"])
+
+    def test_army_switches_target_when_committed_disappears(self):
+        policy = self.policy()
+        own = self.army()
+        far = unit(20, "CORAK", (1500, 1500), owner=1)
+        near = unit(21, "CORAK", (1400, 1400), owner=1)
+        policy.decide(observation(own + [far, near], 0), {})
+        far["position"] = [1200, 0, 1200]
+        queues = {uid: {"primary": [self.attack_unit(21)], "secondary": []} for uid in (3, 4, 5)}
+        second = policy.decide(observation(own + [far], 30), queues)
+        attacks = [action for action in second.actions if action.arguments.get("kind") == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(action.arguments.get("target") == 20 for action in attacks))
+
+    def test_radar_contact_jitter_keeps_committed_point(self):
+        policy = self.policy()
+        own = self.army()
+        first = policy.decide(observation(own, 0, radar=[{"x": 1500, "z": 1500}]), {})
+        attacks = [action for action in first.actions if action.arguments.get("kind") == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(action.arguments.get("point") == [1500, 1500] for action in attacks))
+        queues = {uid: {"primary": [self.attack_ground((1500, 1500))], "secondary": []} for uid in (3, 4, 5)}
+        second = policy.decide(observation(own, 30, radar=[{"x": 1510, "z": 1505}]), queues)
+        self.assertFalse([action for action in second.actions if action.arguments.get("kind") == "attack"])
+
+    def test_radar_contact_moving_beyond_hold_switches_point(self):
+        policy = self.policy()
+        own = self.army()
+        policy.decide(observation(own, 0, radar=[{"x": 1500, "z": 1500}]), {})
+        queues = {uid: {"primary": [self.attack_ground((1500, 1500))], "secondary": []} for uid in (3, 4, 5)}
+        second = policy.decide(observation(own, 30, radar=[{"x": 1800, "z": 1800}]), queues)
+        attacks = [action for action in second.actions if action.arguments.get("kind") == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(action.arguments.get("point") == [1800, 1800] for action in attacks))
+
+    def test_committed_state_clears_when_no_combat(self):
+        policy = self.policy()
+        own = self.army()
+        near = unit(21, "CORAK", (1400, 1400), owner=1)
+        policy.decide(observation(own + [near], 0), {})
+        policy.decide(observation(own, 30), {})
+        far = unit(20, "CORAK", (1200, 1200), owner=1)
+        third = policy.decide(observation(own + [far, near], 60), {})
+        attacks = [action for action in third.actions if action.arguments.get("kind") == "attack"]
+        self.assertTrue(attacks)
+        self.assertTrue(all(action.arguments.get("target") == 20 for action in attacks))
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)
