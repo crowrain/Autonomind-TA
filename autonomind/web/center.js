@@ -333,7 +333,7 @@ function render(result) {
     const result = run.terminal === 'run_failed' ? `Ошибка: ${run.failure || 'сценарий остановлен'}`
       : survival ? `${survival.commander_alive ? 'командир жив' : 'командир потерян'}${survival.time_limit_reached ? ' · лимит времени достигнут' : ''}`
       : data && data.game_over ? `игра завершена${data.outcome ? ` · ${outcomes[data.outcome] || data.outcome}` : ' · исход не получен'}` : 'бой выполняется';
-    text('battle-status', `${style}: ${result}`);
+    text('battle-status', `${run.parameters.until_game_over ? 'Режим «до победы». ' : ''}${style}: ${result}`);
   }
   const matchLabel = running && controlState && controlState.phase === 'paused' ? 'На паузе' : (states[result.state] || result.state || '—');
   text('match-state', selectedRun && selectedRun !== activeId ? 'Архив' : matchLabel);
@@ -434,8 +434,9 @@ el('scenario-select').addEventListener('change', () => {
   const smooth = battle && el('live-enabled').checked && el('smooth-enabled').checked;
   el('sample-ticks').value = smooth ? 30 : battle || survival ? 120 : 30;
   el('pace-ms').value = smooth ? '0' : battle || survival ? '250' : '1500';
-  el('until-game-over-row').hidden = !battle;
-  if (!battle) el('until-game-over').checked = false;
+  const untilVictory = battle || survival;
+  el('until-game-over-row').hidden = !untilVictory;
+  if (!untilVictory) el('until-game-over').checked = false;
   battleHorizonInputs();
 });
 el('until-game-over').addEventListener('change', battleHorizonInputs);
@@ -487,7 +488,7 @@ el('run-form').addEventListener('submit', async event => {
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value), live_view: el('live-enabled').checked};
     pending.map_name = el('map-name').value;
-    pending.until_game_over = el('until-game-over').checked && ['first-battle', 'llm-air-battle'].includes(pending.scenario);
+    pending.until_game_over = el('until-game-over').checked && (['first-battle', 'llm-air-battle'].includes(pending.scenario) || pending.scenario.includes('survival-'));
     pending.smooth_playback = pending.live_view && ['first-battle', 'llm-air-battle'].includes(pending.scenario) && el('smooth-enabled').checked;
     sessionStorage.setItem('autonomind-pending', JSON.stringify(pending));
   }

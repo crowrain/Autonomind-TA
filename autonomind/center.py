@@ -57,8 +57,8 @@ def run_parameters(data: Any) -> dict[str, Any]:
     until_game_over = data.get("until_game_over", False)
     if type(until_game_over) is not bool:
         raise CenterError("until_game_over must be a boolean")
-    if until_game_over and data["scenario"] not in ("first-battle", "llm-air-battle"):
-        raise CenterError("until_game_over is supported only for air battle scenarios")
+    if until_game_over and data["scenario"] not in ("first-battle", "llm-air-battle", "survival-defense", "survival-offense", "llm-survival-defense", "llm-survival-offense"):
+        raise CenterError("until_game_over is supported only for air battle and survival scenarios")
     knowledge_mode = data.get("knowledge_mode", "on")
     if knowledge_mode not in ("on", "off"):
         raise CenterError("knowledge_mode must be 'on' or 'off'")
@@ -251,7 +251,7 @@ class Center:
                 command.extend(("--knowledge-mode", params["knowledge_mode"]))
             if params['smooth_playback']:
                 command.append('--smooth-playback')
-            if params["scenario"] in ("first-battle", "llm-air-battle") and params["until_game_over"]:
+            if params["until_game_over"]:
                 command.append("--until-game-over")
             if params["scenario"] in ("survival-defense", "survival-offense", "llm-survival-defense", "llm-survival-offense"):
                 command.extend(("--survival", params["scenario"].rsplit("-", 1)[1]))
