@@ -207,6 +207,16 @@ class FirstBattleTests(unittest.TestCase):
             verify_catalog(commander, {"types": []})
 
 
+    def test_opening_sites_avoid_deposits(self):
+        info = {'cell': 16, 'metal': [
+            {'x': 0, 'z': 0, 'amount': 20}, {'x': 1, 'z': 0, 'amount': 20},
+            {'x': 28, 'z': 109, 'amount': 222}]}
+        self.policy = FirstBattlePolicy(self.commander, 8192, 8704, metal_map=info)
+        # first solar offset (150, 0) from origin (304, 1744) lands on plot (28, 109)
+        phase, action, note = self.decide(0)
+        self.assertEqual(action["point"], [154, 1744])
+
+
 class TerminalResultTests(unittest.IsolatedAsyncioTestCase):
     async def test_result_uses_only_explicit_local_outcome(self):
         class Client:

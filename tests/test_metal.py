@@ -3,7 +3,8 @@
 import unittest
 
 from autonomind.mcp import MCPToolError
-from autonomind.metal import PLOT_PIXELS, extractor_point, metal_grid
+from autonomind.metal import (PLOT_PIXELS, deposit_cells, extractor_point,
+                              metal_grid, over_deposit)
 
 
 def plot_grid(amounts: dict[tuple[int, int], int]) -> dict:
@@ -85,3 +86,27 @@ class MetalGridTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class DepositAvoidanceTests(unittest.TestCase):
+    def test_deposit_cells_keep_only_rich_plots(self):
+        info = plot_grid({(0, 0): 20, (1, 0): 20, (2, 0): 20,
+                          (58, 207): 222, (59, 207): 222})
+        self.assertEqual(deposit_cells(info), {(58, 207): 222, (59, 207): 222})
+
+    def test_uniform_iron_map_has_no_deposits(self):
+        info = plot_grid({(0, 0): 200, (1, 1): 200, (2, 2): 200})
+        self.assertIsNone(deposit_cells(info))
+
+    def test_metal_free_or_missing_map_has_no_deposits(self):
+        self.assertIsNone(deposit_cells(plot_grid({})))
+        self.assertIsNone(deposit_cells(None))
+        self.assertIsNone(deposit_cells({"cell": 16, "metal": []}))
+
+    def test_over_deposit_covers_block_around_point(self):
+        deposits = {(58, 207): 222}
+        self.assertTrue(over_deposit(deposits, PLOT_PIXELS, [928, 3312]))
+        self.assertTrue(over_deposit(deposits, PLOT_PIXELS, [912, 3312]))
+        self.assertFalse(over_deposit(deposits, PLOT_PIXELS, [880, 3312]))
+        self.assertFalse(over_deposit(deposits, PLOT_PIXELS, [0, 0]))
+        self.assertFalse(over_deposit(None, PLOT_PIXELS, [928, 3312]))
+        self.assertFalse(over_deposit(deposits, 0, [928, 3312]))

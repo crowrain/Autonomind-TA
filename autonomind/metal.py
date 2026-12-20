@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import statistics
-from typing import Any
+from typing import Any, Sequence
 
 from .mcp import MCPToolError
 
@@ -116,3 +116,42 @@ def metal_sites(map_info: dict[str, Any] | None, origin: tuple[int, int],
             if len(selected) >= limit:
                 break
     return selected
+
+
+def deposit_cells(map_info: dict[str, Any] | None) -> dict[tuple[int, int], int] | None:
+    """Plot positions of deposit metal: cells clearly richer than the map background.
+
+    Returns None when the map holds no distinct deposits — uniformly
+    iron-bearing (every plot at the same level) or metal-free — because there
+    non-extractor building has no metal ground to avoid and placement checks
+    are skipped entirely.
+    """
+    if not isinstance(map_info, dict):
+        return None
+    cell, spots = map_info.get("cell"), map_info.get("metal")
+    if type(cell) is not int or cell <= 0 or not isinstance(spots, list):
+        return None
+    valid = [s for s in spots if isinstance(s, dict) and type(s.get("x")) is int
+             and type(s.get("z")) is int and type(s.get("amount")) is int and s["amount"] > 0]
+    if not valid:
+        return None
+    background = statistics.median(s["amount"] for s in valid)
+    rich = {(s["x"], s["z"]): s["amount"] for s in valid if s["amount"] > 2 * background}
+    return rich or None
+
+
+def over_deposit(deposits: dict[tuple[int, int], int] | None, cell: int,
+                 point: Sequence[int], footprint: int = 3) -> bool:
+    """True when the footprint block centred on `point` covers deposit plots.
+
+    The game snaps a footprint to the plot grid around the ordered point, so
+    the block is footprint-by-footprint centred on the point's cell. Coarse
+    grids make the check coarser, but it still keeps building footprints off
+    rich clusters; a missing deposit map (None) never blocks a point.
+    """
+    if not deposits or type(cell) is not int or cell <= 0:
+        return False
+    half = max(1, footprint // 2)
+    px, pz = point[0] // cell, point[1] // cell
+    return any((px + dx, pz + dz) in deposits
+               for dz in range(-half, half + 1) for dx in range(-half, half + 1))
