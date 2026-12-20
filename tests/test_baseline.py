@@ -282,6 +282,123 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(task.last_error, "no_available_site")
 
 
+class ReactiveEconomyTests(unittest.TestCase):
+    def policy(self, config=None):
+        return BaselinePolicy(catalog(), map_info(), config)
+
+    def economy_observation(self, units, energy, metal, tick=100):
+        observed = observation(units, tick)
+        observed["economy"] = {"energy": energy, "metal": metal}
+        return observed
+
+    def stocked(self):
+        # The whole build sequence completed: three extractors, three collectors, one lab.
+        return [unit(1, "ARMCOM", (100, 100)),
+                unit(2, "ARMMEX", (1500, 1500)), unit(3, "ARMMEX", (1500, 1600)),
+                unit(4, "ARMMEX", (1600, 1500)),
+                unit(5, "ARMSOLAR", (1700, 1500)), unit(6, "ARMSOLAR", (1700, 1600)),
+                unit(7, "ARMSOLAR", (1800, 1500)), unit(8, "ARMLAB", (1500, 1700))]
+
+    def test_energy_crisis_adds_emergency_solar(self):
+        policy = self.policy()
+        observed = self.economy_observation(
+            self.stocked(),
+            {"amount": 90, "storage": 1000, "income": 60, "expense": 95},
+            {"amount": 500, "storage": 1000, "income": 5, "expense": 2})
+        decision = policy.decide(observed, {})
+        solar = [action for action in decision.actions if action.arguments.get("type") == "ARMSOLAR"]
+        self.assertEqual(len(solar), 1)
+        self.assertEqual(policy.tasks[solar[0].task_id].role, "energy")
+
+    def test_healthy_economy_queues_no_extra_solar(self):
+        policy = self.policy()
+        observed = self.economy_observation(
+            self.stocked(),
+            {"amount": 900, "storage": 1000, "income": 100, "expense": 10},
+            {"amount": 900, "storage": 1000, "income": 5, "expense": 2})
+        decision = policy.decide(observed, {})
+        self.assertFalse([action for action in decision.actions
+                          if action.arguments.get("type") == "ARMSOLAR"])
+
+    def synth_policy(self):
+        data = catalog()
+        data["types"][0]["builds"].append("ARMMAKR")
+        return BaselinePolicy(data, map_info())
+
+    def occupied_metal(self):
+        return [unit(1, "ARMCOM", (100, 100)),
+                unit(2, "ARMMEX", (416, 416)), unit(3, "ARMMEX", (416, 800)),
+                unit(4, "ARMMEX", (800, 416))]
+
+    def test_synth_trades_slack_energy_for_metal_when_deposits_run_out(self):
+        policy = self.synth_policy()
+        observed = self.economy_observation(
+            self.occupied_metal(),
+            {"amount": 900, "storage": 1000, "income": 100, "expense": 20},
+            {"amount": 200, "storage": 1000, "income": 5, "expense": 3})
+        decision = policy.decide(observed, {})
+        synth = [task for task in decision.tasks if task["role"] == "synth"]
+        self.assertEqual(len(synth), 1)
+        self.assertEqual(synth[0]["type"], "ARMMAKR")
+        self.assertEqual(synth[0]["status"], "pending")
+
+    def test_no_synth_without_energy_slack(self):
+        policy = self.synth_policy()
+        observed = self.economy_observation(
+            self.occupied_metal(),
+            {"amount": 900, "storage": 1000, "income": 50, "expense": 20},
+            {"amount": 200, "storage": 1000, "income": 5, "expense": 3})
+        decision = policy.decide(observed, {})
+        self.assertFalse([task for task in decision.tasks if task["role"] == "synth"])
+
+    def test_synth_waits_while_a_metal_site_is_free(self):
+        policy = self.synth_policy()
+        own = [unit(1, "ARMCOM", (100, 100))]
+        observed = self.economy_observation(
+            own,
+            {"amount": 900, "storage": 1000, "income": 100, "expense": 20},
+            {"amount": 200, "storage": 1000, "income": 5, "expense": 3})
+        decision = policy.decide(observed, {})
+        self.assertFalse([task for task in decision.tasks if task["role"] == "synth"])
+
+    def test_visible_enemy_near_metal_site_is_skipped(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        enemy = unit(50, "CORMEX", (480, 416), owner=1)
+        decision = policy.decide(observation([commander, constructor, enemy]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [3])
+        self.assertEqual(metal.arguments["point"], [800, 416])
+
+    def test_fully_contested_metal_keeps_task_pending(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        enemies = [unit(50, "CORMEX", (480, 416), owner=1),
+                   unit(51, "CORMEX", (416, 872), owner=1),
+                   unit(52, "CORMEX", (872, 416), owner=1)]
+        decision = policy.decide(observation([commander] + enemies), {})
+        task = policy.tasks["build-001"]
+        self.assertEqual(task.status, "pending")
+        self.assertFalse([action for action in decision.actions
+                          if action.arguments.get("kind") == "build"])
+
+    def test_build_point_avoids_static_feature(self):
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}],
+                "features": [{"name": "Tree4", "x": 200, "z": 60, "footprint_x": 4, "footprint_z": 4}]}
+        policy = BaselinePolicy(catalog(), data, {"commander_build_range": 2048})
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy.decide(observation([commander]), {})
+        site = policy.metal[0]
+        queues = {1: {"primary": [build_order("ARMMEX", site)], "secondary": []}}
+        decision = policy.decide(observation([commander, unit(2, "ARMMEX", site)], 30), queues)
+        solar = next(action for action in decision.actions if action.arguments.get("type") == "ARMSOLAR")
+        # The tree occupies (200..264, 60..124); clearance 32 rejects the (250,100)
+        # offset, so the next free offset (350,300) is used.
+        self.assertEqual(solar.arguments["point"], [350, 300])
+
+
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)
