@@ -58,6 +58,29 @@ class CenterControlTests(unittest.TestCase):
             run_parameters({"request_id": str(uuid.uuid4()), "scenario": "unknown",
                             "seed": 4242, "ticks": 120, "chunks": 50})
 
+    def test_until_game_over_is_battle_only(self):
+        params = run_parameters({"request_id": str(uuid.uuid4()), "scenario": "first-battle",
+                                 "seed": 4242, "ticks": 480, "chunks": 100, "until_game_over": True})
+        self.assertTrue(params["until_game_over"])
+        params = run_parameters({"request_id": str(uuid.uuid4()), "scenario": "llm-air-battle",
+                                 "seed": 4242, "ticks": 480, "chunks": 100})
+        self.assertFalse(params["until_game_over"])
+        with self.assertRaises(CenterError):
+            run_parameters({"request_id": str(uuid.uuid4()), "scenario": "baseline",
+                            "seed": 4242, "ticks": 120, "chunks": 50, "until_game_over": True})
+        with self.assertRaises(CenterError):
+            run_parameters({"request_id": str(uuid.uuid4()), "scenario": "first-battle",
+                            "seed": 4242, "ticks": 480, "chunks": 100, "until_game_over": "yes"})
+
+    def test_until_game_over_skips_the_observation_step_budget(self):
+        params = run_parameters({"request_id": str(uuid.uuid4()), "scenario": "first-battle",
+                                 "seed": 4242, "ticks": 100_000, "chunks": 100,
+                                 "sample_ticks": 1, "until_game_over": True})
+        self.assertTrue(params["until_game_over"])
+        with self.assertRaises(CenterError):
+            run_parameters({"request_id": str(uuid.uuid4()), "scenario": "first-battle",
+                            "seed": 4242, "ticks": 100_000, "chunks": 100, "sample_ticks": 1})
+
     def test_control_is_idempotent_and_rejects_concurrent_requests(self):
         class Running:
             def poll(self):
