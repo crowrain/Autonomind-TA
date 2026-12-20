@@ -129,9 +129,12 @@ def plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any]
                    "risk boolean (true allows scouting and new attacks; false permits defense and economy). "
                    "Respect the scenario objective and supplied Core Prime mechanics, which are reference facts, not observations. "
                    "Never invent hidden enemies. Do not output orders or other fields. /no_think")
+    # Reasoning-tuned models may emit a thinking preamble despite /no_think; the
+    # budget must cover preamble plus JSON, since a truncated response (finish
+    # reason length) makes the server reject it as incomplete structured output.
     body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],
-            "temperature": 0, "max_tokens": 256, "response_format": {"type": "json_object"}}
+            "temperature": 0, "max_tokens": 1024, "response_format": {"type": "json_object"}}
     start = time.monotonic()
     result = request(profile, "/chat/completions", body)
     try:
@@ -257,9 +260,10 @@ def battle_plan(profile: dict[str, Any], state: dict[str, Any]) -> tuple[dict[st
                    "them from this match's observations and do not infer unavailable placement quality or progress. "
                    "An applied order is not necessarily complete. Never infer hidden enemy positions "
                    "or invent units/orders. /no_think")
+    # Same reasoning-preamble budget as plan(): truncation breaks structured output.
     body = {"model": profile["model"], "messages": [{"role": "system", "content": instruction},
             {"role": "user", "content": json.dumps(state, ensure_ascii=False, separators=(",", ":"))}],
-            "temperature": 0, "max_tokens": 128, "response_format": {"type": "json_object"}}
+            "temperature": 0, "max_tokens": 512, "response_format": {"type": "json_object"}}
     start = time.monotonic()
     result = request(profile, "/chat/completions", body)
     try:
