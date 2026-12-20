@@ -71,6 +71,14 @@ DEFAULT_CONFIG: dict[str, int] = {
     "commander_build_range": 1024,
     "base_defense_radius": 900,
     "scout_arrival_radius": 96,
+    "contested_radius": 192,
+    "feature_clearance": 32,
+    "energy_crisis_percent": 15,
+    "reactive_energy_cap": 2,
+    "synth_max": 1,
+    "synth_energy_net_min": 70,
+    "synth_metal_net_max": 3,
+    "synth_metal_fraction_max": 30,
 }
 
 
@@ -129,6 +137,9 @@ class BaselinePolicy:
         # offsets; enabled by survival defense, off for the plain baseline.
         self.terrain_defense = False
         self._terrain_sites: list[Point] | None = None
+        # Optional metal synthesizer (side+"MAKR"); None when the side cannot build one.
+        self.synth_type: str | None = None
+        self._feature_rects: list[tuple[int, int, int, int]] | None = None
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -148,6 +159,12 @@ class BaselinePolicy:
             "energy": self._required(builds, side + "SOLAR", "solar collector"),
             "factory": self._required(builds, side + "LAB", "ground factory"),
         }
+        # The synthesizer is optional: the reactive economy uses it only when
+        # the side can actually build one.
+        makr = side + "MAKR"
+        self.synth_type = makr if makr in builds else None
+        if self.synth_type is not None:
+            self.role_types["synth"] = self.synth_type
         factory_builds = self.types[self.role_types["factory"]]["builds"]
         self.builder_type = self._required(factory_builds, side + "CK", "construction unit")
         preferred = [side + "PW", side + "AK", side + "ROCK", side + "STORM",
@@ -225,6 +242,29 @@ class BaselinePolicy:
         return [unit for unit in own if str(unit.get("type", "")).upper() == unit_type
                 and unit.get("build") == 100]
 
+    def _on_feature(self, point: Point, clearance: int) -> bool:
+        """True when `point` falls inside a static feature footprint plus clearance.
+
+        OA refuses construction that overlaps trees or rocks, and the refusal
+        only shows up later as a stalled frame; map.info lists the features
+        from the first tick, so build points can avoid them upfront.
+        """
+        if self._feature_rects is None:
+            rects: list[tuple[int, int, int, int]] = []
+            for feature in self.metal_map.get("features") or []:
+                if (isinstance(feature, dict) and type(feature.get("x")) is int
+                        and type(feature.get("z")) is int
+                        and type(feature.get("footprint_x")) is int
+                        and type(feature.get("footprint_z")) is int):
+                    rects.append((feature["x"], feature["z"],
+                                  feature["x"] + feature["footprint_x"] * 16,
+                                  feature["z"] + feature["footprint_z"] * 16))
+            self._feature_rects = rects
+        x, z = point
+        return any(x >= x0 - clearance and x <= x1 + clearance
+                   and z >= z0 - clearance and z <= z1 + clearance
+                   for x0, z0, x1, z1 in self._feature_rects)
+
     def _ensure_tasks(self, tick: int, own: list[dict[str, Any]]) -> None:
         builders = [unit for unit in own if unit.get("build") == 100
                     and (str(unit.get("type", "")).upper() == self.commander_type
@@ -287,6 +327,8 @@ class BaselinePolicy:
             return False
         if over_deposit(self.deposits, self.metal_map.get("cell"), point):
             return False
+        if self._on_feature(point, self.config["feature_clearance"]):
+            return False
         if point in self.blocked_points:
             return False
         if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
@@ -296,7 +338,8 @@ class BaselinePolicy:
             return False
         return True
 
-    def _choose_point(self, task: BuildTask, builder: dict[str, Any], own: list[dict[str, Any]]) -> Point | None:
+    def _choose_point(self, task: BuildTask, builder: dict[str, Any], own: list[dict[str, Any]],
+                      enemies: list[dict[str, Any]] | None = None) -> Point | None:
         origin = self._position(builder)
         reserved = [item.point for item in self.tasks.values()
                     if item.task_id != task.task_id and item.point is not None
@@ -308,7 +351,7 @@ class BaselinePolicy:
             if (self.base is not None
                     and str(builder.get("type", "")).upper() == self.commander_type):
                 limit = self.config["commander_build_range"] ** 2
-            return self._metal_point(origin, task.unit_type, own, reserved, limit)
+            return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
@@ -327,13 +370,23 @@ class BaselinePolicy:
         return None
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
-                     reserved: list[Point], limit: int | None) -> Point | None:
-        """Nearest unclaimed metal site; `limit` caps its squared distance from base."""
+                     reserved: list[Point], limit: int | None,
+                     enemies: list[dict[str, Any]] | None = None) -> Point | None:
+        """Nearest unclaimed metal site; `limit` caps its squared distance from base.
+
+        Sites with a visible enemy within `contested_radius` are skipped: a
+        frame there stalls under fire, and the site rejoins the pool once the
+        threat leaves, so the task waits instead of burning attempts.
+        """
+        contested = self.config["contested_radius"] ** 2
         for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
             if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
                 continue
             if any(str(unit.get("type", "")).upper() == unit_type
                    and self._distance(self._position(unit), point) < 128 ** 2 for unit in own):
+                continue
+            if enemies and any(self._distance(self._position(enemy), point) <= contested
+                               for enemy in enemies):
                 continue
             if limit is not None and self.base is not None and self._distance(self.base, point) > limit:
                 continue
@@ -341,11 +394,76 @@ class BaselinePolicy:
         return None
 
     def _has_unclaimed_metal(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
-        """True when some metal site is still free for a constructor to claim."""
+        """True while some metal site is still unclaimed, free or contested.
+
+        Contested sites deliberately count: the task must stay queued until a
+        constructor can claim the site once the visible threat leaves.
+        """
         reserved = [item.point for item in self.tasks.values()
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
         return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, None) is not None
+
+    def _new_task(self, tick: int, role: str) -> BuildTask:
+        self.task_sequence += 1
+        task_id = f"build-{self.task_sequence:03d}"
+        task = BuildTask(task_id, role, self.role_types[role], tick, updated_tick=tick)
+        self.tasks[task_id] = task
+        return task
+
+    def _reactive_economy(self, tick: int, own: list[dict[str, Any]],
+                          observation: dict[str, Any], enemies: list[dict[str, Any]]) -> None:
+        """Queue the builds the fixed sequence never planned.
+
+        Energy is coupled to metal: an unpaid second stops extractors and
+        builders alike, so a draining reserve buys an emergency solar
+        collector even after the sequence is exhausted. Once every deposit is
+        claimed or contested, a metal synthesizer trades surplus energy for
+        metal while the metal flow is the bottleneck.
+        """
+        economy = observation.get("economy")
+        if not isinstance(economy, dict):
+            return
+        energy = economy.get("energy") if isinstance(economy.get("energy"), dict) else {}
+        metal = economy.get("metal") if isinstance(economy.get("metal"), dict) else {}
+        e_amount, e_storage = energy.get("amount"), energy.get("storage")
+        e_income, e_expense = energy.get("income"), energy.get("expense")
+        if not all(type(value) in (int, float) for value in (e_amount, e_storage, e_income, e_expense)):
+            return
+        if (e_storage > 0
+                and e_amount / e_storage * 100 <= self.config["energy_crisis_percent"]
+                and e_income - e_expense < 0):
+            active = sum(task.status in ("pending", "assigned") and task.role == "energy"
+                         for task in self.tasks.values())
+            completed = len(self._completed(own, self.role_types["energy"]))
+            failures = sum(task.status == "failed" and task.role == "energy"
+                           for task in self.tasks.values())
+            if (active == 0 and failures < 3
+                    and completed < self.config["energy_target"] + self.config["reactive_energy_cap"]):
+                self._new_task(tick, "energy")
+        if self.synth_type is None:
+            return
+        m_amount, m_storage = metal.get("amount"), metal.get("storage")
+        m_income, m_expense = metal.get("income"), metal.get("expense")
+        if not all(type(value) in (int, float) for value in (m_amount, m_storage, m_income, m_expense)):
+            return
+        reserved = [item.point for item in self.tasks.values()
+                    if item.status in ("pending", "assigned") and item.point is not None]
+        if self._metal_point(self.base or (0, 0), self.role_types["metal"], own, reserved,
+                             None, enemies) is not None:
+            return
+        metal_pressure = (m_income - m_expense <= self.config["synth_metal_net_max"]
+                          or (m_storage > 0
+                              and m_amount / m_storage * 100 <= self.config["synth_metal_fraction_max"]))
+        slack = e_income - e_expense >= self.config["synth_energy_net_min"]
+        active = sum(task.status in ("pending", "assigned") and task.role == "synth"
+                     for task in self.tasks.values())
+        completed = len(self._completed(own, self.synth_type))
+        failures = sum(task.status == "failed" and task.role == "synth"
+                       for task in self.tasks.values())
+        if (slack and metal_pressure and active == 0 and failures < 3
+                and completed < self.config["synth_max"]):
+            self._new_task(tick, "synth")
 
     def _issue_build(self, task: BuildTask, builder_id: int, tick: int) -> Action | None:
         if task.point is None:
@@ -529,6 +647,7 @@ class BaselinePolicy:
         notes: list[str] = []
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
+        self._reactive_economy(tick, own, observation, enemies)
         defense, used = self._defense(own, enemies, queues)
         actions = list(defense)
 
@@ -564,7 +683,7 @@ class BaselinePolicy:
                 for candidate in available:
                     point = task.point
                     if point is None:
-                        point = self._choose_point(task, candidate, own)
+                        point = self._choose_point(task, candidate, own, enemies)
                     elif (task.role == "metal" and self.base is not None
                             and str(candidate.get("type", "")).upper() == self.commander_type
                             and self._distance(self.base, point) > self.config["commander_build_range"] ** 2):
