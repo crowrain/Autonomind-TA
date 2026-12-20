@@ -73,6 +73,8 @@ DEFAULT_CONFIG: dict[str, int] = {
     "base_defense_radius": 900,
     "scout_arrival_radius": 96,
     "sweep_idle_ticks": 4800,
+    "sweep_blind_ticks": 19200,
+    "sweep_stall_ticks": 38400,
     "sweep_radius": 256,
     "contested_radius": 192,
     "feature_clearance": 32,
@@ -148,6 +150,7 @@ class BaselinePolicy:
         # waiting at home forever.
         self._last_enemy_seen: tuple[int, Point] | None = None
         self._sweep_target: Point | None = None
+        self._sweep_target_since: int | None = None
         self._sweep_visited: list[Point] = []
         # Defense placement may prefer map corridors (chokepoints) over fixed
         # offsets; enabled by survival defense, off for the plain baseline.
@@ -607,28 +610,45 @@ class BaselinePolicy:
         """Advance the army toward the last known enemy position, then toward
         distant metal spots, while the enemy stays silent. A turtling enemy
         otherwise stalls the match forever: no visible target, no radar
-        contact, and the army waits at home. One batched move order per 64
+        contact, and the army waits at home.
+
+        A map where the enemy never comes into view gets a blind sweep toward
+        the farthest unvisited spot after `sweep_blind_ticks` ticks; a target
+        unvisited for `sweep_stall_ticks` is abandoned so an army stuck on
+        terrain does not chase it forever. One batched move order per 64
         units keeps the step budget free for everything else.
         """
-        if self._last_enemy_seen is None or self.base is None:
+        if self.base is None:
             return []
-        seen_tick, seen_point = self._last_enemy_seen
-        if self.last_tick - seen_tick < self.config["sweep_idle_ticks"]:
+        seen = self._last_enemy_seen
+        seen_tick = seen[0] if seen is not None else 0
+        seen_point = seen[1] if seen is not None else None
+        idle_ticks = self.config["sweep_idle_ticks"] if seen is not None else self.config["sweep_blind_ticks"]
+        if self.last_tick - seen_tick < idle_ticks:
             return []
         target = self._sweep_target
         if target is None:
-            if seen_point not in self._sweep_visited:
+            if seen_point is not None and seen_point not in self._sweep_visited:
                 target = seen_point
             else:
                 candidates = [point for point in sorted(self.metal, key=lambda p: (-self._distance(self.base, p), p))
                               if point not in self._sweep_visited]
-                target = candidates[0] if candidates else seen_point
+                target = candidates[0] if candidates else None
+            if target is None:
+                return []
             self._sweep_target = target
+            self._sweep_target_since = self.last_tick
+        elif self.last_tick - (self._sweep_target_since or self.last_tick) >= self.config["sweep_stall_ticks"]:
+            self._sweep_visited.append(target)
+            self._sweep_target = None
+            self._sweep_target_since = None
+            return []
         radius = self.config["sweep_radius"] ** 2
         positions = [self._position(unit) for unit in remaining]
         if all(self._distance(pos, target) <= radius for pos in positions):
             self._sweep_visited.append(target)
             self._sweep_target = None
+            self._sweep_target_since = None
             return []
         moving = [unit["id"] for unit in remaining if self._distance(self._position(unit), target) > radius]
         actions: list[Action] = []

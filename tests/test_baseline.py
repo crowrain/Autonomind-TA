@@ -663,6 +663,39 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(self.sweep_moves(decision))
         self.assertTrue([action for action in decision.actions if action.arguments.get("kind") == "attack"])
 
+    def test_blind_sweep_without_sighting(self):
+        policy = self.policy()
+        own = self.army()
+        # No enemy was ever sighted: after sweep_blind_ticks the army advances
+        # toward the farthest unvisited metal spot instead of waiting forever.
+        early = policy.decide(observation(own, 14400), {})
+        self.assertFalse(self.sweep_moves(early))
+        decision = policy.decide(observation(own, 19200), {})
+        moves = self.sweep_moves(decision)
+        self.assertTrue(moves)
+        # map_info spots: (416,416), (416,800), (800,416); the farthest from
+        # (100,100) are (416,800)/(800,416) — the deterministic tie-break
+        # picks (416,800).
+        self.assertIn(moves[0].arguments["point"], [[416, 800], [800, 416]])
+
+    def test_stall_guard_abandons_unreachable_target(self):
+        policy = self.policy()
+        own = self.army()
+        enemy = unit(50, "CORAK", (1400, 1400), owner=1)
+        policy.decide(observation(own + [enemy], 0), {})
+        first = policy.decide(observation(own, 4800), {})
+        moves = self.sweep_moves(first)
+        self.assertTrue(moves)
+        self.assertEqual(moves[0].arguments["point"], [1400, 1400])
+        # The army never arrives (static positions): after sweep_stall_ticks
+        # the target is abandoned and the next one chosen.
+        stalled = policy.decide(observation(own, 43200), {})
+        self.assertFalse(self.sweep_moves(stalled))
+        after = policy.decide(observation(own, 43680), {})
+        moves = self.sweep_moves(after)
+        self.assertTrue(moves)
+        self.assertIn(moves[0].arguments["point"], [[416, 800], [800, 416]])
+
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_clock_may_stop_early_at_game_over(self):
