@@ -46,6 +46,21 @@ def water_map_info():
             "metal": [{"x": 6, "z": 6, "amount": 400}]}
 
 
+def aa_catalog():
+    """Catalog with an anti-air kbot and enemy air units for AA tests."""
+    return {"types": [
+        {"type": "ARMCOM", "builds": ["ARMMEX", "ARMSOLAR", "ARMLAB"], "weapons": ["DGUN"], "speed": 1},
+        {"type": "ARMMEX", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMSOLAR", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMLAB", "builds": ["ARMCK", "ARMPW", "ARMJETH"], "weapons": [], "speed": 0},
+        {"type": "ARMCK", "builds": ["ARMMEX", "ARMSOLAR"], "weapons": [], "speed": 1},
+        {"type": "ARMPW", "builds": [], "weapons": ["GUN"], "speed": 2},
+        {"type": "ARMJETH", "name": "Anti-Air Kbot", "builds": [], "weapons": ["MISSILE"], "speed": 1},
+        {"type": "CORVENG", "name": "Fighter", "builds": [], "weapons": ["MISSILE"], "speed": 10},
+        {"type": "CORSHAD", "name": "Bomber", "builds": [], "weapons": ["BOMB"], "speed": 8},
+    ]}
+
+
 def observation(units, tick=0, radar=None):
     return {"tick": tick, "player": 0, "units": units,
             "game": {"in_match": True, "game_over": False, "outcome": None},
@@ -790,6 +805,53 @@ class FactoryExitGuardTests(unittest.TestCase):
         actions = []
         policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
         self.assertEqual(actions, [])
+
+
+class AntiAirReadinessTests(unittest.TestCase):
+    def policy(self):
+        return BaselinePolicy(aa_catalog(), map_info())
+
+    def factory_setup(self):
+        return [unit(1, "ARMCOM", (100, 100)), unit(4, "ARMLAB", (300, 300)),
+                unit(6, "ARMCK", (320, 320))]
+
+    def produced_types(self, decision):
+        return [action.arguments.get("type") for action in decision.actions
+                if action.arguments.get("kind") == "factory"]
+
+    def test_aa_and_air_threat_types_detected(self):
+        policy = self.policy()
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertEqual(policy.aa_types, ["ARMJETH"])
+        self.assertEqual(policy.air_threat_types, {"CORVENG", "CORSHAD"})
+
+    def test_catalog_without_names_is_a_noop(self):
+        policy = BaselinePolicy(catalog(), map_info())
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertEqual(policy.aa_types, [])
+        self.assertEqual(policy.air_threat_types, set())
+
+    def test_air_threat_prioritizes_aa_production(self):
+        policy = self.policy()
+        fighter = unit(50, "CORVENG", (1000, 1000), owner=1)
+        decision = policy.decide(observation(self.factory_setup() + [fighter], 0), {})
+        self.assertEqual(self.produced_types(decision), ["ARMJETH"])
+
+    def test_no_air_threat_normal_rotation(self):
+        policy = self.policy()
+        decision = policy.decide(observation(self.factory_setup(), 0), {})
+        # Without an air threat the normal rotation produces the first
+        # combat type (ARMPW), not the anti-air kbot.
+        self.assertEqual(self.produced_types(decision), ["ARMPW"])
+
+    def test_air_threat_memory_expires(self):
+        policy = self.policy()
+        fighter = unit(50, "CORVENG", (1000, 1000), owner=1)
+        policy.decide(observation(self.factory_setup() + [fighter], 0), {})
+        self.assertTrue(policy._air_threat_active())
+        policy.decide(observation(self.factory_setup(),
+                                  policy.config["air_threat_memory_ticks"] + 1), {})
+        self.assertFalse(policy._air_threat_active())
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):

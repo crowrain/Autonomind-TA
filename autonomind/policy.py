@@ -67,6 +67,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "factory_water_margin": 128,
     "factory_clear_radius": 128,
     "factory_stall_ticks": 9600,
+    "air_threat_memory_ticks": 9600,
     "attack_group": 3,
     "attack_point_hold": 128,
     "build_stall_ticks": 600,
@@ -136,6 +137,11 @@ class BaselinePolicy:
         self.builder_type: str | None = None
         self.role_types: dict[str, str] = {}
         self.combat_types: list[str] = []
+        # Anti-air readiness (catalog-driven): the factory's own anti-air
+        # units and the enemy air units that raid the base.
+        self.aa_types: list[str] = []
+        self.air_threat_types: set[str] = set()
+        self._last_air_threat: int | None = None
         self.build_sequence: list[str] = []
         self.sequence_index = 0
         self.task_sequence = 0
@@ -208,6 +214,19 @@ class BaselinePolicy:
         self.combat_types.extend(sorted(name for name in candidates if name not in self.combat_types))
         if not self.combat_types:
             raise BaselineError("The ground factory has no mobile combat unit")
+        # Anti-air readiness, driven by the catalog: the factory's own
+        # anti-air units (named "Anti-Air", e.g. ARMJETH "Anti-Air Kbot")
+        # and the enemy air units that raid the base (Fighters, Bombers,
+        # Gunships). Names come from the installed game data, so this
+        # follows whatever the catalog provides.
+        self.aa_types = [name for name in self.combat_types
+                         if "anti-air" in (str(self.types[name].get("name", "")) + " "
+                                           + str(self.types[name].get("description", ""))).lower()
+                         and self.types[name].get("speed", 0) > 0]
+        self.air_threat_types = {name for name, record in self.types.items()
+                                 if any(word in (str(record.get("name", "")) + " "
+                                                 + str(record.get("description", ""))).lower()
+                                        for word in ("fighter", "bomber", "gunship"))}
         x, _, z = commander["position"]
         self.base = (x, z)
         self.metal = [tuple(extractor_point(self.metal_map, site)) for site in
@@ -765,6 +784,12 @@ class BaselinePolicy:
                                       f"army sweeps toward {target} after enemy silence"))
         return actions
 
+    def _air_threat_active(self) -> bool:
+        """True while an enemy air unit was seen recently: the factory should
+        pour out its anti-air units instead of the normal rotation."""
+        return (self._last_air_threat is not None
+                and self.last_tick - self._last_air_threat < self.config["air_threat_memory_ticks"])
+
     def _factory_orders(self, own: list[dict[str, Any]], queues: dict[int, dict[str, Any]]) -> list[Action]:
         actions: list[Action] = []
         if not self.builder_type:
@@ -786,6 +811,10 @@ class BaselinePolicy:
             else:
                 start = self.production_sequence % len(self.combat_types)
                 choices = self.combat_types[start:] + self.combat_types[:start]
+                if self._air_threat_active():
+                    anti_air = [name for name in choices if name in self.aa_types]
+                    if anti_air:
+                        choices = anti_air + [name for name in choices if name not in self.aa_types]
             product = next((name for name in choices if (factory_id, name) not in self.rejected_production), None)
             if product is None:
                 continue
@@ -957,6 +986,8 @@ class BaselinePolicy:
         if enemies and self.base is not None:
             seen = min(enemies, key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
             self._last_enemy_seen = (tick, self._position(seen))
+        if enemies and any(str(unit.get("type", "")).upper() in self.air_threat_types for unit in enemies):
+            self._last_air_threat = tick
         notes: list[str] = []
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
