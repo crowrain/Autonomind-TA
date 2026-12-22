@@ -23,9 +23,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from .control import read_control, write_atomic
 from .maps import installed_maps
-from .mcp import MCPError
+from .mcp import MCPError, OAClient
 from .llm import DEFAULT_PROFILE, models as llm_models, plan as llm_plan, validate_profile
 from .live import LiveDisplay, LiveError
+from .terrain import terrain_from_map
+from .__main__ import start_skirmish
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -184,6 +186,9 @@ class Center:
         self.live_display: LiveDisplay | None = None
         self.maps_lock = threading.Lock()
         self.maps_cache: list[str] | None = None
+        self.terrain_cache: dict[str, dict[str, Any]] = {}
+        self.terrain_lock = threading.Lock()
+        self.oa_reserved = False
 
     def maps(self, refresh: bool = False) -> dict[str, Any]:
         with self.maps_lock:
@@ -193,6 +198,42 @@ class Center:
                 except MCPError as error:
                     raise CenterError(f"Cannot load maps: {error}") from error
             return {"maps": list(self.maps_cache)}
+
+    def map_terrain(self, name: Any) -> dict[str, Any]:
+        """Terrain preview for one map, loaded on demand and cached by name.
+
+        OA only exposes a map's elevation through map.info, which needs a
+        running match, so this briefly starts a skirmish on the map to read it.
+        Guarded so it never overlaps a match or another preview, and the shared
+        center lock is not held across the slow OA round-trip.
+        """
+        if not isinstance(name, str) or not name.strip() or len(name) > 120:
+            raise CenterError("Invalid map name")
+        name = name.strip()
+        with self.terrain_lock:
+            cached = self.terrain_cache.get(name)
+            if cached is not None:
+                return dict(cached)
+            with self.lock:
+                if self.process is not None and self.process.poll() is None:
+                    raise CenterError("A match is running; terrain preview unavailable")
+                if self.oa_reserved:
+                    raise CenterError("Terrain preview is already loading")
+                self.oa_reserved = True
+            try:
+                terrain = asyncio.run(self._fetch_map_terrain(name))
+            except MCPError as error:
+                raise CenterError(f"Cannot read map terrain: {error}") from error
+            finally:
+                with self.lock:
+                    self.oa_reserved = False
+            self.terrain_cache[name] = terrain
+            return dict(terrain)
+
+    async def _fetch_map_terrain(self, name: str) -> dict[str, Any]:
+        async with OAClient(self.executable, self.game_dir, 4242) as client:
+            await start_skirmish(client, name, select_map=True)
+            return terrain_from_map(await client.tool("map.info", {"cell": 64}))
 
     def llm_profile(self) -> dict[str, Any]:
         path = self.runs_dir / "llm-profile.json"
@@ -221,6 +262,8 @@ class Center:
                 return {"accepted": True, "duplicate": True, "request_id": params["request_id"]}
             if self.process is not None and self.process.poll() is None:
                 raise CenterError("A match is already running")
+            if self.oa_reserved:
+                raise CenterError("A terrain preview is loading; try again shortly")
             if not self.executable.is_file() or not os.access(self.executable, os.X_OK):
                 raise CenterError("OA executable is missing or not executable")
             if not (self.game_dir / "totala1.hpi").is_file():
@@ -527,6 +570,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.center.status()
             elif self.path in ("/api/v1/maps", "/api/v1/maps?refresh=1"):
                 result = self.server.center.maps(refresh=parsed.query == "refresh=1")
+            elif parsed.path == "/api/v1/maps/terrain":
+                query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                if set(query) != {"name"} or len(query.get("name", [])) != 1:
+                    raise CenterError("Expected a map name")
+                result = self.server.center.map_terrain(query["name"][0])
             elif self.path == "/api/v1/runs":
                 result = {"runs": self.server.center.list_runs()}
             elif self.path == "/api/v1/llm/profile":
