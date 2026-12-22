@@ -212,6 +212,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                         plan_valid_until = -1
                         journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback", "error": "plan_expired"})
                     queues = await own_queues(client, observation)
+                    journal.append("queues_debug", {"tick": observation["tick"], "queues": queues})
                     decision = policy.decide(observation, queues)
                     journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
                                                 "tasks": decision.tasks})
