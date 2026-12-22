@@ -40,6 +40,10 @@ class SurvivalPolicy(BaselinePolicy):
         desired = (["metal", "energy", "defense", "factory", "metal", "energy", "defense", "energy"]
                    if self.style == "defense" else
                    ["metal", "energy", "factory", "metal", "energy", "metal", "energy"])
+        if self.naval_enabled:
+            # Water maps: the coastal shipyard follows the ground factory so the
+            # naval fleet is fielded alongside the army (the Dire Straits lesson).
+            desired.insert(desired.index("factory") + 1, "shipyard")
         while sum(t.status in ("pending", "assigned") for t in self.tasks.values()) < capacity:
             role = None
             seen: dict[str, int] = {}

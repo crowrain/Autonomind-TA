@@ -11,6 +11,7 @@ from autonomind.battle import UNTIL_GAME_OVER_TICKS
 from autonomind.journal import Journal
 from autonomind.mcp import MCPError, MCPToolError
 from autonomind.policy import BaselineError, BaselinePolicy
+from autonomind.survival import SurvivalPolicy
 
 
 def unit(unit_id, unit_type, position, owner=0, build=100):
@@ -902,6 +903,16 @@ class NavalReadinessTests(unittest.TestCase):
         # water_map_info has water only at cells x >= 20 (px >= 1280).
         self.assertGreaterEqual(point[0], 1280)
 
+    def test_shipyard_point_reaches_coast_beyond_point_radius(self):
+        # Dire Straits spawns its coast ~645px from the base, past the generic
+        # point_search_radius, so the shipyard search must reach further.
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (300, 100))
+        policy._ensure_roles([commander])
+        point = policy._shipyard_point([commander], [])
+        self.assertIsNotNone(point)
+        self.assertGreaterEqual(point[0], 1280)
+
     def test_shipyard_produces_warships(self):
         policy = self.policy()
         shipyard = unit(2, "ARMSY", (1312, 96))
@@ -932,6 +943,18 @@ class NavalReadinessTests(unittest.TestCase):
                   and action.arguments.get("units") == [2]]
         self.assertEqual(len(attack), 1)
         self.assertEqual(attack[0].arguments["target"], 3)
+
+    def test_survival_policy_queues_shipyard_on_water_map(self):
+        # The survival executor keeps its own build plan, so the naval shipyard
+        # must be added there too or it is never queued (the Dire Straits bug).
+        policy = SurvivalPolicy(naval_catalog(), water_map_info(), "offense")
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        self.assertTrue(policy.naval_enabled)
+        own = [commander, unit(2, "ARMMEX", (900, 900)), unit(3, "ARMSOLAR", (950, 900)),
+               unit(4, "ARMLAB", (1000, 950))]
+        policy._ensure_tasks(10, own)
+        self.assertIn("shipyard", [task.role for task in policy.tasks.values()])
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):

@@ -557,7 +557,9 @@ class BaselinePolicy:
         water = self._water_cells()
         if type(cell) is not int or cell <= 0 or not water:
             return None
-        radius = self.config["point_search_radius"]
+        # The coast can lie just past the generic point radius (Dire Straits
+        # spawns ~645px from water), so bound the search by the builder's reach.
+        radius = self.config["commander_build_range"]
         best: tuple[int, int, Point] | None = None
         for cx, cz in water:
             point = (cx * cell + cell // 2, cz * cell + cell // 2)
