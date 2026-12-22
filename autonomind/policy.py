@@ -92,7 +92,12 @@ DEFAULT_CONFIG: dict[str, int] = {
     "point_search_radius": 640,
     "naval_water_ratio": 15,
     "naval_max_ships": 4,
-    "shipyard_water_clearance": 32,
+    # Water block radius (px) around a shipyard site; must cover the 8x8
+    # (128px) yard footprint so the whole base sits in water.
+    "shipyard_water_clearance": 64,
+    # ARMSY MinWaterDepth: OA building_site refuses a yard whose footprint is
+    # not this deep, so shipyard siting targets water at least this deep.
+    "shipyard_min_water_depth": 30,
 }
 
 
@@ -174,6 +179,7 @@ class BaselinePolicy:
         # spawn exit, and production-drought detection (a blocked exit
         # head-blocks the whole factory queue).
         self._water_cache: set[tuple[int, int]] | None = None
+        self._deep_water_cache: set[tuple[int, int]] | None = None
         self._prev_combat_count: int | None = None
         self._combat_output_tick: int = 0
         self._factory_stall_notified = False
@@ -382,6 +388,30 @@ class BaselinePolicy:
             self._water_cache = cells
         return self._water_cache
 
+    def _deep_water_cells(self) -> set[tuple[int, int]]:
+        """Water cells deep enough to site a shipyard on.
+
+        OA's Match::building_site rejects a yard whose footprint is not
+        submerged past the yard's MinWaterDepth, so shallow coastal water is
+        refused too. Shipyard placement therefore needs water at least
+        ``shipyard_min_water_depth`` below sea level, not merely any water.
+        """
+        if self._deep_water_cache is None:
+            cells: set[tuple[int, int]] = set()
+            info = self.metal_map
+            heights = info.get("heights")
+            nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+            min_depth = self.config["shipyard_min_water_depth"]
+            if (isinstance(heights, list) and type(nx) is int and type(nz) is int
+                    and type(sea) is int and type(cell) is int and len(heights) == nx * nz):
+                threshold = sea - min_depth
+                for cz in range(nz):
+                    for cx in range(nx):
+                        if heights[cz * nx + cx] <= threshold:
+                            cells.add((cx, cz))
+            self._deep_water_cache = cells
+        return self._deep_water_cache
+
     def _near_water(self, point: Point, margin: int) -> bool:
         """True when a water cell centre lies within `margin` pixels of `point`."""
         cell = self.metal_map.get("cell")
@@ -546,17 +576,19 @@ class BaselinePolicy:
         return None
 
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point]) -> Point | None:
-        """An open-water cell near the base for the shipyard.
+        """A deep-water cell near the base for the shipyard.
 
         Ships need water, so the shipyard is sited ON the water. OA validates
         the whole footprint (Match::building_site): every footprint plot must
-        lie in water, so a cell whose footprint would clip the shore is
-        refused. Require a block of open water around the site, nearest first.
+        lie in water deep enough for the yard (MinWaterDepth), so shallow
+        coastal water and shore-clipping footprints are both refused. Require a
+        block of deep water around the site wide enough for the 8x8 footprint,
+        nearest first.
         """
         if self.base is None:
             return None
         cell = self.metal_map.get("cell")
-        water = self._water_cells()
+        water = self._deep_water_cells()
         if type(cell) is not int or cell <= 0 or not water:
             return None
         # The coast can lie just past the generic point radius (Dire Straits
