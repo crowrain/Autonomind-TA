@@ -9,6 +9,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+# OA's MCP responses are single-line JSON; large or feature-heavy maps can
+# produce lines bigger than the old 8 MiB subprocess stream limit.
+_MCP_STREAM_LIMIT = 128 * 1024 * 1024
+
 
 class MCPError(RuntimeError):
     """The process or MCP server failed to complete a request."""
@@ -51,7 +55,7 @@ class OAClient:
                 "--preferences-file", str(scratch / "preferences.conf"),
                 "--data-dir", str(scratch / "data"), "--user-folder", str(scratch / "user"),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, env=env, limit=8 * 1024 * 1024,
+                stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MCP_STREAM_LIMIT,
             )
             self._reader = asyncio.create_task(self._read())
             info = await self.request("initialize", {
