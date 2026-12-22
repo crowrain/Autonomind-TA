@@ -903,6 +903,16 @@ class NavalReadinessTests(unittest.TestCase):
         # water_map_info has water only at cells x >= 20 (px >= 1280).
         self.assertGreaterEqual(point[0], 1280)
 
+    def test_shipyard_point_reaches_coast_beyond_point_radius(self):
+        # Dire Straits spawns its coast ~645px from the base, past the generic
+        # point_search_radius, so the shipyard search must reach further.
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (300, 100))
+        policy._ensure_roles([commander])
+        point = policy._shipyard_point([commander], [])
+        self.assertIsNotNone(point)
+        self.assertGreaterEqual(point[0], 1280)
+
     def test_shipyard_produces_warships(self):
         policy = self.policy()
         shipyard = unit(2, "ARMSY", (1312, 96))
