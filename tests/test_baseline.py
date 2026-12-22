@@ -47,6 +47,16 @@ def water_map_info():
             "metal": [{"x": 6, "z": 6, "amount": 400}]}
 
 
+def narrow_water_map_info():
+    """2048x2048 map with a 2-cell-wide water channel; too narrow for a shipyard."""
+    nx = nz = 32
+    sea = 10
+    heights = [0 if cx in (20, 21) else 50 for cz in range(nz) for cx in range(nx)]
+    return {"width": 2048, "height": 2048, "cell": 64,
+            "cells_x": nx, "cells_z": nz, "sea": sea, "heights": heights,
+            "metal": [{"x": 6, "z": 6, "amount": 400}]}
+
+
 def aa_catalog():
     """Catalog with an anti-air kbot and enemy air units for AA tests."""
     return {"types": [
@@ -894,24 +904,33 @@ class NavalReadinessTests(unittest.TestCase):
         self.assertNotIn("shipyard", policy.build_sequence)
         self.assertEqual(policy.naval_warship_types, [])
 
-    def test_shipyard_point_is_coastal_water(self):
+    def test_shipyard_point_is_open_water(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (1200, 100))
         policy._ensure_roles([commander])
         point = policy._shipyard_point([commander], [])
         self.assertIsNotNone(point)
-        # water_map_info has water only at cells x >= 20 (px >= 1280).
-        self.assertGreaterEqual(point[0], 1280)
+        # The shore is at cell x=20 (px 1280); OA needs the whole footprint on
+        # open water, so with a 1-cell clearance the site starts at x=21 (px 1376).
+        self.assertGreaterEqual(point[0], 1376)
 
-    def test_shipyard_point_reaches_coast_beyond_point_radius(self):
+    def test_shipyard_point_reaches_open_water_beyond_point_radius(self):
         # Dire Straits spawns its coast ~645px from the base, past the generic
         # point_search_radius, so the shipyard search must reach further.
         policy = self.policy()
-        commander = unit(1, "ARMCOM", (300, 100))
+        commander = unit(1, "ARMCOM", (600, 100))
         policy._ensure_roles([commander])
         point = policy._shipyard_point([commander], [])
         self.assertIsNotNone(point)
-        self.assertGreaterEqual(point[0], 1280)
+        self.assertGreaterEqual(point[0], 1376)
+
+    def test_shipyard_point_needs_open_water(self):
+        # A shore-hugging channel leaves no room for the shipyard footprint, so
+        # OA would refuse the site and the policy must not pick it.
+        policy = self.policy(narrow_water_map_info())
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        self.assertIsNone(policy._shipyard_point([commander], []))
 
     def test_shipyard_produces_warships(self):
         policy = self.policy()
