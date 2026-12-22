@@ -91,7 +91,9 @@ DEFAULT_CONFIG: dict[str, int] = {
     "reclaim_radius": 640,
     "point_search_radius": 640,
     "naval_water_ratio": 15,
-    "naval_max_ships": 4,
+    # A 4-ship fleet was picked off piecemeal by enemy navy raids; a larger
+    # all-combat fleet holds the water better.
+    "naval_max_ships": 6,
     # Water block radius (px) around a shipyard site; must cover the 8x8
     # (128px) yard footprint so the whole base sits in water.
     "shipyard_water_clearance": 64,
@@ -259,9 +261,14 @@ class BaselinePolicy:
                 and len(water) * 100 > cells_x * cells_z * self.config["naval_water_ratio"]):
             self.naval_enabled = True
             self.role_types["shipyard"] = shipyard
+            # OA's catalogue lists the record-0 NOWEAPON placeholder in the
+            # weapons of every unarmed unit (construction ships, transports),
+            # so a truthy weapons check lets them into the warship list. Require
+            # at least one weapon beyond that placeholder.
             warships = [name for name in self.types[shipyard]["builds"]
                         if name in self.types and self.types[name].get("speed", 0) > 0
-                        and self.types[name].get("weapons")]
+                        and any(str(w).upper() != "NOWEAPON"
+                                for w in (self.types[name].get("weapons") or []))]
             warships.sort(key=lambda name: (-(self.types[name].get("sonar") or 0), name))
             self.naval_warship_types = warships
         x, _, z = commander["position"]
