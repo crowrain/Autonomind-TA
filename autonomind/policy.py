@@ -92,6 +92,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "point_search_radius": 640,
     "naval_water_ratio": 15,
     "naval_max_ships": 4,
+    "shipyard_water_clearance": 32,
 }
 
 
@@ -545,11 +546,12 @@ class BaselinePolicy:
         return None
 
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point]) -> Point | None:
-        """A coastal water cell near the base for the shipyard.
+        """An open-water cell near the base for the shipyard.
 
-        Ships need water to operate, so unlike every other building the
-        shipyard is sited ON the water: the nearest water cell that touches
-        land (so ships can leave) and stays clear of other sites.
+        Ships need water, so the shipyard is sited ON the water. OA validates
+        the whole footprint (Match::building_site): every footprint plot must
+        lie in water, so a cell whose footprint would clip the shore is
+        refused. Require a block of open water around the site, nearest first.
         """
         if self.base is None:
             return None
@@ -560,7 +562,8 @@ class BaselinePolicy:
         # The coast can lie just past the generic point radius (Dire Straits
         # spawns ~645px from water), so bound the search by the builder's reach.
         radius = self.config["commander_build_range"]
-        best: tuple[int, int, Point] | None = None
+        clearance = max(1, self.config["shipyard_water_clearance"] // cell)
+        best: tuple[int, Point] | None = None
         for cx, cz in water:
             point = (cx * cell + cell // 2, cz * cell + cell // 2)
             px, pz = point
@@ -573,12 +576,14 @@ class BaselinePolicy:
                 continue
             if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
                 continue
-            coastal = any((cx + dx, cz + dz) not in water
-                          for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)))
-            rank = (0 if coastal else 1, distance, point)
+            if not all((cx + dx, cz + dz) in water
+                       for dx in range(-clearance, clearance + 1)
+                       for dz in range(-clearance, clearance + 1)):
+                continue
+            rank = (distance, point)
             if best is None or rank < best:
                 best = rank
-        return best[2] if best is not None else None
+        return best[1] if best is not None else None
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,
