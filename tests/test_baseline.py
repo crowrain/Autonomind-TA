@@ -104,10 +104,13 @@ def naval_catalog():
         {"type": "ARMCK", "builds": ["ARMMEX", "ARMSOLAR"], "weapons": [], "speed": 1},
         {"type": "ARMPW", "builds": [], "weapons": ["GUN"], "speed": 2},
         {"type": "ARMROCK", "builds": [], "weapons": ["ROCKET"], "speed": 1},
-        {"type": "ARMSY", "name": "Produces Ships", "builds": ["ARMROY", "ARMSUB", "ARMTSHIP"], "weapons": [], "speed": 0},
+        {"type": "ARMSY", "name": "Produces Ships", "builds": ["ARMCS", "ARMROY", "ARMSUB", "ARMTSHIP"], "weapons": [], "speed": 0},
         {"type": "ARMROY", "name": "Destroyer", "builds": [], "weapons": ["TORPEDO"], "speed": 3, "sonar": 305},
         {"type": "ARMSUB", "name": "Submarine", "builds": [], "weapons": ["TORPEDO"], "speed": 2, "sonar": 405},
-        {"type": "ARMTSHIP", "name": "Transport Ship", "builds": [], "weapons": [], "speed": 2},
+        # OA lists the record-0 NOWEAPON placeholder in the weapons of unarmed
+        # hulls, so a construction ship and a transport carry ["NOWEAPON"], not [].
+        {"type": "ARMCS", "name": "Construction Ship", "builds": [], "weapons": ["NOWEAPON"], "speed": 2},
+        {"type": "ARMTSHIP", "name": "Transport Ship", "builds": [], "weapons": ["NOWEAPON"], "speed": 2},
         {"type": "CORSY", "name": "Produces Ships", "builds": ["CORPT"], "weapons": [], "speed": 0},
         {"type": "CORPT", "name": "Scout Ship", "builds": [], "weapons": ["LASER"], "speed": 4},
     ]}
@@ -919,6 +922,15 @@ class NavalReadinessTests(unittest.TestCase):
         # Warships sorted by sonar (anti-sub capability) first.
         self.assertEqual(policy.naval_warship_types, ["ARMSUB", "ARMROY"])
 
+    def test_unarmed_noweapon_hulls_are_not_warships(self):
+        # OA lists NOWEAPON (record 0) in the weapons of unarmed hulls, so a plain
+        # weapons check would queue construction ships and transports for the
+        # shipyard; the warship list must filter them out.
+        policy = self.policy()
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertNotIn("ARMCS", policy.naval_warship_types)
+        self.assertNotIn("ARMTSHIP", policy.naval_warship_types)
+
     def test_naval_not_enabled_on_dry_map(self):
         policy = self.policy(map_info())
         policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
@@ -975,7 +987,8 @@ class NavalReadinessTests(unittest.TestCase):
         policy = self.policy()
         own = [unit(1, "ARMCOM", (1200, 100)), unit(2, "ARMSY", (1312, 96)),
                unit(3, "ARMSUB", (1312, 160)), unit(4, "ARMROY", (1312, 224)),
-               unit(5, "ARMSUB", (1312, 288)), unit(6, "ARMROY", (1312, 352))]
+               unit(5, "ARMSUB", (1312, 288)), unit(6, "ARMROY", (1312, 352)),
+               unit(7, "ARMSUB", (1312, 416)), unit(8, "ARMROY", (1312, 480))]
         decision = policy.decide(observation(own), {})
         produced = [action for action in decision.actions
                     if action.arguments.get("kind") == "factory"
