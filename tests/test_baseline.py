@@ -61,6 +61,25 @@ def aa_catalog():
     ]}
 
 
+def naval_catalog():
+    """Catalog with a shipyard, warships and an enemy scout ship for naval tests."""
+    return {"types": [
+        {"type": "ARMCOM", "builds": ["ARMMEX", "ARMSOLAR", "ARMLAB", "ARMSY"], "weapons": ["DGUN"], "speed": 1},
+        {"type": "ARMMEX", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMSOLAR", "builds": [], "weapons": [], "speed": 0},
+        {"type": "ARMLAB", "builds": ["ARMCK", "ARMPW", "ARMROCK"], "weapons": [], "speed": 0},
+        {"type": "ARMCK", "builds": ["ARMMEX", "ARMSOLAR"], "weapons": [], "speed": 1},
+        {"type": "ARMPW", "builds": [], "weapons": ["GUN"], "speed": 2},
+        {"type": "ARMROCK", "builds": [], "weapons": ["ROCKET"], "speed": 1},
+        {"type": "ARMSY", "name": "Produces Ships", "builds": ["ARMROY", "ARMSUB", "ARMTSHIP"], "weapons": [], "speed": 0},
+        {"type": "ARMROY", "name": "Destroyer", "builds": [], "weapons": ["TORPEDO"], "speed": 3, "sonar": 305},
+        {"type": "ARMSUB", "name": "Submarine", "builds": [], "weapons": ["TORPEDO"], "speed": 2, "sonar": 405},
+        {"type": "ARMTSHIP", "name": "Transport Ship", "builds": [], "weapons": [], "speed": 2},
+        {"type": "CORSY", "name": "Produces Ships", "builds": ["CORPT"], "weapons": [], "speed": 0},
+        {"type": "CORPT", "name": "Scout Ship", "builds": [], "weapons": ["LASER"], "speed": 4},
+    ]}
+
+
 def observation(units, tick=0, radar=None):
     return {"tick": tick, "player": 0, "units": units,
             "game": {"in_match": True, "game_over": False, "outcome": None},
@@ -852,6 +871,67 @@ class AntiAirReadinessTests(unittest.TestCase):
         policy.decide(observation(self.factory_setup(),
                                   policy.config["air_threat_memory_ticks"] + 1), {})
         self.assertFalse(policy._air_threat_active())
+
+
+class NavalReadinessTests(unittest.TestCase):
+    def policy(self, map_info=None):
+        return BaselinePolicy(naval_catalog(), map_info or water_map_info())
+
+    def test_naval_enabled_on_water_map(self):
+        policy = self.policy()
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertTrue(policy.naval_enabled)
+        self.assertEqual(policy.role_types.get("shipyard"), "ARMSY")
+        self.assertIn("shipyard", policy.build_sequence)
+        # Warships sorted by sonar (anti-sub capability) first.
+        self.assertEqual(policy.naval_warship_types, ["ARMSUB", "ARMROY"])
+
+    def test_naval_not_enabled_on_dry_map(self):
+        policy = self.policy(map_info())
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertFalse(policy.naval_enabled)
+        self.assertNotIn("shipyard", policy.build_sequence)
+        self.assertEqual(policy.naval_warship_types, [])
+
+    def test_shipyard_point_is_coastal_water(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        point = policy._shipyard_point([commander], [])
+        self.assertIsNotNone(point)
+        # water_map_info has water only at cells x >= 20 (px >= 1280).
+        self.assertGreaterEqual(point[0], 1280)
+
+    def test_shipyard_produces_warships(self):
+        policy = self.policy()
+        shipyard = unit(2, "ARMSY", (1312, 96))
+        decision = policy.decide(observation([unit(1, "ARMCOM", (1200, 100)), shipyard]), {})
+        produced = [action.arguments.get("type") for action in decision.actions
+                    if action.arguments.get("kind") == "factory"
+                    and action.arguments.get("units") == [2]]
+        self.assertEqual(produced, ["ARMSUB"])
+
+    def test_warship_budget_cap(self):
+        policy = self.policy()
+        own = [unit(1, "ARMCOM", (1200, 100)), unit(2, "ARMSY", (1312, 96)),
+               unit(3, "ARMSUB", (1312, 160)), unit(4, "ARMROY", (1312, 224)),
+               unit(5, "ARMSUB", (1312, 288)), unit(6, "ARMROY", (1312, 352))]
+        decision = policy.decide(observation(own), {})
+        produced = [action for action in decision.actions
+                    if action.arguments.get("kind") == "factory"
+                    and action.arguments.get("units") == [2]]
+        self.assertEqual(produced, [])
+
+    def test_warships_attack_enemy_naval(self):
+        policy = self.policy()
+        own = [unit(1, "ARMCOM", (1200, 100)), unit(2, "ARMROY", (1312, 160))]
+        enemy = unit(3, "CORPT", (1400, 200), owner=1)
+        decision = policy.decide(observation(own + [enemy]), {})
+        attack = [action for action in decision.actions
+                  if action.arguments.get("kind") == "attack"
+                  and action.arguments.get("units") == [2]]
+        self.assertEqual(len(attack), 1)
+        self.assertEqual(attack[0].arguments["target"], 3)
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
