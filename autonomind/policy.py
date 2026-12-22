@@ -90,6 +90,8 @@ DEFAULT_CONFIG: dict[str, int] = {
     "synth_metal_fraction_max": 30,
     "reclaim_radius": 640,
     "point_search_radius": 640,
+    "naval_water_ratio": 15,
+    "naval_max_ships": 4,
 }
 
 
@@ -142,6 +144,12 @@ class BaselinePolicy:
         self.aa_types: list[str] = []
         self.air_threat_types: set[str] = set()
         self._last_air_threat: int | None = None
+        # Naval readiness (water maps): a coastal shipyard and a small warship
+        # fleet, because ground units cannot fight enemy navies.
+        self.naval_enabled = False
+        self.naval_warship_types: list[str] = []
+        self.naval_types: set[str] = set()
+        self.naval_production_sequence = 0
         self.build_sequence: list[str] = []
         self.sequence_index = 0
         self.task_sequence = 0
@@ -227,6 +235,28 @@ class BaselinePolicy:
                                  if any(word in (str(record.get("name", "")) + " "
                                                  + str(record.get("description", ""))).lower()
                                         for word in ("fighter", "bomber", "gunship"))}
+        # Naval readiness: water-heavy maps get a shipyard and warships, since
+        # ground units cannot reach enemy navies (the Dire Straits lesson).
+        naval_builds: set[str] = set()
+        for name, record in self.types.items():
+            if "produces ships" in (str(record.get("name", "")) + " "
+                                    + str(record.get("description", ""))).lower():
+                naval_builds |= set(record.get("builds") or [])
+        self.naval_types = {name for name in naval_builds
+                            if name in self.types and self.types[name].get("speed", 0) > 0}
+        shipyard = side + "SY"
+        water = self._water_cells()
+        cells_x, cells_z = self.metal_map.get("cells_x"), self.metal_map.get("cells_z")
+        if (shipyard in builds and type(cells_x) is int and type(cells_z) is int
+                and cells_x > 0 and cells_z > 0 and water
+                and len(water) * 100 > cells_x * cells_z * self.config["naval_water_ratio"]):
+            self.naval_enabled = True
+            self.role_types["shipyard"] = shipyard
+            warships = [name for name in self.types[shipyard]["builds"]
+                        if name in self.types and self.types[name].get("speed", 0) > 0
+                        and self.types[name].get("weapons")]
+            warships.sort(key=lambda name: (-(self.types[name].get("sonar") or 0), name))
+            self.naval_warship_types = warships
         x, _, z = commander["position"]
         self.base = (x, z)
         self.metal = [tuple(extractor_point(self.metal_map, site)) for site in
@@ -236,6 +266,8 @@ class BaselinePolicy:
                                   (0, 0), (self.width - 1, 0), (0, self.height - 1),
                                   (self.width - 1, self.height - 1)] if point not in self.scout_targets)
         self.build_sequence = ["metal", "energy", "factory"]
+        if self.naval_enabled:
+            self.build_sequence.append("shipyard")
         while (self.build_sequence.count("metal") < self.config["metal_target"]
                or self.build_sequence.count("energy") < self.config["energy_target"]):
             if self.build_sequence.count("metal") < self.config["metal_target"]:
@@ -379,7 +411,7 @@ class BaselinePolicy:
             completed = len(self._completed(own, self.role_types[role]))
             active = sum(task.status in ("pending", "assigned") and task.role == role
                          for task in self.tasks.values())
-            target = 1 if role == "factory" else self.config[role + "_target"]
+            target = 1 if role in ("factory", "shipyard") else self.config[role + "_target"]
             if completed + active >= target:
                 continue
             self.task_sequence += 1
@@ -455,6 +487,8 @@ class BaselinePolicy:
                     and str(builder.get("type", "")).upper() == self.commander_type):
                 limit = self.config["commander_build_range"] ** 2
             return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
+        if task.role == "shipyard":
+            return self._shipyard_point(own, reserved)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
@@ -509,6 +543,40 @@ class BaselinePolicy:
             if self._point_ok(point, builder, own, reserved, avoid_water):
                 return point
         return None
+
+    def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point]) -> Point | None:
+        """A coastal water cell near the base for the shipyard.
+
+        Ships need water to operate, so unlike every other building the
+        shipyard is sited ON the water: the nearest water cell that touches
+        land (so ships can leave) and stays clear of other sites.
+        """
+        if self.base is None:
+            return None
+        cell = self.metal_map.get("cell")
+        water = self._water_cells()
+        if type(cell) is not int or cell <= 0 or not water:
+            return None
+        radius = self.config["point_search_radius"]
+        best: tuple[int, int, Point] | None = None
+        for cx, cz in water:
+            point = (cx * cell + cell // 2, cz * cell + cell // 2)
+            px, pz = point
+            if not (0 <= px < self.width and 0 <= pz < self.height):
+                continue
+            distance = self._distance(point, self.base)
+            if distance == 0 or distance > radius ** 2:
+                continue
+            if point in self.blocked_points:
+                continue
+            if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
+                continue
+            coastal = any((cx + dx, cz + dz) not in water
+                          for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            rank = (0 if coastal else 1, distance, point)
+            if best is None or rank < best:
+                best = rank
+        return best[2] if best is not None else None
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,
@@ -826,6 +894,81 @@ class BaselinePolicy:
                                    "count": 1, "append": True}, f"factory {factory_id}: {product}"))
         return actions
 
+    def _shipyard_orders(self, own: list[dict[str, Any]], queues: dict[int, dict[str, Any]]) -> list[Action]:
+        """Build a small warship fleet while the budget allows.
+
+        Only on water maps (naval_enabled) and only up to naval_max_ships:
+        destroyers and submarines that ground units cannot replace, to fight
+        enemy navies.
+        """
+        actions: list[Action] = []
+        shipyard_type = self.role_types.get("shipyard")
+        if not self.naval_enabled or not shipyard_type or not self.naval_warship_types:
+            return actions
+        shipyards = self._completed(own, shipyard_type)
+        if not shipyards:
+            return actions
+        existing = sum(1 for unit in own if unit.get("build") == 100
+                       and str(unit.get("type", "")).upper() in self.naval_warship_types)
+        queued = sum(1 for unit in own for order in self._queue(queues, unit["id"])
+                     if str(order.get("build", "")).upper() in self.naval_warship_types)
+        budget = self.config["naval_max_ships"] - existing - queued
+        if budget <= 0:
+            return actions
+        for shipyard in sorted(shipyards, key=lambda unit: unit["id"]):
+            if budget <= 0:
+                break
+            if len(self._queue(queues, shipyard["id"])) >= 1:
+                continue
+            choices = self.naval_warship_types
+            start = self.naval_production_sequence % len(choices)
+            rotated = choices[start:] + choices[:start]
+            product = next((name for name in rotated
+                            if (shipyard["id"], name) not in self.rejected_production), None)
+            if product is None:
+                continue
+            self.naval_production_sequence += 1
+            actions.append(Action({"units": [shipyard["id"]], "kind": "factory", "type": product,
+                                   "count": 1, "append": True}, f"shipyard {shipyard['id']}: {product}"))
+            budget -= 1
+        return actions
+
+    def _naval_orders(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
+                      queues: dict[int, dict[str, Any]], used: set[int]) -> list[Action]:
+        """Point the warships at enemy warships.
+
+        Ground units cannot fight submerged submarines or ships in deep
+        water, so when an enemy navy is spotted the fleet engages it instead
+        of idling at home.
+        """
+        actions: list[Action] = []
+        if (not self.naval_enabled or not self.naval_warship_types or not self.naval_types
+                or self.base is None):
+            return actions
+        ships = [unit for unit in own if unit.get("build") == 100
+                 and str(unit.get("type", "")).upper() in self.naval_warship_types
+                 and unit["id"] not in used]
+        if not ships:
+            return actions
+        enemy_naval = [enemy for enemy in enemies
+                       if str(enemy.get("type", "")).upper() in self.naval_types]
+        if not enemy_naval:
+            return actions
+        assert self.base is not None
+        target = min(enemy_naval,
+                     key=lambda unit: (self._distance(self.base, self._position(unit)), unit["id"]))
+        target_point = self._position(target)
+        for ship in ships:
+            orders = self._queue(queues, ship["id"])
+            if self._has_target(orders, target["id"], ("attack", "suppress")):
+                continue
+            if self._has_point(orders, target_point, ("attack",)):
+                continue
+            actions.append(Action({"units": [ship["id"]], "kind": "attack", "target": target["id"],
+                                   "append": False}, f"warship attacks enemy ship {target['id']}"))
+            used.add(ship["id"])
+        return actions
+
     def _note_production_stall(self, tick: int, own: list[dict[str, Any]],
                                enemies: list[dict[str, Any]], notes: list[str]) -> None:
         """Flag a production drought: with a factory standing and no enemy
@@ -1052,6 +1195,8 @@ class BaselinePolicy:
                     assigned_builders.add(builder["id"])
 
         actions.extend(self._factory_orders(own, queues))
+        actions.extend(self._shipyard_orders(own, queues))
+        actions.extend(self._naval_orders(own, enemies, queues, used))
         radar = observation.get("radar_contacts") or []
         if self.allow_risky_actions:
             actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
