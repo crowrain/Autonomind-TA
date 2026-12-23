@@ -100,6 +100,13 @@ DEFAULT_CONFIG: dict[str, int] = {
     # ARMSY MinWaterDepth: OA building_site refuses a yard whose footprint is
     # not this deep, so shipyard siting targets water at least this deep.
     "shipyard_min_water_depth": 30,
+    # Max height step (map height units) a builder can climb between neighbouring
+    # cells. OA drops a route across a plot steeper than the unit's max_slope
+    # (runtime_net.cpp) and rejects a build site whose plot slope is too steep
+    # (runtime_build_site_check.cpp), so siting must keep to ground the builder
+    # can actually reach. Kept modest so a base sitting in a bowl keeps its flat
+    # floor reachable while the surrounding cliffs stay cut off.
+    "builder_max_climb": 20,
 }
 
 
@@ -107,7 +114,7 @@ class BaselinePolicy:
     """A small fixed strategy with explicit build tasks and failure recovery."""
 
     def __init__(self, catalog: dict[str, Any], map_info: dict[str, Any],
-                 config: dict[str, int] | None = None):
+                 config: dict[str, int] | None = None, terrain: dict[str, Any] | None = None):
         self.config = dict(DEFAULT_CONFIG)
         self.allow_risky_actions = True
         supplied = config or {}
@@ -136,6 +143,12 @@ class BaselinePolicy:
         if any(type(value) is not int or value <= 0 for value in (self.width, self.height)):
             raise BaselineError("Invalid map dimensions")
         self.metal_map = map_info
+        # Reachability floods over a coarser elevation grid than the metal map.
+        # The metal grid is fetched at plot resolution for deposit centring, but
+        # a plot-resolution sample can alias a narrow cliff into flat ground, so
+        # build siting uses the cell=64 elevation grid (the one the journal
+        # records) when the caller supplies it, falling back to the metal map.
+        self.terrain_map = terrain if isinstance(terrain, dict) else map_info
         self.metal: list[Point] = []
         self.deposits = deposit_cells(map_info)
 
@@ -182,6 +195,7 @@ class BaselinePolicy:
         # head-blocks the whole factory queue).
         self._water_cache: set[tuple[int, int]] | None = None
         self._deep_water_cache: set[tuple[int, int]] | None = None
+        self._reachable_cache: set[tuple[int, int]] | None = None
         self._prev_combat_count: int | None = None
         self._combat_output_tick: int = 0
         self._factory_stall_notified = False
@@ -419,6 +433,52 @@ class BaselinePolicy:
             self._deep_water_cache = cells
         return self._deep_water_cache
 
+    def _reachable_cells(self) -> set[tuple[int, int]]:
+        """Cells the commander can walk to from the base.
+
+        OA refuses to route a builder across blocked ground -- runtime_net.cpp
+        drops a route when a plot holds water or a slope steeper than the unit's
+        max_slope. map.info reports one representative height per cell, so a
+        cliff shows up as a large step between neighbouring cells; flooding from
+        the base and only stepping to a neighbour within ``builder_max_climb``
+        keeps build siting on the builder's side of those steps instead of
+        stranding orders past a cliff no builder can climb. Unlike the defense
+        corridor grid this does not block a flat cell merely because it borders
+        a steep one, so a base in a bowl still has room to build.
+        """
+        if self._reachable_cache is not None:
+            return self._reachable_cache
+        cells: set[tuple[int, int]] = set()
+        self._reachable_cache = cells
+        info = self.terrain_map
+        heights = info.get("heights")
+        nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+        if (not isinstance(heights, list) or type(nx) is not int or type(nz) is not int
+                or type(sea) is not int or type(cell) is not int or cell <= 0
+                or len(heights) != nx * nz or self.base is None):
+            return cells
+        max_climb = self.config["builder_max_climb"]
+        start = (self.base[0] // cell, self.base[1] // cell)
+        if not (0 <= start[0] < nx and 0 <= start[1] < nz) or heights[start[1] * nx + start[0]] < sea:
+            return cells
+        queue = [start]
+        cells.add(start)
+        head = 0
+        while head < len(queue):
+            cx, cz = queue[head]
+            head += 1
+            height = heights[cz * nx + cx]
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx2, nz2 = cx + dx, cz + dz
+                if not (0 <= nx2 < nx and 0 <= nz2 < nz) or (nx2, nz2) in cells:
+                    continue
+                other = heights[nz2 * nx + nx2]
+                if other < sea or abs(other - height) > max_climb:
+                    continue
+                cells.add((nx2, nz2))
+                queue.append((nx2, nz2))
+        return cells
+
     def _near_water(self, point: Point, margin: int) -> bool:
         """True when a water cell centre lies within `margin` pixels of `point`."""
         cell = self.metal_map.get("cell")
@@ -508,6 +568,11 @@ class BaselinePolicy:
             return False
         if any(unit.get("id") != builder.get("id") and self._distance(point, self._position(unit)) <= 160 ** 2
                for unit in own):
+            return False
+        cell = self.terrain_map.get("cell")
+        reachable = self._reachable_cells()
+        if (reachable and type(cell) is int and cell > 0
+                and (point[0] // cell, point[1] // cell) not in reachable):
             return False
         return True
 
