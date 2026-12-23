@@ -441,6 +441,30 @@ class ReactiveEconomyTests(unittest.TestCase):
         decision = policy.decide(observed, {})
         self.assertFalse([task for task in decision.tasks if task["role"] == "synth"])
 
+    def test_synth_falls_back_when_only_metal_site_unreachable(self):
+        # The single deposit sits in deep water (cells x >= 20), out of a
+        # builder's reach. With the reachability filter the metal pool is empty,
+        # so the reactive economy must fall back to the synthesizer (energy is
+        # in surplus) instead of looping no_progress on the unreachable site.
+        nx = nz = 32
+        sea = 70
+        heights = [0 if cx >= 20 else 100 for cz in range(nz) for cx in range(nx)]
+        catalog_data = catalog()
+        catalog_data["types"][0]["builds"].append("ARMMAKR")
+        map_data = {"width": 2048, "height": 2048, "cell": 64,
+                    "cells_x": nx, "cells_z": nz, "sea": sea, "heights": heights,
+                    "metal": [{"x": 22, "z": 1, "amount": 400}]}
+        policy = BaselinePolicy(catalog_data, map_data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        observed = self.economy_observation(
+            [commander],
+            {"amount": 900, "storage": 1000, "income": 100, "expense": 20},
+            {"amount": 200, "storage": 1000, "income": 5, "expense": 3})
+        decision = policy.decide(observed, {})
+        synth = [task for task in decision.tasks if task["role"] == "synth"]
+        self.assertEqual(len(synth), 1)
+        self.assertEqual(synth[0]["type"], "ARMMAKR")
+
     def test_visible_enemy_near_metal_site_is_skipped(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
@@ -477,6 +501,26 @@ class ReactiveEconomyTests(unittest.TestCase):
         # The tree occupies (200..264, 60..124); clearance 32 rejects the (250,100)
         # offset, so the next free offset (350,300) is used.
         self.assertEqual(solar.arguments["point"], [350, 300])
+
+    def test_metal_point_skips_unreachable_water_site(self):
+        # Deep water fills the right side (cells x >= 20). The water deposit at
+        # cell (22,1) -> (1440,96) is nearer the base than the land deposit at
+        # cell (1,29) -> (96,1888), but no builder can walk across the water,
+        # so the extractor must site on the land deposit instead of looping
+        # no_progress on an unreachable point forever.
+        nx = nz = 32
+        sea = 70
+        heights = [0 if cx >= 20 else 100 for cz in range(nz) for cx in range(nx)]
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "cells_x": nx, "cells_z": nz, "sea": sea, "heights": heights,
+                "metal": [{"x": 22, "z": 1, "amount": 400}, {"x": 1, "z": 29, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        decision = policy.decide(observation([commander, constructor]), {})
+        metal = next(action for action in decision.actions if action.arguments.get("type") == "ARMMEX")
+        self.assertEqual(metal.arguments["units"], [3])
+        self.assertEqual(metal.arguments["point"], [96, 1888])
 
 
 class IdleBuilderTests(unittest.TestCase):
