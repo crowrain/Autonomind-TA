@@ -701,8 +701,14 @@ class BaselinePolicy:
         Sites with a visible enemy within `contested_radius` are skipped: a
         frame there stalls under fire, and the site rejoins the pool once the
         threat leaves, so the task waits instead of burning attempts.
+        Sites a builder cannot walk to -- open water, or ground beyond a cliff it
+        cannot climb -- are skipped too: an extractor ordered there never gets
+        built and the task would loop no_progress forever.
         """
         contested = self.config["contested_radius"] ** 2
+        cell = self.terrain_map.get("cell")
+        reachable = self._reachable_cells()
+        walkable = bool(reachable) and type(cell) is int and cell > 0
         for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
             if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
                 continue
@@ -713,6 +719,8 @@ class BaselinePolicy:
                                for enemy in enemies):
                 continue
             if limit is not None and self.base is not None and self._distance(self.base, point) > limit:
+                continue
+            if walkable and (point[0] // cell, point[1] // cell) not in reachable:
                 continue
             return point
         return None
