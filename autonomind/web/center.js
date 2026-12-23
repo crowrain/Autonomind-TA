@@ -34,6 +34,7 @@ let llmBusy = false;
 let llmCheckRevision = 0;
 let mapsLoaded = false, mapsLoading = false;
 let terrain = null, terrainPicture = null, selectedMapName = null;
+let mapPreview = null, previewMode = false, terrainLoading = false, previewRevision = 0;
 let mapZoom = 1, mapX = 0, mapY = 0, drag = null;
 function statusBadge(id, label, status) {
   text(id, label);
@@ -57,9 +58,8 @@ function applyMapTransform() {
   text('map-zoom', `${Math.round(mapZoom * 100)}%`);
 }
 function changeZoom(value) { mapZoom = Math.max(1, Math.min(6, value)); applyMapTransform(); }
-function setTerrain(value) {
-  terrain = value; terrainPicture = null;
-  if (!value || !Number.isInteger(value.cells_x) || !Number.isInteger(value.cells_z) || value.cells_x <= 0 || value.cells_z <= 0 || value.cells_x * value.cells_z > 1000000 || !Number.isFinite(value.width) || !Number.isFinite(value.height) || !Number.isFinite(value.cell) || !Number.isFinite(value.sea) || !Array.isArray(value.heights) || value.heights.length !== value.cells_x * value.cells_z || value.heights.some(h => !Number.isInteger(h) || h < 0 || h > 255)) { terrain = null; return; }
+function terrainPictureFor(value) {
+  if (!value || !Number.isInteger(value.cells_x) || !Number.isInteger(value.cells_z) || value.cells_x <= 0 || value.cells_z <= 0 || value.cells_x * value.cells_z > 1000000 || !Number.isFinite(value.width) || !Number.isFinite(value.height) || !Number.isFinite(value.cell) || !Number.isFinite(value.sea) || !Array.isArray(value.heights) || value.heights.length !== value.cells_x * value.cells_z || value.heights.some(h => !Number.isInteger(h) || h < 0 || h > 255)) return null;
   const picture = document.createElement('canvas'); picture.width = value.cells_x; picture.height = value.cells_z;
   const context = picture.getContext('2d'), pixels = context.createImageData(picture.width, picture.height);
   for (let z = 0; z < picture.height; z++) for (let x = 0; x < picture.width; x++) {
@@ -70,7 +70,61 @@ function setTerrain(value) {
     for (let c = 0; c < 3; c++) pixels.data[i * 4 + c] = Math.max(0, Math.min(255, color[c] + shade));
     pixels.data[i * 4 + 3] = 255;
   }
-  context.putImageData(pixels, 0, 0); terrainPicture = picture;
+  context.putImageData(pixels, 0, 0); return picture;
+}
+function setTerrain(value) {
+  terrainPicture = terrainPictureFor(value);
+  terrain = terrainPicture ? value : null;
+}
+function drawTerrainPreview() {
+  const canvas = el('map'), ctx = canvas.getContext('2d');
+  if (!mapPreview || !mapPreview.picture) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    el('map-empty').hidden = false;
+    text('terrain-status', 'Рельеф недоступен');
+    return;
+  }
+  const t = mapPreview.terrain;
+  const scale = Math.min(800 / t.width, 500 / t.height);
+  canvas.width = Math.max(1, Math.round(t.width * scale));
+  canvas.height = Math.max(1, Math.round(t.height * scale));
+  ctx.fillStyle = '#080909'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(mapPreview.picture, 0, 0, canvas.width, canvas.height);
+  el('map-empty').hidden = true;
+  text('terrain-status', `Превью рельефа: ${t.name || mapPreview.name} · высоты OA`);
+  text('map-tick', 'ТИК: превью карты');
+}
+function clearMapPreview() {
+  // A response may still be in flight; keep terrainLoading until it settles
+  // because the server can still be reserving OA for it.
+  previewRevision++;
+  mapPreview = null;
+  previewMode = false;
+}
+async function loadMapPreview() {
+  const name = el('map-name').value;
+  if (!name || !connected || running || posting || terrainLoading) return;
+  const revision = ++previewRevision;
+  const isCurrent = () => revision === previewRevision && connected && !running && !posting && el('map-name').value === name;
+  terrainLoading = true; buttons();
+  text('terrain-status', `Загрузка рельефа: ${name}…`);
+  try {
+    const t = await request(`/api/v1/maps/terrain?name=${encodeURIComponent(name)}`);
+    if (!isCurrent()) return;
+    const picture = terrainPictureFor(t);
+    if (!picture) throw new Error('сервер вернул некорректный рельеф');
+    mapPreview = { terrain: t, picture, name };
+    previewMode = true;
+    mapZoom = 1; mapX = 0; mapY = 0; applyMapTransform();
+    if (lastState) render(lastState); else drawTerrainPreview();
+  } catch (error) {
+    if (!isCurrent()) return;
+    clearMapPreview();
+    text('terrain-status', `Не удалось загрузить рельеф: ${error.message}`);
+    notice(`Превью карты «${name}»: ${error.message}`, true);
+  } finally {
+    terrainLoading = false; buttons();
+  }
 }
 
 function notice(message, error = false) {
@@ -80,8 +134,9 @@ function notice(message, error = false) {
   el('message').classList.toggle('error', error);
 }
 function buttons() {
-  el('run-button').disabled = !connected || running || posting || (!pending && (!mapsLoaded || !el('map-name').value));
+  el('run-button').disabled = !connected || running || posting || terrainLoading || (!pending && (!mapsLoaded || !el('map-name').value));
   el('run-button').textContent = pending ? 'Повторить запрос' : 'Запустить';
+  el('map-name').disabled = !connected || !mapsLoaded || running || posting || terrainLoading;
   el('stop-button').disabled = !connected || !running || posting;
   const phase = controlState && controlState.phase;
   const busy = !connected || !running || posting || !!pendingControl || !!(controlState && controlState.pending);
@@ -166,6 +221,7 @@ function stopPlayback() {
   text('history-play', 'Воспроизвести');
 }
 function chooseRun(runId, follow) {
+  clearMapPreview();
   if (selectedRun !== runId) {
     selectedRun = runId;
     frames = [];
@@ -292,6 +348,7 @@ function render(result) {
   const frame = frames[frameIndex];
   const observation = frame ? frame.observation : (selectedRun === activeId && run ? run.observation : null);
   running = result.state === 'running';
+  if (running && (previewMode || terrainLoading)) clearMapPreview();
   controlState = run && run.control;
   if (pendingControl && controlState && controlState.ack_id === pendingControl.request_id) {
     if (controlState.result === 'rejected') notice('Команда управления отклонена игровым процессом.', true);
@@ -362,7 +419,7 @@ function render(result) {
   text('events-label', selectedRun && selectedRun !== activeId ? 'События архива пока недоступны' : 'До 50 последних событий текущего запуска');
   text('event-count', run ? number(events.length) : '—'); renderEvents(events);
   renderEvents(run && Array.isArray(run.events) ? run.events : [], 'live-event-list', selectedRun === activeId && followLatest);
-  renderUnitCounts('own-types', own); renderUnitCounts('enemy-types', enemies); drawMap(observation);
+  renderUnitCounts('own-types', own); renderUnitCounts('enemy-types', enemies); if (previewMode && mapPreview) drawTerrainPreview(); else drawMap(observation);
   if (!connected) notice('Нет связи с API. Последний снимок может устареть.', true);
   else if (run && run.view_error) notice(`Данные журнала недоступны: ${run.view_error}`, true);
   else if (result.state === 'failed') notice(`Ошибка запуска: ${run && run.failure ? run.failure : 'подробности в журнале запуска'}`, true);
@@ -410,7 +467,11 @@ async function loadMaps(force) {
       const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option);
     }
     select.value = result.maps.includes(selected) ? selected : result.maps.includes('Canal Crossing') ? 'Canal Crossing' : result.maps[0];
-    select.disabled = false; mapsLoaded = true;
+    if (selected && select.value !== selected) {
+      clearMapPreview();
+      if (lastState) render(lastState);
+    }
+    mapsLoaded = true;
     text('maps-message', `Доступно карт: ${result.maps.length}.`);
   } catch (error) {
     text('maps-message', `Не удалось загрузить карты: ${error.message}. Нажмите «Обновить».`);
@@ -419,7 +480,7 @@ async function loadMaps(force) {
   } finally { mapsLoading = false; el('maps-refresh').disabled = false; buttons(); }
 }
 el('maps-refresh').addEventListener('click', () => loadMaps(true));
-el('map-name').addEventListener('change', buttons);
+el('map-name').addEventListener('change', () => { buttons(); loadMapPreview(); });
 function updateSurvivalDuration() {
   const minutesField = el('survival-minutes'), secondsField = el('survival-seconds');
   const minutes = Number(minutesField.value), seconds = Number(secondsField.value);
@@ -505,7 +566,8 @@ el('llm-form').addEventListener('submit', async event => {
   finally { llmBusy = false; }
 });
 el('run-form').addEventListener('submit', async event => {
-  event.preventDefault(); if (!connected || running || posting) return;
+  event.preventDefault(); if (!connected || running || posting || terrainLoading) return;
+  clearMapPreview();
   if (!pending) {
     pending = {request_id: crypto.randomUUID(), scenario: el('scenario-select').value, seed: Number(el('seed').value), ticks: Number(el('ticks').value), chunks: Number(el('chunks').value), sample_ticks: Number(el('sample-ticks').value), pace_ms: Number(el('pace-ms').value), live_view: el('live-enabled').checked};
     pending.map_name = el('map-name').value;
