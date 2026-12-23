@@ -958,6 +958,17 @@ class NavalReadinessTests(unittest.TestCase):
         self.assertIsNotNone(point)
         self.assertGreaterEqual(point[0], 1376)
 
+    def test_shipyard_point_reaches_beyond_commander_build_range(self):
+        # A constructor walks out to the waterline to raise the yard, so the yard
+        # search reaches further than the ground commander_build_range. Deep water
+        # sitting just past that range (~1176px here) must still be sited.
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (200, 100))
+        policy._ensure_roles([commander])
+        point = policy._shipyard_point([commander], [])
+        self.assertIsNotNone(point)
+        self.assertGreaterEqual(point[0], 1376)
+
     def test_shipyard_point_needs_wide_water(self):
         # A shore-hugging channel leaves no room for the shipyard footprint, so
         # OA would refuse the site and the policy must not pick it.
