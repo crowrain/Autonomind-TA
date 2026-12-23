@@ -100,6 +100,9 @@ DEFAULT_CONFIG: dict[str, int] = {
     # ARMSY MinWaterDepth: OA building_site refuses a yard whose footprint is
     # not this deep, so shipyard siting targets water at least this deep.
     "shipyard_min_water_depth": 30,
+    # The constructor walks out to the waterline to raise the yard, so the
+    # shipyard search reaches further from the base than the ground build range.
+    "shipyard_build_range": 2048,
     # Max height step (map height units) a builder can climb between neighbouring
     # cells. OA drops a route across a plot steeper than the unit's max_slope
     # (runtime_net.cpp) and rejects a build site whose plot slope is too steep
@@ -663,9 +666,10 @@ class BaselinePolicy:
         water = self._deep_water_cells()
         if type(cell) is not int or cell <= 0 or not water:
             return None
-        # The coast can lie just past the generic point radius (Dire Straits
-        # spawns ~645px from water), so bound the search by the builder's reach.
-        radius = self.config["commander_build_range"]
+        # The coast can lie well past the ground build range: the constructor
+        # walks to the waterline and builds from the shore, so search with the
+        # wider shipyard reach; the nearest deep-water block still wins.
+        radius = self.config["shipyard_build_range"]
         clearance = max(1, self.config["shipyard_water_clearance"] // cell)
         best: tuple[int, Point] | None = None
         for cx, cz in water:
