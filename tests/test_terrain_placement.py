@@ -137,5 +137,56 @@ class DefensePlacementTests(unittest.TestCase):
         self.assertEqual(point, (392 + 150, 392))
 
 
+class ReachableCellsTests(unittest.TestCase):
+    # builder_max_climb defaults to 20: a step wider than that is a cliff OA
+    # will not route a builder across, a step within it is climbable ground.
+    CLIFF = 50 + 40
+    SLOPE = 50 + 16
+
+    def _policy(self, wall):
+        nx = nz = 8
+        heights = [50] * (nx * nz)
+        for cz in range(nz):
+            heights[cz * nx + 4] = wall
+        policy = BaselinePolicy(catalog(), terrain_map(nx=nx, nz=nz, cell=16, heights=heights))
+        policy.base = (16, 16)  # cell (1, 1), base side of the wall
+        return policy
+
+    def test_cliff_blocks_reachability(self):
+        reachable = self._policy(self.CLIFF)._reachable_cells()
+        self.assertIn((1, 1), reachable)
+        self.assertNotIn((6, 1), reachable)
+
+    def test_gentle_slope_stays_reachable(self):
+        self.assertIn((6, 1), self._policy(self.SLOPE)._reachable_cells())
+
+    def test_open_map_reaches_every_cell(self):
+        policy = BaselinePolicy(catalog(), terrain_map(nx=8, nz=8, cell=16))
+        policy.base = (16, 16)
+        self.assertEqual(len(policy._reachable_cells()), 64)
+
+    def test_point_ok_rejects_a_site_across_a_cliff(self):
+        policy = self._policy(self.CLIFF)
+        builder = unit(1, "ARMCOM", (16, 16))
+        self.assertTrue(policy._point_ok((16, 16), builder, [builder], []))
+        self.assertFalse(policy._point_ok((96, 16), builder, [builder], []))
+
+    def test_reachability_consults_the_terrain_grid(self):
+        # The metal grid is fetched at plot resolution and can alias a narrow
+        # cliff into flat ground, so reachability must flood over the coarser
+        # terrain grid the caller supplies instead of the metal grid.
+        nx = nz = 8
+        metal = terrain_map(nx=nx, nz=nz, cell=16, heights=[50] * (nx * nz))
+        cliffed = [50] * (nx * nz)
+        for cz in range(nz):
+            cliffed[cz * nx + 4] = 50 + 64
+        terrain = terrain_map(nx=nx, nz=nz, cell=16, heights=cliffed)
+        policy = BaselinePolicy(catalog(), metal, terrain=terrain)
+        policy.base = (16, 16)
+        reachable = policy._reachable_cells()
+        self.assertIn((1, 1), reachable)
+        self.assertNotIn((6, 1), reachable)
+
+
 if __name__ == "__main__":
     unittest.main()

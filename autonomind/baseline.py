@@ -151,7 +151,8 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             map_info = await client.tool("map.info", {"cell": 64})
             metal_map = await metal_grid(client, map_info)
             catalog = await client.tool("units.types")
-            policy = SurvivalPolicy(catalog, metal_map, scenario) if scenario else BaselinePolicy(catalog, metal_map, supplied)
+            policy = (SurvivalPolicy(catalog, metal_map, scenario, terrain=map_info) if scenario
+                      else BaselinePolicy(catalog, metal_map, supplied, terrain=map_info))
             config["policy"] = dict(policy.config)
             if profile:
                 config["llm"] = profile
