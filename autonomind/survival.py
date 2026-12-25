@@ -8,10 +8,10 @@ from .policy import Action, BaselineError, BaselinePolicy, BuildTask
 
 class SurvivalPolicy(BaselinePolicy):
     def __init__(self, catalog: dict[str, Any], map_info: dict[str, Any], style: str,
-                 terrain: dict[str, Any] | None = None):
+                 terrain: dict[str, Any] | None = None, siting_revision: int = 2):
         if style not in ("defense", "offense"):
             raise BaselineError("Unknown survival strategy")
-        super().__init__(catalog, map_info, terrain=terrain)
+        super().__init__(catalog, map_info, terrain=terrain, siting_revision=siting_revision)
         self.style = style
         self.config.update({"attack_group": 5 if style == "defense" else 2,
                             "factory_queue": 3 if style == "defense" else 5,

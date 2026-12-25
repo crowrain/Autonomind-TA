@@ -147,11 +147,16 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         if profile and expected is not None:
             raise JournalError("LLM runs cannot be replayed as deterministic baselines")
         recorded = expected[0]["data"] if expected is not None else None
+        # Siting behaviour version: journals recorded before siting versioning
+        # carry no siting_revision and must replay with the legacy grid and
+        # unguarded shipyard siting; new recordings pin revision 2.
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 2
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
                             or any(record.get("kind") == "speech" for record in expected))
-        if recorded is not None and (recorded.get("format") != 4 or recorded.get("mode") != "baseline"):
+        if recorded is not None and (recorded.get("format") != 4
+                or recorded.get("mode") not in ("baseline", "survival-defense", "survival-offense")):
             raise JournalError("Unsupported baseline journal format")
         if recorded is not None:
             recorded_settings = recorded.get("policy")
@@ -179,11 +184,15 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
             setup = await start_skirmish(client, args.map_name or args.expected_map, select_map=bool(args.map_name))
             map_info = await client.tool("map.info", {"cell": 64})
-            metal_map = await metal_grid(client, map_info)
+            metal_map = await metal_grid(client, map_info, siting_revision)
             catalog = await client.tool("units.types")
-            policy = (SurvivalPolicy(catalog, metal_map, scenario, terrain=map_info) if scenario
-                      else BaselinePolicy(catalog, metal_map, supplied, terrain=map_info))
+            policy = (SurvivalPolicy(catalog, metal_map, scenario, terrain=map_info,
+                                     siting_revision=siting_revision) if scenario
+                      else BaselinePolicy(catalog, metal_map, supplied, terrain=map_info,
+                                          siting_revision=siting_revision))
             config["policy"] = dict(policy.config)
+            if siting_revision != 1:
+                config["siting_revision"] = siting_revision
             if profile:
                 config["llm"] = profile
                 apply_llm_fallback(policy)
@@ -334,7 +343,7 @@ def main() -> int:
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
-    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record") or (args.survival and (args.mode != "record" or args.config)):
+    if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record") or (args.survival and args.config):
         parser.error("--timeout must be positive; --source is required only for replay")
     if args.until_game_over and not args.survival:
         parser.error("--until-game-over is only supported for survival scenarios")

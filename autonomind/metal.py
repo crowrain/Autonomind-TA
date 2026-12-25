@@ -41,7 +41,8 @@ def fallback_cells(map_info: dict[str, Any]) -> list[int]:
     return cells
 
 
-async def metal_grid(client: Any, map_info: dict[str, Any]) -> dict[str, Any]:
+async def metal_grid(client: Any, map_info: dict[str, Any],
+                     siting_revision: int = 2) -> dict[str, Any]:
     """Fetch the metal grid, preferring plot resolution.
 
     Plot-resolution cells (16 px) let extractor sites be centred on the
@@ -49,10 +50,16 @@ async def metal_grid(client: Any, map_info: dict[str, Any]) -> dict[str, Any]:
     large maps step down through the finest grid OA accepts; deposit
     positions inside a coarse cell stay unknowable, but water-depth and
     slope checks keep as much resolution as the map allows.
+
+    ``siting_revision`` 1 is the legacy behaviour (a single size-scaled grid)
+    kept so journals recorded before siting versioning replay bit-exactly;
+    revision 2 (the default) uses the finest-fit descent.
     """
     try:
         return await client.tool("map.info", {"cell": PLOT_PIXELS})
     except MCPToolError:
+        if siting_revision < 2:
+            return await client.tool("map.info", {"cell": metal_cell_size(map_info)})
         for cell in fallback_cells(map_info):
             try:
                 return await client.tool("map.info", {"cell": cell})

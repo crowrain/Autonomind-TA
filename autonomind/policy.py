@@ -133,8 +133,13 @@ class BaselinePolicy:
     """A small fixed strategy with explicit build tasks and failure recovery."""
 
     def __init__(self, catalog: dict[str, Any], map_info: dict[str, Any],
-                 config: dict[str, int] | None = None, terrain: dict[str, Any] | None = None):
+                 config: dict[str, int] | None = None, terrain: dict[str, Any] | None = None,
+                 siting_revision: int = 2):
         self.config = dict(DEFAULT_CONFIG)
+        # Siting behaviour generation, kept out of the config fingerprint so
+        # journals recorded before versioning still match: 1 = legacy grid and
+        # unguarded shipyard siting, 2 = finest-fit grid + own-unit guard.
+        self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
         if set(supplied) - set(DEFAULT_CONFIG):
@@ -745,7 +750,8 @@ class BaselinePolicy:
         # after the builder's long walk to the water. When every deep-water
         # cell near the base is that close to own units, the unguarded pass
         # restores the old behaviour instead of siteing nothing.
-        for guarded in (True, False):
+        # Revision 1 (legacy replay) keeps the single unguarded pass.
+        for guarded in ((True, False) if self.siting_revision >= 2 else (False,)):
             best: tuple[int, Point] | None = None
             for cx, cz in water:
                 point = (cx * cell + cell // 2, cz * cell + cell // 2)

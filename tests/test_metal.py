@@ -117,6 +117,25 @@ class MetalGridTests(unittest.IsolatedAsyncioTestCase):
         grid = await metal_grid(FakeClient(), {"width": 40000, "height": 40000})
         self.assertEqual(grid["cell"], 160)
 
+    async def test_revision_one_keeps_the_legacy_single_grid(self):
+        # Journals recorded before siting versioning replay with revision 1:
+        # the legacy single size-scaled grid (48 for the Barrier Reef), never
+        # the finest-fit descent, so their recorded metal map is reproduced.
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            async def tool(self, name, arguments):
+                self.calls.append(arguments["cell"])
+                if arguments["cell"] == PLOT_PIXELS:
+                    raise MCPToolError("map.info: the map could not be read at that cell")
+                return {"cell": arguments["cell"], "metal": []}
+
+        client = FakeClient()
+        grid = await metal_grid(client, {"width": 9696, "height": 9600}, siting_revision=1)
+        self.assertEqual(grid["cell"], 48)
+        self.assertEqual(client.calls, [PLOT_PIXELS, 48])
+
     def test_fallback_cells_order(self):
         self.assertEqual(fallback_cells({"width": 9696, "height": 9600}), [32, 48, 64])
         self.assertEqual(fallback_cells({"width": 40000, "height": 40000}), [160])
