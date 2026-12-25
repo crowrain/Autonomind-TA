@@ -21,17 +21,43 @@ def metal_cell_size(map_info: dict[str, Any]) -> int:
     return max(32, ((max(width, height) + 4095) // 4096) * 16)
 
 
+def fallback_cells(map_info: dict[str, Any]) -> list[int]:
+    """Fallback grids to try when plot resolution is refused, finest first.
+
+    OA's map.info rejects height grids above 512 by 512 cells. Every cell
+    size that still fits is offered, finest first: build-site checks compare
+    cell heights against OA's per-plot water-depth and slope tests, and a
+    coarse grid averages away the shallow plots and steep steps that make OA
+    drop a build order. The size-scaled grid (the old fallback) comes last.
+    """
+    width, height = map_info.get("width"), map_info.get("height")
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return []
+    cells = [cell for cell in (32, 48, 64)
+             if -(-width // cell) <= 512 and -(-height // cell) <= 512]
+    scaled = metal_cell_size(map_info)
+    if scaled not in cells:
+        cells.append(scaled)
+    return cells
+
+
 async def metal_grid(client: Any, map_info: dict[str, Any]) -> dict[str, Any]:
     """Fetch the metal grid, preferring plot resolution.
 
     Plot-resolution cells (16 px) let extractor sites be centred on the
     deposit itself. OA's map.info refuses grids above 512 by 512 cells, so
-    large maps fall back to the coarser grid, where deposit positions inside
-    a cell are unknowable.
+    large maps step down through the finest grid OA accepts; deposit
+    positions inside a coarse cell stay unknowable, but water-depth and
+    slope checks keep as much resolution as the map allows.
     """
     try:
         return await client.tool("map.info", {"cell": PLOT_PIXELS})
     except MCPToolError:
+        for cell in fallback_cells(map_info):
+            try:
+                return await client.tool("map.info", {"cell": cell})
+            except MCPToolError:
+                continue
         return await client.tool("map.info", {"cell": metal_cell_size(map_info)})
 
 

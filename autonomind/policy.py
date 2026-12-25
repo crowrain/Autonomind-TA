@@ -739,27 +739,39 @@ class BaselinePolicy:
         # wider shipyard reach; the nearest deep-water block still wins.
         radius = self.config["shipyard_build_range"]
         clearance = max(1, self.config["shipyard_water_clearance"] // cell)
-        best: tuple[int, Point] | None = None
-        for cx, cz in water:
-            point = (cx * cell + cell // 2, cz * cell + cell // 2)
-            px, pz = point
-            if not (0 <= px < self.width and 0 <= pz < self.height):
-                continue
-            distance = self._distance(point, self.base)
-            if distance == 0 or distance > radius ** 2:
-                continue
-            if point in self.blocked_points:
-                continue
-            if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
-                continue
-            if not all((cx + dx, cz + dz) in water
-                       for dx in range(-clearance, clearance + 1)
-                       for dz in range(-clearance, clearance + 1)):
-                continue
-            rank = (distance, point)
-            if best is None or rank < best:
-                best = rank
-        return best[1] if best is not None else None
+        # Mirror _point_ok's rule: never site a yard within 160 px of an own
+        # unit. A structure standing or dying on the cell blocks OA's
+        # building-site test (the plot holds a unit), and the order then fails
+        # after the builder's long walk to the water. When every deep-water
+        # cell near the base is that close to own units, the unguarded pass
+        # restores the old behaviour instead of siteing nothing.
+        for guarded in (True, False):
+            best: tuple[int, Point] | None = None
+            for cx, cz in water:
+                point = (cx * cell + cell // 2, cz * cell + cell // 2)
+                px, pz = point
+                if not (0 <= px < self.width and 0 <= pz < self.height):
+                    continue
+                distance = self._distance(point, self.base)
+                if distance == 0 or distance > radius ** 2:
+                    continue
+                if point in self.blocked_points:
+                    continue
+                if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
+                    continue
+                if guarded and any(self._distance(point, self._position(unit)) <= 160 ** 2
+                                   for unit in own):
+                    continue
+                if not all((cx + dx, cz + dz) in water
+                           for dx in range(-clearance, clearance + 1)
+                           for dz in range(-clearance, clearance + 1)):
+                    continue
+                rank = (distance, point)
+                if best is None or rank < best:
+                    best = rank
+            if best is not None:
+                return best[1]
+        return None
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,

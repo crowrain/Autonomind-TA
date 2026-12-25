@@ -4,7 +4,7 @@ import unittest
 
 from autonomind.mcp import MCPToolError
 from autonomind.metal import (PLOT_PIXELS, deposit_cells, extractor_point,
-                              metal_grid, over_deposit)
+                              fallback_cells, metal_grid, over_deposit)
 
 
 def plot_grid(amounts: dict[tuple[int, int], int]) -> dict:
@@ -73,7 +73,7 @@ class MetalGridTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [PLOT_PIXELS])
         self.assertEqual(grid["cell"], PLOT_PIXELS)
 
-    async def test_falls_back_when_the_grid_limit_rejects_plot_resolution(self):
+    async def test_falls_back_to_the_finest_grid_that_fits(self):
         class FakeClient:
             async def tool(self, name, arguments):
                 if arguments["cell"] == PLOT_PIXELS:
@@ -81,7 +81,46 @@ class MetalGridTests(unittest.IsolatedAsyncioTestCase):
                 return {"cell": arguments["cell"], "metal": []}
 
         grid = await metal_grid(FakeClient(), {"width": 8192, "height": 8704})
-        self.assertEqual(grid["cell"], 48)
+        # 32-px cells fit (256x272 <= 512x512) and keep more resolution for
+        # the water-depth and slope checks than the old size-scaled 48.
+        self.assertEqual(grid["cell"], 32)
+
+    async def test_map_at_the_plot_resolution_limit_still_uses_plot_resolution(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                return {"cell": arguments["cell"], "metal": []}
+
+        # 8192/16 = 512 exactly — the largest map that still fits plot
+        # resolution, so it must not fall back (no behaviour change for it).
+        grid = await metal_grid(FakeClient(), {"width": 8192, "height": 8192})
+        self.assertEqual(grid["cell"], PLOT_PIXELS)
+
+    async def test_fallback_prefers_the_finest_grid_on_large_maps(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                if arguments["cell"] == PLOT_PIXELS:
+                    raise MCPToolError("map.info: the map could not be read at that cell")
+                return {"cell": arguments["cell"], "metal": []}
+
+        # The Barrier Reef (9696x9600) is too large for plot resolution but
+        # fits 32-px cells (303x300 <= 512x512).
+        grid = await metal_grid(FakeClient(), {"width": 9696, "height": 9600})
+        self.assertEqual(grid["cell"], 32)
+
+    async def test_fallback_scales_when_no_step_fits(self):
+        class FakeClient:
+            async def tool(self, name, arguments):
+                if arguments["cell"] == PLOT_PIXELS:
+                    raise MCPToolError("map.info: the map could not be read at that cell")
+                return {"cell": arguments["cell"], "metal": []}
+
+        grid = await metal_grid(FakeClient(), {"width": 40000, "height": 40000})
+        self.assertEqual(grid["cell"], 160)
+
+    def test_fallback_cells_order(self):
+        self.assertEqual(fallback_cells({"width": 9696, "height": 9600}), [32, 48, 64])
+        self.assertEqual(fallback_cells({"width": 40000, "height": 40000}), [160])
+        self.assertEqual(fallback_cells({"width": 0, "height": 10}), [])
 
 
 if __name__ == "__main__":
