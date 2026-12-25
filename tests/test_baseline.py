@@ -289,6 +289,36 @@ class PolicyTests(unittest.TestCase):
             self.assertIsNone(task.last_error, f"unexpected stall at tick {tick}")
             self.assertEqual(task.status, "assigned")
 
+    def test_builder_prolonged_detour_is_not_marked_no_progress(self):
+        # A real route that temporarily moves away from the site (going around
+        # an obstacle) must not be failed as no_progress even when the detour
+        # lasts longer than build_stall_ticks: the builder keeps reaching new
+        # ground, which counts as headway. Only a builder that revisits ground
+        # it has already covered without closing on the site is stalled.
+        policy = self.policy({"build_stall_ticks": 60})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        start = (100, 100)
+
+        def toward(fraction):
+            return (round(start[0] + (point[0] - start[0]) * fraction),
+                    round(start[1] + (point[1] - start[1]) * fraction))
+
+        # Walk away from the site for six reconciles -- well past the 60-tick
+        # stall window -- each step new ground and farther from the site, then
+        # turn back toward it.
+        path = [(100 - 15 * i, 100 - 15 * i) for i in range(1, 7)]
+        path += [toward(0.3), toward(0.5)]
+        tick = 20
+        for position in path:
+            policy.decide(observation([unit(1, "ARMCOM", position)], tick), queues)
+            task = policy.tasks[first.task_id]
+            self.assertIsNone(task.last_error, f"unexpected stall at tick {tick} pos {position}")
+            self.assertEqual(task.status, "assigned")
+            tick += 20
+
     def test_factory_produces_builder_then_combat_without_duplicates(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))

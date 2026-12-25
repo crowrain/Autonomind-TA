@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from .metal import deposit_cells, extractor_point, metal_sites, over_deposit
@@ -10,6 +10,12 @@ from .terrain_placement import defense_sites
 
 
 Point = tuple[int, int]
+
+# Stall detection for an assigned builder (see _reconcile). A position within
+# this radius of one already seen counts as a revisit, which filters in-place
+# jitter; the seen window is bounded so long routes stay cheap.
+_BUILDER_REVISIT_RADIUS_SQ = 16 ** 2
+_BUILDER_SEEN_LIMIT = 160
 
 
 class BaselineError(ValueError):
@@ -25,6 +31,7 @@ class BuildTask:
     point: Point | None = None
     builder_id: int | None = None
     builder_best_dist: int | None = None
+    builder_seen: list[Point] = field(default_factory=list)
     status: str = "pending"
     attempts: int = 0
     updated_tick: int = 0
@@ -546,20 +553,33 @@ class BaselinePolicy:
                 notes.append(f"{task.task_id}: builder lost; task returned to the queue")
             # A builder assigned to a distant site is only stalled once it stops
             # making headway toward it. Refresh the stall timer when the builder
-            # closes on the site beyond its previous best distance, so a long
-            # walk or a legitimate detour around obstacles is not failed as
-            # no_progress, while a builder that circles, jitters in place, or
-            # stops short never is.
+            # either closes on the site beyond its previous best distance or
+            # reaches ground it has not stood on yet, so a long walk or a
+            # legitimate detour that temporarily moves away from the site is not
+            # failed as no_progress. A builder that circles, jitters in place, or
+            # stops short keeps revisiting ground it has already covered without
+            # ever improving its best distance, so the timer still runs out.
             if (task.status == "assigned" and task.builder_id is not None
                     and task.point is not None):
                 builder = next((unit for unit in own if unit.get("id") == task.builder_id), None)
                 if builder is not None:
-                    dist = self._distance(self._position(builder), task.point)
-                    if task.builder_best_dist is None:
+                    position = self._position(builder)
+                    dist = self._distance(position, task.point)
+                    seen = task.builder_seen
+                    first = task.builder_best_dist is None
+                    closer = not first and dist < task.builder_best_dist
+                    novel = (not first and all(self._distance(position, old) > _BUILDER_REVISIT_RADIUS_SQ
+                                               for old in seen))
+                    if first:
                         task.builder_best_dist = dist
-                    elif dist < task.builder_best_dist:
-                        task.builder_best_dist = dist
+                    elif closer or novel:
+                        if closer:
+                            task.builder_best_dist = dist
                         task.updated_tick = tick
+                    if first or closer or novel:
+                        seen.append(position)
+                        if len(seen) > _BUILDER_SEEN_LIMIT:
+                            del seen[0]
             if (task.status == "assigned" and task.builder_id is not None
                     and tick - task.updated_tick > self.config["build_stall_ticks"]):
                 if task.point is not None:
@@ -954,6 +974,7 @@ class BaselinePolicy:
         task.builder_id, task.status, task.updated_tick = builder_id, "assigned", tick
         task.attempts += 1
         task.builder_best_dist = None
+        task.builder_seen.clear()
         return Action({"units": [builder_id], "kind": "build", "type": task.unit_type,
                        "point": list(task.point), "facing": (self.task_sequence + task.attempts) % 4,
                        "append": False}, f"{task.task_id}: {task.role}", task.task_id)
