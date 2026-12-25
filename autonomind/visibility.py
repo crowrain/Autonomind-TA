@@ -110,3 +110,19 @@ def player_events(events: list[dict[str, Any]], player: int) -> list[dict[str, A
     return [fields(event, ("tick", "event", "unit", "owner", "order"))
             for event in events if isinstance(event, dict)
             and event.get("event") in allowed and event.get("owner") == player]
+
+
+#: Note kinds that carry OA's spoken or chat text. They explain order outcomes
+#: (OA speaks build-site refusals aloud: "Target area was blocked", "I can't
+#: reach the construction site") and carry no owner, so player_events drops them.
+SPEECH_KINDS = frozenset({"announce", "said"})
+
+
+def speech_events(events: list[Any]) -> list[dict[str, Any]]:
+    """Keep the spoken/chat notes of OA's event buffer for diagnostics.
+
+    A note is {event, tick, frame, text}; only tick, event and text are kept.
+    """
+    return [fields(event, ("tick", "event", "text"))
+            for event in events if isinstance(event, dict)
+            and event.get("event") in SPEECH_KINDS]
