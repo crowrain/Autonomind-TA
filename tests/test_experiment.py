@@ -6,7 +6,8 @@ from pathlib import Path
 from autonomind.experiment import read_events
 from autonomind.journal import Journal, JournalError, load_journal
 from autonomind.mcp import MCPError
-from autonomind.visibility import VisibilityError, player_events, player_observation
+from autonomind.visibility import (VisibilityError, player_events, player_observation,
+                                   speech_events)
 
 
 def sample():
@@ -105,6 +106,31 @@ class EventBufferTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(MCPError):
             await read_events(FakeClient(), 0, 0)
+
+    async def test_read_events_returns_speech_notes_separately(self):
+        class FakeClient:
+            async def tool(self, name, args):
+                return {"oldest": 0, "next": 3, "events": [
+                    {"seq": 1, "event": "order_done", "tick": 5, "unit": 1, "owner": 0},
+                    {"seq": 2, "event": "announce", "tick": 6, "frame": 1,
+                     "text": "Target area was blocked"},
+                    {"seq": 3, "event": "unit_idle", "tick": 7, "unit": 2, "owner": 0},
+                ]}
+
+        newest, events, speech = await read_events(FakeClient(), 0, 0)
+        self.assertEqual(newest, 3)
+        self.assertEqual([event["event"] for event in events], ["order_done", "unit_idle"])
+        self.assertEqual(speech, [{"tick": 6, "event": "announce",
+                                   "text": "Target area was blocked"}])
+
+    def test_speech_events_keeps_only_spoken_kinds(self):
+        events = [{"event": "announce", "tick": 1, "frame": 0, "text": "blocked"},
+                  {"event": "unit_idle", "tick": 2, "owner": 0},
+                  {"event": "said", "tick": 3, "text": "chat"},
+                  "junk", None]
+        self.assertEqual(speech_events(events),
+                         [{"tick": 1, "event": "announce", "text": "blocked"},
+                          {"tick": 3, "event": "said", "text": "chat"}])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, OAClient
-from .visibility import VisibilityError, player_events, player_observation
+from .visibility import VisibilityError, player_events, player_observation, speech_events
 from .terrain import terrain_from_map
 
 
@@ -47,7 +47,7 @@ async def observe(client: OAClient) -> dict[str, Any]:
     return player_observation(status, units, sight, radar)
 
 
-async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]]]:
+async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
     response = await client.tool("events.read", {"after": cursor})
     oldest, newest, events = response.get("oldest"), response.get("next"), response.get("events")
     if (type(oldest) is not int or type(newest) is not int or not isinstance(events, list)
@@ -56,7 +56,9 @@ async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, 
     sequence = [event.get("seq") if isinstance(event, dict) else None for event in events]
     if sequence != list(range(cursor + 1, newest + 1)):
         raise MCPError("OA event buffer returned an incomplete or unordered sequence")
-    return newest, player_events(events, player)
+    # Speech notes (OA's spoken lines) ride along for diagnostics; callers that
+    # do not journal them simply ignore the third element.
+    return newest, player_events(events, player), speech_events(events)
 
 
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
@@ -119,7 +121,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             journal.append("match_started", match_data)
             observation = await observe(client)
             player = observation["player"]
-            cursor, events = await read_events(client, 0, player)
+            cursor, events, _ = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
                 journal.append("event", event)
@@ -168,7 +170,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     observation = await observe(client)
                     if observation["tick"] != step["tick"]:
                         raise MCPError("Observation does not match the step tick")
-                    cursor, events = await read_events(client, cursor, player)
+                    cursor, events, _ = await read_events(client, cursor, player)
                     for event in events:
                         journal.append("event", event)
                     journal.append("observation", observation)

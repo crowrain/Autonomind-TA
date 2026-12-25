@@ -147,6 +147,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         if profile and expected is not None:
             raise JournalError("LLM runs cannot be replayed as deterministic baselines")
         recorded = expected[0]["data"] if expected is not None else None
+        # Journals recorded before speech diagnostics have no speech records;
+        # replaying them must not append records they never contained.
+        speech_journaled = (expected is None
+                            or any(record.get("kind") == "speech" for record in expected))
         if recorded is not None and (recorded.get("format") != 4 or recorded.get("mode") != "baseline"):
             raise JournalError("Unsupported baseline journal format")
         if recorded is not None:
@@ -189,13 +193,21 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             match_data = {"setup": setup, "server": client.server}
             if expected is None or "terrain" in expected[journal.sequence]["data"]:
                 match_data["terrain"] = terrain_from_map(map_info)
+            if expected is None or "features" in expected[journal.sequence]["data"]:
+                match_data["features"] = [
+                    [feature.get("x"), feature.get("z"), feature.get("footprint_x"),
+                     feature.get("footprint_z"), feature.get("name")]
+                    for feature in metal_map.get("features") or [] if isinstance(feature, dict)]
             journal.append("match_started", match_data)
             observation = await observe(client)
             player = observation["player"]
-            cursor, events = await read_events(client, 0, player)
+            cursor, events, speech = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
                 journal.append("event", event)
+            if speech_journaled:
+                for note in speech:
+                    journal.append("speech", note)
 
             finished = False
             final_tick = observation["tick"]
@@ -259,9 +271,12 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     observation = await observe(client)
                     if observation["tick"] != step["tick"]:
                         raise MCPError("Observation does not match the baseline step")
-                    cursor, events = await read_events(client, cursor, player)
+                    cursor, events, speech = await read_events(client, cursor, player)
                     for event in events:
                         journal.append("event", event)
+                    if speech_journaled:
+                        for note in speech:
+                            journal.append("speech", note)
                     journal.append("observation", observation)
                     if ran < step_ticks and not observation["game"].get("game_over"):
                         raise MCPError("Clock stopped before the end of the baseline step")

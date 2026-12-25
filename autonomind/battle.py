@@ -515,7 +515,7 @@ async def execute(args: argparse.Namespace) -> None:
                                        coordinate_economy=bool(profile), metal_map=metal_map,
                                        defense_catalog=defense_catalog,
                                        defense_ranges=ranges)
-            cursor, events = await read_events(client, 0, player)
+            cursor, events, _ = await read_events(client, 0, player)
             journal.append("observation", observation)
             for event in events:
                 journal.append("event", event)
@@ -683,7 +683,7 @@ async def execute(args: argparse.Namespace) -> None:
                 observation = await observe(client)
                 if observation["tick"] != tick:
                     raise MCPError("Observation does not match the step tick")
-                cursor, events = await read_events(client, cursor, player)
+                cursor, events, _ = await read_events(client, cursor, player)
                 for event in events:
                     journal.append("event", event)
                 journal.append("observation", observation)
