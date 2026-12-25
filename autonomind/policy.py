@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -16,6 +17,10 @@ Point = tuple[int, int]
 # jitter; the seen window is bounded so long routes stay cheap.
 _BUILDER_REVISIT_RADIUS_SQ = 16 ** 2
 _BUILDER_SEEN_LIMIT = 160
+# Real-distance improvement (px) toward the site that counts as substantial
+# progress; backs the build_total_ticks total-time limit in _reconcile. Kept in
+# real px (not squared px) so the bar does not shrink as the builder nears.
+_BUILDER_PROGRESS_DELTA = 128
 
 
 class BaselineError(ValueError):
@@ -32,6 +37,8 @@ class BuildTask:
     builder_id: int | None = None
     builder_best_dist: int | None = None
     builder_seen: list[Point] = field(default_factory=list)
+    builder_progress_dist: int | None = None
+    builder_progress_tick: int = -1
     status: str = "pending"
     attempts: int = 0
     updated_tick: int = 0
@@ -79,6 +86,7 @@ DEFAULT_CONFIG: dict[str, int] = {
     "attack_group": 3,
     "attack_point_hold": 128,
     "build_stall_ticks": 600,
+    "build_total_ticks": 9600,
     "max_build_attempts": 4,
     "commander_danger_radius": 360,
     "commander_build_range": 1024,
@@ -572,6 +580,8 @@ class BaselinePolicy:
                                                for old in seen))
                     if first:
                         task.builder_best_dist = dist
+                        task.builder_progress_dist = dist
+                        task.builder_progress_tick = tick
                     elif closer or novel:
                         if closer:
                             task.builder_best_dist = dist
@@ -580,16 +590,31 @@ class BaselinePolicy:
                         seen.append(position)
                         if len(seen) > _BUILDER_SEEN_LIMIT:
                             del seen[0]
-            if (task.status == "assigned" and task.builder_id is not None
-                    and tick - task.updated_tick > self.config["build_stall_ticks"]):
-                if task.point is not None:
-                    self.blocked_points.add(task.point)
-                task.last_error = "no_progress"
-                notes.append(f"{task.task_id}: no construction progress at {task.point}")
-                task.point = None
-                task.builder_id = None
-                task.updated_tick = tick
-                task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
+                    if (task.builder_progress_dist is not None
+                            and task.builder_best_dist is not None
+                            and math.sqrt(task.builder_best_dist) + _BUILDER_PROGRESS_DELTA
+                            < math.sqrt(task.builder_progress_dist)):
+                        task.builder_progress_dist = task.builder_best_dist
+                        task.builder_progress_tick = tick
+            if task.status == "assigned" and task.builder_id is not None:
+                stalled = tick - task.updated_tick > self.config["build_stall_ticks"]
+                # Total-time backstop: a builder that keeps reaching new ground
+                # (a cycle longer than the seen window) or nudge-closer drift
+                # holds the stall timer open without ever closing on the site,
+                # so also fail once the best distance stops improving
+                # substantially for build_total_ticks.
+                if (not stalled and task.builder_progress_dist is not None
+                        and tick - task.builder_progress_tick > self.config["build_total_ticks"]):
+                    stalled = True
+                if stalled:
+                    if task.point is not None:
+                        self.blocked_points.add(task.point)
+                    task.last_error = "no_progress"
+                    notes.append(f"{task.task_id}: no construction progress at {task.point}")
+                    task.point = None
+                    task.builder_id = None
+                    task.updated_tick = tick
+                    task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
 
     def _point_ok(self, point: Point, builder: dict[str, Any], own: list[dict[str, Any]],
                   reserved: list[Point], avoid_water: bool = False) -> bool:
@@ -975,6 +1000,8 @@ class BaselinePolicy:
         task.attempts += 1
         task.builder_best_dist = None
         task.builder_seen.clear()
+        task.builder_progress_dist = None
+        task.builder_progress_tick = -1
         return Action({"units": [builder_id], "kind": "build", "type": task.unit_type,
                        "point": list(task.point), "facing": (self.task_sequence + task.attempts) % 4,
                        "append": False}, f"{task.task_id}: {task.role}", task.task_id)

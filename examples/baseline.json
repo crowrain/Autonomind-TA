@@ -6,6 +6,7 @@
   "factory_queue": 3,
   "attack_group": 3,
   "build_stall_ticks": 600,
+  "build_total_ticks": 9600,
   "max_build_attempts": 4,
   "commander_danger_radius": 360,
   "base_defense_radius": 900,
