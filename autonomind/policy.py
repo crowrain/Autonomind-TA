@@ -553,6 +553,12 @@ class BaselinePolicy:
                     progress = max(int(unit.get("build") or 0) for unit in matching)
                     if progress != task.progress:
                         task.progress, task.updated_tick = progress, tick
+                        # Rising readiness is real progress too: a builder that
+                        # has reached the site stops improving its distance, so
+                        # reset the build_total_ticks backstop clock on every
+                        # progress step or a long build is failed as no_progress
+                        # even though the structure is visibly going up.
+                        task.builder_progress_tick = tick
             if task.builder_id is not None and task.builder_id not in ids:
                 task.builder_id = None
                 task.status = "pending"
