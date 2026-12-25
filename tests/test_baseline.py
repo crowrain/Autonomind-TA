@@ -1288,6 +1288,18 @@ class NavalReadinessTests(unittest.TestCase):
         occupied = unit(2, "ARMSY", (1376, 736))
         self.assertEqual(policy._shipyard_point([commander, occupied], []), (1376, 736))
 
+    def test_shipyard_point_revision_one_has_no_own_unit_guard(self):
+        # Revision 1 (legacy replay) keeps the unguarded siting even when an
+        # own unit stands on the best water cell, so journals recorded before
+        # the guard replay bit-exactly.
+        policy = self.policy()
+        policy.siting_revision = 1
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        blocker = unit(2, "ARMSY", (1376, 96))
+        point = policy._shipyard_point([commander, blocker], [])
+        self.assertLessEqual(policy._distance(point, (1376, 96)), 160 ** 2)
+
     def test_shipyard_point_needs_wide_water(self):
         # A shore-hugging channel leaves no room for the shipyard footprint, so
         # OA would refuse the site and the policy must not pick it.
