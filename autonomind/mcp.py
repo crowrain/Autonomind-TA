@@ -48,14 +48,6 @@ class OAClient:
         env.update(SDL_VIDEO_DRIVER="x11" if display else "dummy", SDL_AUDIO_DRIVER="dummy")
         if display:
             env["DISPLAY"] = display
-        # OA posts speech notes (the announce feed kind carrying build-failure
-        # lines like "Target area was blocked") only while a screen reader runs
-        # or the preference is on; headless runs set neither. An opt-in
-        # environment variable writes the preference into the scratch file OA
-        # reads at startup, so the journal can record why an order failed.
-        if os.environ.get("AUTONOMIND_OA_SCREEN_READER"):
-            (scratch / "preferences.conf").write_text(
-                'open-annihilation.access.screen-reader="on"\n', encoding="utf-8")
         try:
             self.process = await asyncio.create_subprocess_exec(
                 str(self.executable), "--game-dir", str(self.game_dir), "--mcp",
