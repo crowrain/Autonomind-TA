@@ -504,7 +504,7 @@ class BaselinePolicy:
                     and (str(unit.get("type", "")).upper() == self.commander_type
                          or str(unit.get("type", "")).upper() == self.builder_type)]
         capacity = max(1, len(builders))
-        while sum(task.status in ("pending", "assigned") for task in self.tasks.values()) < capacity:
+        while self._build_slot_users(own) < capacity:
             if self.sequence_index >= len(self.build_sequence):
                 break
             role = self.build_sequence[self.sequence_index]
@@ -735,6 +735,47 @@ class BaselinePolicy:
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
         return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, None) is not None
+
+    def _metal_stranded(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
+        """True when a metal task has no way to progress: no constructor exists
+        to claim a distant deposit and the nearest reachable site is already
+        beyond the commander's build range. Queuing the task in that state
+        holds the only build slot and starves energy/factory -- with them the
+        factory that would finally produce a constructor -- so the sequence has
+        to move on instead of dead-locking. A contested site within the
+        commander's reach is NOT stranded: the task must still wait for the
+        threat to leave, so `_metal_point` is queried without enemies here.
+        """
+        if self.base is None:
+            return False
+        if any(str(unit.get("type", "")).upper() == self.builder_type for unit in own):
+            return False
+        reserved = [item.point for item in self.tasks.values()
+                    if item.task_id != task.task_id and item.point is not None
+                    and item.status in ("pending", "assigned")]
+        nearest = self._metal_point(self.base, task.unit_type, own, reserved, None)
+        if nearest is None:
+            return False
+        return self._distance(self.base, nearest) > self.config["commander_build_range"] ** 2
+
+    def _build_slot_users(self, own: list[dict[str, Any]]) -> int:
+        """Active tasks that genuinely tie up a builder.
+
+        A metal task stranded beyond the commander's reach while no constructor
+        exists is parked, not working: counting it would let one unreachable
+        deposit consume the only build slot and starve energy/factory -- and
+        with them the factory that would finally produce a constructor. Such a
+        task stays queued (a constructor may still claim it) but is excluded
+        here so the build sequence can move on.
+        """
+        used = 0
+        for task in self.tasks.values():
+            if task.status not in ("pending", "assigned"):
+                continue
+            if task.role == "metal" and self._metal_stranded(task, own):
+                continue
+            used += 1
+        return used
 
     def _new_task(self, tick: int, role: str) -> BuildTask:
         self.task_sequence += 1
