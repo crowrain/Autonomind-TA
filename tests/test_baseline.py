@@ -143,6 +143,42 @@ class PolicyTests(unittest.TestCase):
         policy.decide(observation([unit(1, "ARMCOM", (100, 100))]), {})
         self.assertEqual(policy.metal, [(288, 416)])
 
+    def test_site_slope_proxy_revision_gating(self):
+        # build-002 regression: a solar was sited beside a 43-unit step; OA's
+        # building-site test refuses the steep plot and the order fails
+        # (missing_build_order). The revision-3 proxy keeps the largest
+        # neighbouring step within +/-1 cell at or below builder_max_climb, so
+        # the site is refused. Revision 2 keeps the old behaviour so journals
+        # recorded with it replay unchanged.
+        nx = nz = 16
+        heights = [50] * (nx * nz)
+        heights[7 * nx + 8] = 93  # 43-unit step at cell (8,7), beside (8,6)
+        data = {"width": nx * 64, "height": nz * 64, "cell": 64, "cells_x": nx,
+                "cells_z": nz, "sea": 0, "heights": heights, "metal": []}
+        point = (8 * 64 + 32, 6 * 64 + 32)  # cell (8,6), next to the step
+        builder = unit(1, "ARMCOM", (100, 100))
+        for revision, expected in ((2, True), (3, False)):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy.base = (100, 100)
+                self.assertEqual(policy._point_ok(point, builder, [builder], []), expected)
+
+    def test_site_slope_proxy_accepts_cliff_outside_neighbourhood(self):
+        # The proxy must not repeat the wide-window mistake: a point whose own
+        # +/-1 neighbourhood is flat stays acceptable even when a steep cliff
+        # sits a couple of cells away (mirrors the reachability cliff test).
+        nx = nz = 8
+        heights = [50] * (nx * nz)
+        for cz in range(nz):
+            heights[cz * nx + 4] = 90  # cliff at cell x=4
+        data = {"width": nx * 16, "height": nz * 16, "cell": 16, "cells_x": nx,
+                "cells_z": nz, "sea": 0, "heights": heights, "metal": []}
+        policy = BaselinePolicy(catalog(), data, siting_revision=3)
+        # cell (1,1): neighbourhood is cells 0..2, the cliff at x=4 is outside.
+        self.assertTrue(policy._site_slope_ok((16, 16)))
+        # cell (3,1) touches the cliff (x=4): step 40 -> refused.
+        self.assertFalse(policy._site_slope_ok((3 * 16 + 8, 16)))
+
     def test_factory_site_avoids_existing_building(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
