@@ -636,6 +636,8 @@ class BaselinePolicy:
             return False
         if self._on_feature(point, self.config["feature_clearance"]):
             return False
+        if self.siting_revision >= 3 and not self._site_slope_ok(point):
+            return False
         if avoid_water and self._near_water(point, self.config["factory_water_margin"]):
             return False
         if point in self.blocked_points:
@@ -651,6 +653,43 @@ class BaselinePolicy:
                 and (point[0] // cell, point[1] // cell) not in reachable):
             return False
         return True
+
+    def _site_slope_ok(self, point: Point) -> bool:
+        """True when no height step near `point` is steeper than a builder climbs.
+
+        OA's building_site_clear refuses a build plot whose slope exceeds the
+        building's max_slope, so a site on broken ground fails only after the
+        builder's walk (build-002: a solar sited 11px from a 43-unit step).
+        map.info reports one representative height per cell and refuses grids
+        above 512 by 512 cells, so the exact per-plot check is unavailable on
+        large maps; this proxy keeps the largest step between neighbouring
+        cells inside the point's +/-1 cell neighbourhood at or below
+        ``builder_max_climb`` -- the same limit the reachability flood uses.
+        It rejects the 43-unit step beside the failed site while leaving flat
+        ground and a cliff whose steep cell falls outside the neighbourhood
+        (test_point_ok_rejects_a_site_across_a_cliff) acceptable. Missing
+        elevation data never blocks a point.
+        """
+        info = self.terrain_map
+        heights = info.get("heights")
+        nx, nz, cell = (info.get(key) for key in ("cells_x", "cells_z", "cell"))
+        if (not isinstance(heights, list) or type(nx) is not int or type(nz) is not int
+                or type(cell) is not int or cell <= 0 or len(heights) != nx * nz):
+            return True
+        limit = self.config["builder_max_climb"]
+        cx = min(max(point[0] // cell, 0), nx - 1)
+        cz = min(max(point[1] // cell, 0), nz - 1)
+        x0, x1 = max(0, cx - 1), min(nx, cx + 2)
+        z0, z1 = max(0, cz - 1), min(nz, cz + 2)
+        max_step = 0
+        for z in range(z0, z1):
+            for x in range(x0, x1):
+                h = heights[z * nx + x]
+                if x + 1 < x1:
+                    max_step = max(max_step, abs(h - heights[z * nx + x + 1]))
+                if z + 1 < z1:
+                    max_step = max(max_step, abs(h - heights[(z + 1) * nx + x]))
+        return max_step <= limit
 
     def _choose_point(self, task: BuildTask, builder: dict[str, Any], own: list[dict[str, Any]],
                       enemies: list[dict[str, Any]] | None = None) -> Point | None:

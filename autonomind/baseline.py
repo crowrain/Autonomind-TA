@@ -149,8 +149,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         recorded = expected[0]["data"] if expected is not None else None
         # Siting behaviour version: journals recorded before siting versioning
         # carry no siting_revision and must replay with the legacy grid and
-        # unguarded shipyard siting; new recordings pin revision 2.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 2
+        # unguarded shipyard siting; revision 2 adds the finest-fit grid and
+        # shipyard guard; revision 3 (new recordings) adds the build-site slope
+        # proxy. Each older revision keeps its own behaviour so replay stays exact.
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 3
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
