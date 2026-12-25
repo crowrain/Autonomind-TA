@@ -372,6 +372,36 @@ class PolicyTests(unittest.TestCase):
         finally:
             policy_module._BUILDER_SEEN_LIMIT = old_limit
 
+    def test_long_build_with_real_progress_is_not_failed(self):
+        # The builder has reached the site and is raising the structure, so its
+        # distance to the site stops improving, but readiness keeps climbing. A
+        # build that outlasts build_total_ticks must not be failed as
+        # no_progress -- rising readiness is real progress and must reset the
+        # backstop clock, otherwise a slow structure is wrongly abandoned.
+        policy = self.policy({"build_stall_ticks": 600, "build_total_ticks": 100})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        stalled_at = None
+        done_at = None
+        tick = 10
+        progress = 0
+        while tick <= 1000 and stalled_at is None and done_at is None:
+            structure = unit(2, "ARMMEX", point, build=progress)
+            policy.decide(observation([unit(1, "ARMCOM", point), structure], tick), queues)
+            task = policy.tasks[first.task_id]
+            if task.last_error == "no_progress":
+                stalled_at = tick
+            if task.status == "done":
+                done_at = tick
+            if progress >= 100:
+                break
+            progress = min(100, progress + 5)
+            tick += 10
+        self.assertIsNone(stalled_at, "long build with real progress was failed as no_progress")
+        self.assertIsNotNone(done_at, "build never completed despite steady progress")
+
     def test_factory_produces_builder_then_combat_without_duplicates(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
