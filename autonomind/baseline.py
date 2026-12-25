@@ -12,7 +12,7 @@ from typing import Any
 
 from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
-from .battle import UNTIL_GAME_OVER_TICKS, step_reports_game_over
+from .battle import UNTIL_GAME_OVER_TICKS, step_reports_game_over, terminal_match_result
 from .llm import LLMError, context as llm_context, plan as llm_plan, validate_profile
 from .experiment import observe, read_events
 from .journal import Journal, JournalError, load_journal
@@ -110,6 +110,32 @@ def baseline_chunks(args: argparse.Namespace) -> int:
     return args.chunks
 
 
+async def terminal_outcome(client: OAClient, cursor: int, player: int,
+                           journal: Journal, final_tick: int) -> Any:
+    """Recover the match outcome after game_over so it is not lost.
+
+    OA tears down the match status and units once game_over fires, but keeps the
+    public match-ended result in its event buffer. Returns the player outcome
+    ('won', 'lost' or 'draw'), or None when the engine provides no known result
+    (missing event, unreadable buffer, or an unrecognised outcome). The trailing
+    events, the match result when available, and the terminal_event record are
+    appended to the journal.
+    """
+    outcome = None
+    try:
+        _, final_events, result = await terminal_match_result(client, cursor, player)
+        for event in final_events:
+            journal.append("event", event)
+        if result is not None:
+            outcome = result["player_outcome"]
+            journal.append("match_result", result)
+    except MCPError as error:
+        journal.append("match_result_unavailable", {"error": str(error)})
+    journal.append("terminal_event", {"tick": final_tick, "event": "game_over",
+                                        "outcome": outcome})
+    return outcome
+
+
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
     gate: StepGate | None = None
@@ -174,6 +200,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             finished = False
             final_tick = observation["tick"]
             terminal_event = False
+            final_outcome = None
             next_plan_tick = observation["tick"]
             plan_valid_until = -1
             for _ in range(baseline_chunks(args)):
@@ -222,7 +249,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     journal.append("step_result", {"tick": step["tick"], "ran": ran})
                     final_tick = step["tick"]
                     if step_reports_game_over(step):
-                        journal.append("terminal_event", {"tick": final_tick, "event": "game_over"})
+                        # game_over tears down the match status, but OA keeps the
+                        # public result in its event buffer; read it so the outcome
+                        # is preserved (unknown/None only when the engine gives none).
+                        final_outcome = await terminal_outcome(client, cursor, player, journal, final_tick)
                         terminal_event = True
                         finished = True
                         break
@@ -243,7 +273,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     break
             journal.append("run_finished", {"tick": final_tick,
                 "game_over": terminal_event or bool(observation["game"].get("game_over")),
-                "outcome": None if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary(),
+                "outcome": final_outcome if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary(),
                 **({"survival": {"style": scenario, "commander_alive": any(u.get("owner") == observation["player"] and u.get("type") == "ARMCOM" for u in observation["units"]),
                                    "time_limit_reached": not finished}} if scenario and not terminal_event else {})})
         journal.close()

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import argparse
 
-from autonomind.baseline import apply_actions, baseline_chunks, own_queues, validate_step
+from autonomind.baseline import apply_actions, baseline_chunks, own_queues, terminal_outcome, validate_step
 from autonomind.battle import UNTIL_GAME_OVER_TICKS
 from autonomind.journal import Journal
 from autonomind.mcp import MCPError, MCPToolError
@@ -486,6 +486,71 @@ class ReactiveEconomyTests(unittest.TestCase):
         self.assertEqual(task.status, "pending")
         self.assertFalse([action for action in decision.actions
                           if action.arguments.get("kind") == "build"])
+
+    def test_far_metal_without_constructors_does_not_block_development(self):
+        # Every deposit is beyond the commander's build range and there is no
+        # constructor yet. The stranded metal task must release the single
+        # build slot, or energy/factory -- and with them the factory that would
+        # finally produce a constructor -- would never be built.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400},
+                          {"x": 28, "z": 20, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
+    def test_survival_defense_far_metal_does_not_block_development(self):
+        # The survival executor keeps its own build plan, so the stranded-metal
+        # fix must hold here too or defense dead-locks the same way. Defense
+        # needs the light laser tower in the commander's build list.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400},
+                          {"x": 28, "z": 20, "amount": 400}]}
+        types = [{"type": "ARMLLT", "builds": [], "weapons": ["LASER"], "speed": 0}]
+        for record in catalog()["types"]:
+            if record["type"] == "ARMCOM":
+                record = dict(record, builds=record["builds"] + ["ARMLLT"])
+            types.append(record)
+        policy = SurvivalPolicy({"types": types}, data, "defense")
+        commander = unit(1, "ARMCOM", (100, 100))
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
+    def test_survival_offense_far_metal_does_not_block_development(self):
+        # Offense uses the same build-plan shape; the fix must apply there too.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400},
+                          {"x": 28, "z": 20, "amount": 400}]}
+        policy = SurvivalPolicy(catalog(), data, "offense")
+        commander = unit(1, "ARMCOM", (100, 100))
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
+    def test_unfinished_constructor_does_not_block_slot_release(self):
+        # A constructor still under construction (build < 100) cannot build the
+        # distant deposit yet, so it must not pin the build slot either; a
+        # destroyed constructor is simply absent from the observation (the
+        # no-constructor case above). Either way energy/factory must proceed.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        unfinished = unit(2, "ARMCK", (110, 100), build=50)
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander, unfinished], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
 
     def test_build_point_avoids_static_feature(self):
         data = {"width": 2048, "height": 2048, "cell": 64,
@@ -1128,6 +1193,54 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             journal.close()
             self.assertFalse(policy.blocked_points)
             self.assertEqual(policy.tasks[action.task_id].status, "assigned")
+
+
+class TerminalOutcomeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_outcome_is_preserved_from_the_event_buffer(self):
+        class Client:
+            async def tool(self, name, arguments):
+                return {"oldest": 1, "next": 1, "events": [
+                    {"seq": 1, "event": "match", "change": "ended", "winner": "Computer",
+                     "results": [{"slot": 0, "outcome": "lost"}]}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            outcome = await terminal_outcome(Client(), 0, 0, journal, 5)
+            journal.close()
+            self.assertEqual(outcome, "lost")
+            records = [json.loads(line) for line in (Path(directory) / "run.jsonl").read_text().splitlines()]
+            self.assertIn("match_result", [record["kind"] for record in records])
+            terminal = next(record for record in records if record["kind"] == "terminal_event")
+            self.assertEqual(terminal["data"]["outcome"], "lost")
+
+    async def test_outcome_stays_unknown_when_the_buffer_is_lost(self):
+        class Client:
+            async def tool(self, name, arguments):
+                raise MCPError("event buffer lost")
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            outcome = await terminal_outcome(Client(), 0, 0, journal, 5)
+            journal.close()
+            self.assertIsNone(outcome)
+            records = [json.loads(line) for line in (Path(directory) / "run.jsonl").read_text().splitlines()]
+            self.assertIn("match_result_unavailable", [record["kind"] for record in records])
+            terminal = next(record for record in records if record["kind"] == "terminal_event")
+            self.assertIsNone(terminal["data"]["outcome"])
+
+    async def test_outcome_stays_unknown_when_engine_provides_no_result(self):
+        class Client:
+            async def tool(self, name, arguments):
+                return {"oldest": 1, "next": 1, "events": [{"seq": 1, "event": "unit_destroyed"}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            outcome = await terminal_outcome(Client(), 0, 0, journal, 5)
+            journal.close()
+            self.assertIsNone(outcome)
+            records = [json.loads(line) for line in (Path(directory) / "run.jsonl").read_text().splitlines()]
+            terminal = next(record for record in records if record["kind"] == "terminal_event")
+            self.assertIsNone(terminal["data"]["outcome"])
 
 
 class BaselineChunksTests(unittest.TestCase):
