@@ -1260,6 +1260,34 @@ class NavalReadinessTests(unittest.TestCase):
         self.assertIsNotNone(point)
         self.assertGreaterEqual(point[0], 1376)
 
+    def test_shipyard_point_avoids_own_unit_on_water(self):
+        # Regression (build-007): a yard was sited 11 px from a dying own yard;
+        # OA's building-site test blocks on a unit standing on the plot, so the
+        # order failed after the builder's long walk (missing_build_order). The
+        # guard keeps the first pick off water occupied by an own unit.
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        blocker = unit(2, "ARMSY", (1376, 96))
+        plain = policy._shipyard_point([commander], [])
+        guarded = policy._shipyard_point([commander, blocker], [])
+        self.assertLessEqual(policy._distance(plain, (1376, 96)), 160 ** 2)
+        self.assertGreater(policy._distance(guarded, (1376, 96)), 160 ** 2)
+
+    def test_shipyard_point_falls_back_when_every_site_is_occupied(self):
+        # Only one deep-water 3x3 block fits and an own unit stands on it. The
+        # guarded pass finds nothing, so the unguarded pass restores the old
+        # behaviour instead of siteing no shipyard at all.
+        heights = [0 if 20 <= cx <= 22 and 10 <= cz <= 12 else 100
+                   for cz in range(32) for cx in range(32)]
+        data = {"width": 2048, "height": 2048, "cell": 64, "cells_x": 32,
+                "cells_z": 32, "sea": 70, "heights": heights, "metal": []}
+        policy = BaselinePolicy(naval_catalog(), data)
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy._ensure_roles([commander])
+        occupied = unit(2, "ARMSY", (1376, 736))
+        self.assertEqual(policy._shipyard_point([commander, occupied], []), (1376, 736))
+
     def test_shipyard_point_needs_wide_water(self):
         # A shore-hugging channel leaves no room for the shipyard footprint, so
         # OA would refuse the site and the policy must not pick it.
