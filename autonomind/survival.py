@@ -45,7 +45,7 @@ class SurvivalPolicy(BaselinePolicy):
             # Water maps: the coastal shipyard follows the ground factory so the
             # naval fleet is fielded alongside the army (the Dire Straits lesson).
             desired.insert(desired.index("factory") + 1, "shipyard")
-        while sum(t.status in ("pending", "assigned") for t in self.tasks.values()) < capacity:
+        while self._build_slot_users(own) < capacity:
             role = None
             seen: dict[str, int] = {}
             for candidate in desired:

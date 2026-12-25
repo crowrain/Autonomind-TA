@@ -503,6 +503,55 @@ class ReactiveEconomyTests(unittest.TestCase):
             roles.update(task["role"] for task in decision.tasks)
         self.assertIn("energy", roles)
 
+    def test_survival_defense_far_metal_does_not_block_development(self):
+        # The survival executor keeps its own build plan, so the stranded-metal
+        # fix must hold here too or defense dead-locks the same way. Defense
+        # needs the light laser tower in the commander's build list.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400},
+                          {"x": 28, "z": 20, "amount": 400}]}
+        types = [{"type": "ARMLLT", "builds": [], "weapons": ["LASER"], "speed": 0}]
+        for record in catalog()["types"]:
+            if record["type"] == "ARMCOM":
+                record = dict(record, builds=record["builds"] + ["ARMLLT"])
+            types.append(record)
+        policy = SurvivalPolicy({"types": types}, data, "defense")
+        commander = unit(1, "ARMCOM", (100, 100))
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
+    def test_survival_offense_far_metal_does_not_block_development(self):
+        # Offense uses the same build-plan shape; the fix must apply there too.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400},
+                          {"x": 28, "z": 20, "amount": 400}]}
+        policy = SurvivalPolicy(catalog(), data, "offense")
+        commander = unit(1, "ARMCOM", (100, 100))
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
+    def test_unfinished_constructor_does_not_block_slot_release(self):
+        # A constructor still under construction (build < 100) cannot build the
+        # distant deposit yet, so it must not pin the build slot either; a
+        # destroyed constructor is simply absent from the observation (the
+        # no-constructor case above). Either way energy/factory must proceed.
+        data = {"width": 2048, "height": 2048, "cell": 64,
+                "metal": [{"x": 20, "z": 20, "amount": 400}, {"x": 24, "z": 24, "amount": 400}]}
+        policy = BaselinePolicy(catalog(), data)
+        commander = unit(1, "ARMCOM", (100, 100))
+        unfinished = unit(2, "ARMCK", (110, 100), build=50)
+        roles = set()
+        for tick in range(0, 600, 100):
+            decision = policy.decide(observation([commander, unfinished], tick), {})
+            roles.update(task["role"] for task in decision.tasks)
+        self.assertIn("energy", roles)
+
     def test_build_point_avoids_static_feature(self):
         data = {"width": 2048, "height": 2048, "cell": 64,
                 "metal": [{"x": 20, "z": 20, "amount": 400}],

@@ -737,18 +737,21 @@ class BaselinePolicy:
         return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, None) is not None
 
     def _metal_stranded(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
-        """True when a metal task has no way to progress: no constructor exists
-        to claim a distant deposit and the nearest reachable site is already
-        beyond the commander's build range. Queuing the task in that state
-        holds the only build slot and starves energy/factory -- with them the
-        factory that would finally produce a constructor -- so the sequence has
-        to move on instead of dead-locking. A contested site within the
-        commander's reach is NOT stranded: the task must still wait for the
-        threat to leave, so `_metal_point` is queried without enemies here.
+        """True when a metal task has no way to progress: no *completed*
+        constructor exists to claim a distant deposit and the nearest reachable
+        site is already beyond the commander's build range. Queuing the task in
+        that state holds the only build slot and starves energy/factory -- with
+        them the factory that would finally produce a constructor -- so the
+        sequence has to move on instead of dead-locking. An unfinished or
+        destroyed constructor cannot build yet, so it never pins the slot.
+        A contested site within the commander's reach is NOT stranded: the task
+        must still wait for the threat to leave, so `_metal_point` is queried
+        without enemies here.
         """
         if self.base is None:
             return False
-        if any(str(unit.get("type", "")).upper() == self.builder_type for unit in own):
+        if any(str(unit.get("type", "")).upper() == self.builder_type and unit.get("build") == 100
+               for unit in own):
             return False
         reserved = [item.point for item in self.tasks.values()
                     if item.task_id != task.task_id and item.point is not None
