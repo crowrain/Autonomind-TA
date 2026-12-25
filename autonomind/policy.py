@@ -24,6 +24,7 @@ class BuildTask:
     created_tick: int
     point: Point | None = None
     builder_id: int | None = None
+    builder_best_dist: int | None = None
     status: str = "pending"
     attempts: int = 0
     updated_tick: int = 0
@@ -543,6 +544,22 @@ class BaselinePolicy:
                 task.updated_tick = tick
                 task.last_error = "builder_lost"
                 notes.append(f"{task.task_id}: builder lost; task returned to the queue")
+            # A builder assigned to a distant site is only stalled once it stops
+            # making headway toward it. Refresh the stall timer when the builder
+            # closes on the site beyond its previous best distance, so a long
+            # walk or a legitimate detour around obstacles is not failed as
+            # no_progress, while a builder that circles, jitters in place, or
+            # stops short never is.
+            if (task.status == "assigned" and task.builder_id is not None
+                    and task.point is not None):
+                builder = next((unit for unit in own if unit.get("id") == task.builder_id), None)
+                if builder is not None:
+                    dist = self._distance(self._position(builder), task.point)
+                    if task.builder_best_dist is None:
+                        task.builder_best_dist = dist
+                    elif dist < task.builder_best_dist:
+                        task.builder_best_dist = dist
+                        task.updated_tick = tick
             if (task.status == "assigned" and task.builder_id is not None
                     and tick - task.updated_tick > self.config["build_stall_ticks"]):
                 if task.point is not None:
@@ -936,6 +953,7 @@ class BaselinePolicy:
             return None
         task.builder_id, task.status, task.updated_tick = builder_id, "assigned", tick
         task.attempts += 1
+        task.builder_best_dist = None
         return Action({"units": [builder_id], "kind": "build", "type": task.unit_type,
                        "point": list(task.point), "facing": (self.task_sequence + task.attempts) % 4,
                        "append": False}, f"{task.task_id}: {task.role}", task.task_id)

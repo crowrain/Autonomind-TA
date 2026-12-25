@@ -220,6 +220,75 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.tasks[first.task_id].last_error, "no_progress")
         self.assertIn(original, policy.blocked_points)
 
+    def test_builder_walking_to_a_distant_site_is_not_marked_no_progress(self):
+        # Regression for the 07eff9f0 defect: a builder assigned to a far site
+        # was failed as no_progress while it was still walking there, because
+        # the stall timer only refreshed on construction progress at the site.
+        policy = self.policy({"build_stall_ticks": 60})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        start = (100, 100)
+
+        def toward(fraction):
+            return (round(start[0] + (point[0] - start[0]) * fraction),
+                    round(start[1] + (point[1] - start[1]) * fraction))
+
+        # The builder closes on the site step by step; every step beats the
+        # previous best distance, so the stall timer keeps refreshing and the
+        # long walk is not failed as no_progress.
+        for tick, fraction in ((20, 0.25), (40, 0.5), (60, 0.75), (80, 0.9)):
+            policy.decide(observation([unit(1, "ARMCOM", toward(fraction))], tick), queues)
+            task = policy.tasks[first.task_id]
+            self.assertIsNone(task.last_error, f"unexpected stall at tick {tick}")
+            self.assertEqual(task.status, "assigned")
+        # Once the builder stops making headway it is stalled again, as before.
+        policy.decide(observation([unit(1, "ARMCOM", toward(0.9))], 150), queues)
+        self.assertEqual(policy.tasks[first.task_id].last_error, "no_progress")
+
+    def test_builder_jittering_in_place_is_marked_no_progress(self):
+        # A builder that oscillates around its start never closes on the site,
+        # so the stall timer must still fire even though the unit keeps moving.
+        policy = self.policy({"build_stall_ticks": 60})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        stalled = False
+        tick = 10
+        for step in range(40):
+            position = (100 + (step % 2) * 4, 100)
+            policy.decide(observation([unit(1, "ARMCOM", position)], tick), queues)
+            if policy.tasks[first.task_id].last_error == "no_progress":
+                stalled = True
+                break
+            tick += 10
+        self.assertTrue(stalled, "jittering builder was never marked no_progress")
+
+    def test_builder_detour_around_an_obstacle_is_not_marked_no_progress(self):
+        # A legitimate detour -- the builder steps away from the site to go
+        # around an obstacle -- must not be failed as no_progress as long as it
+        # closes on the site again within the stall window.
+        policy = self.policy({"build_stall_ticks": 60})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        start = (100, 100)
+
+        def toward(fraction):
+            return (round(start[0] + (point[0] - start[0]) * fraction),
+                    round(start[1] + (point[1] - start[1]) * fraction))
+
+        # Close on the site, step back to dodge an obstacle, then close again
+        # beyond the previous best; the stall timer must survive the detour.
+        for tick, fraction in ((20, 0.4), (40, 0.6), (60, 0.45), (80, 0.8)):
+            policy.decide(observation([unit(1, "ARMCOM", toward(fraction))], tick), queues)
+            task = policy.tasks[first.task_id]
+            self.assertIsNone(task.last_error, f"unexpected stall at tick {tick}")
+            self.assertEqual(task.status, "assigned")
+
     def test_factory_produces_builder_then_combat_without_duplicates(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
