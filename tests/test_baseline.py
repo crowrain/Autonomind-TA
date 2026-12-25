@@ -319,6 +319,59 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(task.status, "assigned")
             tick += 20
 
+    def test_builder_drift_without_substantial_progress_fails_on_total_ticks(self):
+        # The builder keeps nudge-closer (a pixel per sighting) so the stall
+        # timer never runs out, but it never really closes on the site. The
+        # build_total_ticks backstop must still fail it -- this is the guard
+        # against 1px drift (and long cycles) pinning the build slot forever.
+        policy = self.policy({"build_stall_ticks": 60, "build_total_ticks": 300})
+        commander = unit(1, "ARMCOM", (100, 100))
+        first = policy.decide(observation([commander]), {}).actions[0]
+        point = tuple(first.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        stalled_at = None
+        step = 0
+        tick = 10
+        while stalled_at is None and tick <= 600:
+            step += 1
+            policy.decide(observation([unit(1, "ARMCOM", (100 + step, 100))], tick), queues)
+            task = policy.tasks[first.task_id]
+            if task.last_error == "no_progress":
+                stalled_at = tick
+            tick += 10
+        self.assertIsNotNone(stalled_at, "backstop never fired on drift without substantial progress")
+        self.assertGreater(stalled_at, 300)  # the total-time cap, not an early stall
+
+    def test_builder_long_cycle_beyond_seen_window_fails_on_total_ticks(self):
+        # A cycle longer than the seen window keeps finding "new" ground after
+        # old positions are evicted, so revisit detection cannot fail it. Shrink
+        # the window so a 4-spot loop outgrows it; the build_total_ticks
+        # backstop must still catch it (the loop never closes on the site).
+        from autonomind import policy as policy_module
+        old_limit = policy_module._BUILDER_SEEN_LIMIT
+        policy_module._BUILDER_SEEN_LIMIT = 3
+        try:
+            policy = self.policy({"build_stall_ticks": 60, "build_total_ticks": 200})
+            commander = unit(1, "ARMCOM", (100, 100))
+            first = policy.decide(observation([commander]), {}).actions[0]
+            point = tuple(first.arguments["point"])
+            queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+            loop = [(100, 100), (120, 100), (120, 120), (100, 120)]
+            stalled_at = None
+            tick = 10
+            index = 0
+            while stalled_at is None and tick <= 500:
+                policy.decide(observation([unit(1, "ARMCOM", loop[index % 4])], tick), queues)
+                task = policy.tasks[first.task_id]
+                if task.last_error == "no_progress":
+                    stalled_at = tick
+                index += 1
+                tick += 10
+            self.assertIsNotNone(stalled_at, "backstop never fired on a cycle beyond the seen window")
+            self.assertGreater(stalled_at, 200)
+        finally:
+            policy_module._BUILDER_SEEN_LIMIT = old_limit
+
     def test_factory_produces_builder_then_combat_without_duplicates(self):
         policy = self.policy()
         commander = unit(1, "ARMCOM", (100, 100))
