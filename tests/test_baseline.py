@@ -2243,21 +2243,23 @@ class StrategyRevisionEightTests(unittest.TestCase):
         self.assertEqual(task.point, site)
         self.assertIsNone(task.last_error)
         # t=1840: the pause expired (720 > 600) and the threat is gone: the
-        # free retry returns the task to the queue with the site kept.
+        # free retry returns the task to the queue; the point is dropped so
+        # the retry re-sites through the full validation instead of walking
+        # into a possibly stale coordinate, and the attempt is given back.
         calm_q = {1: {"primary": [], "secondary": []}}
         decision = policy.decide(observation([moved_commander], tick=1840), calm_q)
         self.assertEqual(task.status, "pending")
         self.assertEqual(task.last_error, "order_wiped_by_defense")
-        self.assertEqual(task.point, site)
+        self.assertIsNone(task.point)
         self.assertNotIn(site, policy.blocked_points)
-        self.assertEqual(task.attempts, 1)  # the wipe did not burn an attempt
+        self.assertEqual(task.attempts, 0)  # the wipe did not burn an attempt
         # t=1960: the site is re-issued for free (the attempt grows only with
         # the new order, exactly as a fresh assignment would).
         decision = policy.decide(observation([moved_commander], tick=1960), calm_q)
         self.assertEqual(task.status, "assigned")
-        self.assertEqual(task.point, site)
+        self.assertEqual(task.point, site)  # re-sited to the same clean site
         self.assertEqual(task.builder_id, 1)
-        self.assertEqual(task.attempts, 2)
+        self.assertEqual(task.attempts, 1)  # net-zero across the free cycle
         self.assertEqual(task.order_tick, 1960)
         builds = [a for a in decision.actions if a.arguments.get("kind") == "build"]
         self.assertEqual(len(builds), 1)
@@ -2299,6 +2301,108 @@ class StrategyRevisionEightTests(unittest.TestCase):
         self.assertEqual(task.status, "pending")
         self.assertEqual(task.last_error, "missing_build_order")
         self.assertIn(site, policy.blocked_points)
+
+    def test_self_wipe_free_retries_not_charged_revision_eight(self):
+        # Review regression: "free" retries must not exhaust max_build_attempts.
+        # _issue_build charges one attempt per re-issue; the wipe branch gives
+        # it back (the defer() precedent), so the charged counter stays flat
+        # across free retries. Past the limit the normal accounting charges
+        # again and the task fails once the budget is spent -- bounded, never
+        # looping or halting forever.
+        from autonomind.policy import _SELF_WIPE_LIMIT
+        policy, commander = self.metal_policy(8)
+        site = policy.metal[0]
+        task = self.assign_metal_task(policy, commander, site, 900, 900)
+        calm_q = {1: {"primary": [], "secondary": []}}
+        tick = 1000
+        for cycle in range(_SELF_WIPE_LIMIT):
+            # A defence move wiped the order 700 ticks ago (pause expired).
+            policy._defense_wipes[1] = tick - 700
+            task.status, task.builder_id, task.point = "assigned", 1, site
+            task.order_tick = tick - 800
+            task.updated_tick = tick - 100  # stall backstop quiet
+            decision = policy.decide(observation([commander], tick), calm_q)
+            self.assertEqual(task.status, "pending")
+            self.assertEqual(task.last_error, "order_wiped_by_defense")
+            self.assertEqual(task.attempts, 0)  # charged back: 1 - 1
+            self.assertIsNone(task.point)  # no stale coordinates kept
+            self.assertNotIn(site, policy.blocked_points)
+            self.assertEqual(policy._self_wipes["build-001"], cycle + 1)
+            # The re-issue re-sites the clean site and restores the attempt
+            # (net-zero across the free cycle).
+            decision = policy.decide(observation([commander], tick + 120), calm_q)
+            self.assertEqual(task.status, "assigned")
+            self.assertEqual(task.attempts, 1)
+            self.assertEqual(task.point, site)
+            tick += 1000
+        # Past the limit the same wipe is charged: the site is blacklisted and
+        # the normal missing_build_order accounting applies.
+        policy._defense_wipes[1] = tick - 700
+        task.order_tick = tick - 800
+        task.updated_tick = tick - 100
+        decision = policy.decide(observation([commander], tick), calm_q)
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "missing_build_order")
+        self.assertIn(site, policy.blocked_points)
+        self.assertEqual(task.attempts, 1)  # the wipe itself does not charge
+        # With the attempt budget spent, the charged wipe fails the task.
+        task.status, task.builder_id, task.point = "assigned", 1, site
+        task.attempts = policy.config["max_build_attempts"]
+        task.order_tick = tick - 800
+        task.updated_tick = tick - 100
+        policy._defense_wipes[1] = tick - 700
+        decision = policy.decide(observation([commander], tick + 200), calm_q)
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.last_error, "missing_build_order")
+
+    def test_refused_or_deferred_defence_move_is_not_a_self_wipe_revision_eight(self):
+        # Review regression: the wipe record is formed from the defence action,
+        # but OA may refuse it or the step budget may defer it. A move that
+        # never applied cannot have cancelled the build order: the record is
+        # dropped (defer/reject), and the order keeps its normal attribution.
+        for outcome in ("deferred", "refused"):
+            with self.subTest(outcome=outcome):
+                policy, commander = self.metal_policy(8)
+                site = policy.metal[0]
+                task = self.assign_metal_task(policy, commander, site, 900, 900)
+                enemy = unit(50, "CORTHUD", (560, 500), owner=1)
+                build_q = {1: {"primary": [build_order("ARMMEX", site)], "secondary": []}}
+                # t=1000: the evade is formed while the order is live -> recorded.
+                decision = policy.decide(observation([commander, enemy], tick=1000), build_q)
+                self.assertEqual(policy._defense_wipes.get(1), 1000)
+                evade = next(a for a in decision.actions
+                             if a.arguments.get("kind") == "move" and a.arguments.get("units") == [1])
+                # The move never applied: defer (step budget) or refuse (OA).
+                if outcome == "deferred":
+                    policy.defer(evade)
+                else:
+                    policy.reject(evade, "the order was refused")
+                self.assertNotIn(1, policy._defense_wipes)
+                # t=1120: the order is still in the queue (the move did not
+                # cancel it); nothing to reconcile.
+                policy.decide(observation([commander], tick=1120), build_q)
+                self.assertEqual(task.status, "assigned")
+                self.assertIsNone(task.last_error)
+                # t=1240: the order vanished on its own (OA drop), no move in
+                # the queue: normal missing_build_order accounting charges it.
+                policy.decide(observation([commander], tick=1240),
+                              {1: {"primary": [], "secondary": []}})
+                self.assertEqual(task.last_error, "missing_build_order")
+                self.assertIn(site, policy.blocked_points)
+
+    def test_deferred_build_order_does_not_drop_wipe_record_revision_eight(self):
+        # The cancel hook guards on the action kind: a deferred build order is
+        # not a defence move and must not drop the record of a real wipe.
+        from autonomind.policy import Action
+        policy, commander = self.metal_policy(8)
+        site = policy.metal[0]
+        self.assign_metal_task(policy, commander, site, 900, 900)
+        policy._defense_wipes[1] = 1000
+        build_action = Action({"units": [1], "kind": "build", "type": "ARMMEX",
+                               "point": [site[0], 0, site[1]], "append": False},
+                              "build-001: metal", "build-001")
+        policy.defer(build_action)
+        self.assertEqual(policy._defense_wipes.get(1), 1000)
 
     def test_self_wipe_revision_seven_keeps_the_old_behaviour(self):
         # Replay compatibility: revision 7 charges the wiped order as
