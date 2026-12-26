@@ -2611,5 +2611,81 @@ class StrategyRevisionEightTests(unittest.TestCase):
         self.assertTrue(any("builder lost" in note for note in notes))
 
 
+class StrategyRevisionNineTests(unittest.TestCase):
+    """Revision 9 keeps every builder's idle work near the base."""
+
+    def test_constructor_repairs_only_near_base_revision_nine(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(5, "ARMCK", (120, 100))
+        near = unit(8, "ARMPW", (300, 140))
+        far = unit(9, "ARMPW", (1400, 1400))
+        near["health"], far["health"] = 200, 50
+        own = [commander, constructor, near, far]
+        for revision in (8, 9):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._ensure_roles(own)
+                policy._prev_health = {8: 300, 9: 300}
+                actions: list = []
+                policy._idle_builder_work(own, {5: constructor}, set(), {}, actions)
+                repairs = [a for a in actions if a.arguments.get("kind") == "repair"]
+                # Revision 8 lets the constructor walk to the most damaged
+                # distant unit; revision 9 chooses the near one instead.
+                self.assertEqual([a.arguments["target"] for a in repairs],
+                                 [9] if revision == 8 else [8])
+
+    def test_constructor_reclaim_and_idle_recall_stay_home_revision_nine(self):
+        data = dict(map_info())
+        data["features"] = [{"x": 1400, "z": 1400, "footprint_x": 2,
+                             "footprint_z": 2, "name": "Tree5"}]
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(5, "ARMCK", (1368, 1440))
+        own = [commander, constructor]
+        for revision in (8, 9):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander])
+                actions: list = []
+                policy._idle_builder_work(own, {5: constructor}, set(), {}, actions)
+                reclaims = [a for a in actions if a.arguments.get("kind") == "reclaim"]
+                moves = [a for a in actions if a.arguments.get("kind") == "move"]
+                if revision == 8:
+                    self.assertEqual([a.arguments["units"] for a in reclaims], [[5]])
+                    self.assertEqual(moves, [])
+                else:
+                    self.assertEqual(reclaims, [])
+                    self.assertEqual(len(moves), 1)
+                    self.assertEqual(moves[0].arguments["point"], [100, 100])
+
+    def test_constructor_recalls_stale_far_work_revision_nine(self):
+        for kind in ("RepairUnit", "Reclaim"):
+            with self.subTest(kind=kind):
+                data = dict(map_info())
+                data["features"] = [{"x": 1400, "z": 1400, "footprint_x": 2,
+                                     "footprint_z": 2, "name": "Tree5"}]
+                commander = unit(1, "ARMCOM", (100, 100))
+                constructor = unit(5, "ARMCK", (1368, 1440))
+                target = unit(9, "ARMPW", (1400, 1400))
+                own = [commander, constructor, target]
+                order = ({"kind": kind, "target": 9} if kind == "RepairUnit"
+                         else {"kind": kind, "point": [1416, 0, 1416]})
+                queues = {5: {"primary": [order], "secondary": []}}
+                for revision in (8, 9):
+                    with self.subTest(revision=revision):
+                        policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                        policy._ensure_roles([commander])
+                        policy._prev_health = {9: 300} if kind == "RepairUnit" else {}
+                        if kind == "RepairUnit":
+                            target["health"] = 50
+                        actions: list = []
+                        policy._idle_builder_work(own, {5: constructor}, set(), queues, actions)
+                        moves = [a for a in actions if a.arguments.get("kind") == "move"]
+                        if revision == 8:
+                            self.assertEqual(moves, [])
+                        else:
+                            self.assertEqual(len(moves), 1)
+                            self.assertEqual(moves[0].arguments["point"], [100, 100])
+
+
 if __name__ == "__main__":
     unittest.main()

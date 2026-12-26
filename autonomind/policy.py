@@ -254,11 +254,14 @@ class BaselinePolicy:
         # the whole match), and army attack/guard orders are batched per group
         # instead of one order per unit (the six-order step budget trickled
         # single-unit attacks). Journals recorded with revisions 1-6 replay
-        # with their recorded behaviour; revision 8 (new recordings) adds the
+        # with their recorded behaviour; revision 8 adds the
         # under-fire construction handling: self-wiped build orders are
         # retried bounded and free, an idle commander beyond the work radius
         # walks home, shipyard siting prefers enemy-free shelf-clean water,
         # and the post-death empty observation stops marking builders lost.
+        # Revision 9 (new recordings) extends the home-work boundary to
+        # dedicated constructors: their repair/reclaim orders otherwise drag
+        # them into enemy territory.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -1549,11 +1552,14 @@ class BaselinePolicy:
             # reclaim orders ended with his death at t90120; af8230bd likewise
             # at t66090). Losing the commander ends the match, so he only
             # repairs or reclaims within commander_build_range of the base --
-            # the same range that keeps his metal builds home -- while
-            # dedicated constructors stay unrestricted.
+            # the same range that keeps his metal builds home. Revisions 7-8
+            # apply this only to the commander for replay compatibility;
+            # revision 9 extends the boundary to dedicated constructors too.
+            is_commander = str(builder.get("type", "")).upper() == self.commander_type
             work_limit_sq = None
-            if (self.siting_revision >= 7 and self.base is not None
-                    and str(builder.get("type", "")).upper() == self.commander_type):
+            if (self.base is not None
+                    and (self.siting_revision >= 9
+                         or (self.siting_revision >= 7 and is_commander))):
                 work_limit_sq = self.config["commander_build_range"] ** 2
             orders = self._queue(queues, unit_id)
             damaged = sorted(
@@ -1621,7 +1627,9 @@ class BaselinePolicy:
                 if not self._has_point(orders, point, ("move",)):
                     actions.append(Action({"units": [unit_id], "kind": "move",
                                            "point": [point[0], point[1]], "append": False},
-                                          f"commander {unit_id} recalls from a repair target outside the work radius"))
+                                          (f"commander {unit_id} recalls from a repair target outside the work radius"
+                                           if is_commander else
+                                           f"builder {unit_id} recalls from work outside the home radius")))
             if (not issued and work_limit_sq is not None
                     and self.siting_revision >= 8 and self.base is not None
                     and self._distance(self.base, position) > work_limit_sq
@@ -1640,7 +1648,9 @@ class BaselinePolicy:
                 point = self.base
                 actions.append(Action({"units": [unit_id], "kind": "move",
                                        "point": [point[0], point[1]], "append": False},
-                                      f"commander {unit_id} returns to base from beyond the work radius"))
+                                      (f"commander {unit_id} returns to base from beyond the work radius"
+                                       if is_commander else
+                                       f"builder {unit_id} returns to base from beyond the home radius")))
 
     def _stale_repair(self, orders: list[dict[str, Any]], own: list[dict[str, Any]],
                       work_limit_sq: int) -> bool:
@@ -1664,6 +1674,14 @@ class BaselinePolicy:
                 target = next((unit for unit in own if unit.get("id") == order.get("target")), None)
                 if (target is not None
                         and self._distance(self.base, self._position(target)) > work_limit_sq):
+                    stale = True
+            elif self.siting_revision >= 9 and "reclaim" in kind:
+                # Revision 9 also recalls a constructor whose existing
+                # reclaim order points outside the home work radius.
+                point = order.get("point")
+                if (isinstance(point, list) and len(point) == 3
+                        and type(point[0]) is int and type(point[2]) is int
+                        and self._distance(self.base, (point[0], point[2])) > work_limit_sq):
                     stale = True
             elif (order.get("build") or "build" in kind
                   or any(piece in kind for piece in ("move", "attack", "guard", "patrol"))):

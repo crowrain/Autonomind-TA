@@ -174,7 +174,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # shore-reach check and enemy-structure metal memory; revision 5 adds
         # the shipyard plot-water check against the recorded elevation grid;
         # revision 6 ranks shipyard siting by reachable-shore approach distance
-        # over a widened search radius; revision 7 (new recordings) adds the
+        # over a widened search radius; revision 7 adds the
         # strategy behaviour on top: commander idle work kept within
         # commander_build_range of the base, reactive metal expansion while a
         # drained reserve shows demand, and batched army attack/guard orders.
@@ -184,8 +184,11 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # and a bounded pause), an idle commander beyond the work radius walks
         # home, shipyard siting prefers enemy-free shelf-clean water, and the
         # post-death empty observation no longer marks builders lost.
+        # Revision 9 keeps dedicated constructors' idle repair/reclaim work
+        # within the same home radius as the commander, preventing them from
+        # walking into enemy territory to repair a distant army unit.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 8
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 9
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
