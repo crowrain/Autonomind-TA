@@ -162,6 +162,7 @@ class Action:
     arguments: dict[str, Any]
     reason: str
     task_id: str | None = None
+    priority: bool = False
 
     @property
     def units(self) -> tuple[int, ...]:
@@ -264,6 +265,8 @@ class BaselinePolicy:
         # them into enemy territory.
         # Revision 10 keeps dedicated constructors' build tasks inside the
         # same home radius, eliminating solo trips to distant enemy territory.
+        # Revision 11 clears idle or reclaiming builders from the factory
+        # clearance zone before they can block production.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -1560,6 +1563,31 @@ class BaselinePolicy:
             if unit_id in assigned:
                 continue
             builder = builders[unit_id]
+            position = self._position(builder)
+            orders = self._queue(queues, unit_id)
+            if self.siting_revision >= 11 and factory_positions:
+                near = [fpos for fpos in factory_positions
+                        if self._distance(position, fpos) < clearance]
+                if near:
+                    kinds = [str(order.get("kind", "")).lower() for order in orders]
+                    busy = any(
+                        order.get("build") or any(
+                            piece in str(order.get("kind", "")).lower()
+                            for piece in ("build", "attack", "guard", "patrol", "repair"))
+                        for order in orders)
+                    if any("move" in kind for kind in kinds) or busy:
+                        continue
+                    # Revision 11: a reclaim target outside the clearance can
+                    # still leave a builder stuck on the spawn exit. Evict
+                    # idle/reclaiming builders before selecting new work.
+                    target = self._evict_point(position, near[0])
+                    if target is not None:
+                        if not self._has_point(orders, target, ("move",)):
+                            actions.append(Action({"units": [unit_id], "kind": "move",
+                                                   "point": [target[0], target[1]], "append": False},
+                                                  f"builder {unit_id} clears factory exit",
+                                                  priority=True))
+                        continue
             # Revision 7: the commander keeps his idle work near the base. The
             # repair order carries no distance limit, so a damaged army unit
             # away from home pulled him out, and the reclaim chains then held
@@ -1578,7 +1606,6 @@ class BaselinePolicy:
                     and (self.siting_revision >= 9
                          or (self.siting_revision >= 7 and is_commander))):
                 work_limit_sq = self.config["commander_build_range"] ** 2
-            orders = self._queue(queues, unit_id)
             damaged = sorted(
                 (unit for unit in own if unit.get("build") == 100
                  and unit["id"] != unit_id and unit["id"] not in repaired
@@ -1597,7 +1624,6 @@ class BaselinePolicy:
                                            "append": False},
                                           f"builder {unit_id} repairs damaged unit {target}"))
                 continue
-            position = self._position(builders[unit_id])
             # The exit check and reclaim selection must agree on which work
             # this builder can do. Keep the shared centers intact for the
             # unrestricted constructors and legacy revisions.

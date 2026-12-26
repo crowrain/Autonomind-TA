@@ -1178,6 +1178,44 @@ class FactoryExitGuardTests(unittest.TestCase):
         self.assertEqual(len([a for a in actions if a.arguments.get("kind") == "reclaim"]), 1)
         self.assertEqual(len([a for a in actions if a.arguments.get("kind") == "move"]), 0)
 
+    def test_builder_with_reclaim_work_evicted_revision_eleven(self):
+        info = map_info()
+        info["features"] = [{"x": 600, "z": 600, "footprint_x": 1, "footprint_z": 1, "name": "Tree"}]
+        for revision in (10, 11):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), info, siting_revision=revision)
+                policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+                factory = unit(4, "ARMLAB", (500, 500))
+                builder = unit(6, "ARMCK", (520, 510))
+                own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+                actions = []
+                policy._idle_builder_work(own, {6: builder}, set(), {}, actions)
+                reclaims = [a for a in actions if a.arguments.get("kind") == "reclaim"]
+                moves = [a for a in actions if a.arguments.get("kind") == "move"]
+                if revision == 10:
+                    self.assertEqual(len(reclaims), 1)
+                    self.assertEqual(moves, [])
+                else:
+                    self.assertEqual(reclaims, [])
+                    self.assertEqual(len(moves), 1)
+                    tx, tz = moves[0].arguments["point"]
+                    self.assertGreater(policy._distance((tx, tz), (500, 500)),
+                                       policy.config["factory_clear_radius"] ** 2)
+
+    def test_revision_eleven_evicts_repeating_reclaim_order(self):
+        info = map_info()
+        info["features"] = [{"x": 600, "z": 600, "footprint_x": 1, "footprint_z": 1, "name": "Tree"}]
+        policy = BaselinePolicy(catalog(), info, siting_revision=11)
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        factory = unit(4, "ARMLAB", (500, 500))
+        builder = unit(6, "ARMCK", (520, 510))
+        own = [unit(1, "ARMCOM", (100, 100)), factory, builder]
+        queues = {6: {"primary": [{"kind": "Reclaim", "point": [608, 0, 608]}], "secondary": []}}
+        actions = []
+        policy._idle_builder_work(own, {6: builder}, set(), queues, actions)
+        self.assertEqual(len([a for a in actions if a.arguments.get("kind") == "move"]), 1)
+        self.assertEqual([a for a in actions if a.arguments.get("kind") == "reclaim"], [])
+
     def test_builder_outside_factory_not_evicted(self):
         policy = BaselinePolicy(catalog(), map_info())
         policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
@@ -1584,6 +1622,36 @@ class NavalReadinessTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_priority_action_is_applied_before_step_budget(self):
+        from autonomind.policy import Action
+
+        class FakeClient:
+            def __init__(self):
+                self.issued = []
+
+            async def tool(self, name, arguments):
+                if name == "orders.issue":
+                    self.issued.append(arguments)
+                    return {"applied_tick": 1}
+                return {"ran": arguments["ticks"], "tick": arguments["ticks"]}
+
+        policy = BaselinePolicy(catalog(), map_info())
+        actions = [Action({"units": [index], "kind": "move", "point": [index, index]}, str(index))
+                   for index in range(7)]
+        actions[-1] = Action(actions[-1].arguments, actions[-1].reason, priority=True)
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(Path(directory) / "run.jsonl")
+            await apply_actions(client, policy, journal, actions, 0, 30)
+            journal.close()
+            records = [json.loads(line) for line in
+                       (Path(directory) / "run.jsonl").read_text().splitlines()]
+        self.assertEqual(client.issued[0]["units"], [6])
+        self.assertEqual(len(client.issued), 6)
+        deferred = [record for record in records if record["kind"] == "order_deferred"]
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(deferred[0]["data"]["arguments"]["units"], [5])
+
     async def test_clock_may_stop_early_at_game_over(self):
         self.assertEqual(validate_step({"ran": 7, "tick": 37}, 30, 30), 7)
         with self.assertRaises(MCPError):

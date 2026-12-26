@@ -84,6 +84,7 @@ async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journ
     """Apply orders and advance the clock, separating refusals from unknown outcomes."""
     # OA 0.9.8 accepts at most eight held calls, including clock.step.
     # Leave one extra slot available and reconsider unsent actions next observation.
+    actions = sorted(actions, key=lambda action: not action.priority)
     actions, deferred = actions[:6], actions[6:]
     for action in deferred:
         policy.defer(action)
@@ -188,8 +189,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # within the same home radius as the commander, preventing them from
         # walking into enemy territory to repair a distant army unit.
         # Revision 10 also keeps their build tasks inside that home radius.
+        # Revision 11 evicts idle or reclaiming builders from the factory
+        # clearance zone before assigning new work, preventing spawn blockage.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 10
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 11
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
