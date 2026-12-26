@@ -1336,6 +1336,74 @@ class NavalReadinessTests(unittest.TestCase):
         point = policy._shipyard_point([commander, blocker], [])
         self.assertLessEqual(policy._distance(point, (1376, 96)), 160 ** 2)
 
+    def shore_clip_maps(self):
+        """Ice Scream-like two-grid map for the plot-water regression.
+
+        The 48px metal grid carries a deep channel (cells x 26-29, z 9-13);
+        the recorded 64px elevation grid carries the same channel (cells
+        x 20-24) plus one shore cell (19,8) sampling height 33 -- above the
+        sea - MinWaterDepth threshold of 25. Mirrors the confirmed build-004
+        failure: the metal grid's deep-water ring around (1320,504) samples
+        all-deep cells, but the snapped 8x8 (128px) yard footprint overlaps
+        the shore cell, and OA validates every footprint plot with high_height
+        (the plot and its east/south/south-east neighbours), so the shore plot
+        inside the window refuses the yard after the builder's walk.
+        """
+        sea = 55
+        metal_heights = [0 if 26 <= cx <= 29 and 9 <= cz <= 13 else 100
+                         for cz in range(64) for cx in range(64)]
+        metal = {"width": 3072, "height": 3072, "cell": 48, "cells_x": 64,
+                 "cells_z": 64, "sea": sea, "heights": metal_heights, "metal": []}
+        terrain_heights = [0 if 20 <= cx <= 24 else 100 for cz in range(48) for cx in range(48)]
+        terrain_heights[8 * 48 + 19] = 33  # shore notch west of the channel
+        terrain = {"width": 3072, "height": 3072, "cell": 64, "cells_x": 48,
+                   "cells_z": 48, "sea": sea, "heights": terrain_heights, "metal": []}
+        return metal, terrain
+
+    def test_shipyard_point_revision_four_still_sites_the_shore_plot(self):
+        # Replay compatibility: revision 4 keeps the pre-fix siting, so a
+        # journal recorded with it replays unchanged even though OA refuses
+        # the site.
+        metal, terrain = self.shore_clip_maps()
+        policy = BaselinePolicy(naval_catalog(), metal, terrain=terrain, siting_revision=4)
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        self.assertEqual(policy._shipyard_point([], [], "ARMSY"), (1320, 504))
+
+    def test_shipyard_point_revision_five_moves_off_the_shore_plot(self):
+        # build-004 regression (Ice Scream af8230bd): the 48px ring sampled
+        # deep centres around (4056,9240) but the snapped footprint clipped
+        # the shore; OA refused the yard after the commander's walk and the
+        # order vanished (missing_build_order). Revision 5 checks the
+        # recorded elevation grid against the snapped footprint and sites the
+        # next deep cell clear of the shore instead.
+        metal, terrain = self.shore_clip_maps()
+        policy = BaselinePolicy(naval_catalog(), metal, terrain=terrain, siting_revision=5)
+        policy._ensure_roles([unit(1, "ARMCOM", (100, 100))])
+        point = policy._shipyard_point([], [], "ARMSY")
+        self.assertIsNotNone(point)
+        self.assertEqual(point, (1368, 504))
+
+    def test_shipyard_point_revision_five_keeps_open_deep_water_sites(self):
+        # No false rejections on open water: with a single grid the deep-water
+        # ring covers the whole snapped footprint, so revision 5 sites exactly
+        # what revision 4 sites.
+        data = water_map_info()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        picked = []
+        for revision in (4, 5):
+            policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+            policy._ensure_roles([commander])
+            picked.append(policy._shipyard_point([commander], []))
+        self.assertEqual(picked[0], picked[1])
+        self.assertIsNotNone(picked[0])
+
+    def test_yard_plot_water_ok_fails_open_without_elevation_grid(self):
+        # A map without a usable elevation grid keeps the older check: the
+        # helper cannot judge the plots and must not refuse the yard.
+        data = {"width": 2048, "height": 2048, "cell": 64, "metal": []}
+        policy = BaselinePolicy(naval_catalog(), data, siting_revision=5)
+        self.assertTrue(policy._yard_plot_water_ok((1376, 736), "ARMSY"))
+
     def test_shipyard_point_needs_wide_water(self):
         # A shore-hugging channel leaves no room for the shipyard footprint, so
         # OA would refuse the site and the policy must not pick it.

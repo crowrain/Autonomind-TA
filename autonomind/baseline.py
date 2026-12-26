@@ -151,10 +151,12 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # carry no siting_revision and must replay with the legacy grid and
         # unguarded shipyard siting; revision 2 adds the finest-fit grid and
         # shipyard guard; revision 3 adds the build-site slope proxy;
-        # revision 4 (new recordings) adds the footprint-exact feature check,
-        # the shipyard shore-reach check and enemy-structure metal memory.
-        # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 4
+        # revision 4 adds the footprint-exact feature check, the shipyard
+        # shore-reach check and enemy-structure metal memory; revision 5 (new
+        # recordings) adds the shipyard plot-water check against the recorded
+        # elevation grid. Each older revision keeps its own behaviour so
+        # replay stays exact.
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 5
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
