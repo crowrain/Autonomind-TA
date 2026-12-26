@@ -1707,6 +1707,7 @@ class BaselinePolicy:
 
     def reject(self, action: Action, reason: str) -> None:
         """Apply a known OA refusal; transport-unknown outcomes never call this."""
+        self._cancel_defence_wipe(action)
         if action.task_id is not None:
             task = self.tasks[action.task_id]
             if task.point is not None:
@@ -1721,8 +1722,23 @@ class BaselinePolicy:
         if arguments.get("kind") == "factory" and len(units) == 1:
             self.rejected_production.add((units[0], str(arguments.get("type", "")).upper()))
 
+    def _cancel_defence_wipe(self, action: Action) -> None:
+        """Revision 8: drop a pending self-wipe record for a move that never
+        applied. A defence move OA refused (reject) or the step budget
+        deferred (defer) was never issued, so it cannot have cancelled a
+        build order; without this the order would be attributed to a move
+        that never happened. Only recorded builders (assigned tasks whose
+        build order was live when the move was formed) can match."""
+        if not self._defense_wipes:
+            return
+        if action.arguments.get("kind") != "move":
+            return
+        for unit_id in action.arguments.get("units", []):
+            self._defense_wipes.pop(unit_id, None)
+
     def defer(self, action: Action) -> None:
         """Undo the local reservation for a build order that was not sent."""
+        self._cancel_defence_wipe(action)
         if action.task_id is None:
             return
         task = self.tasks[action.task_id]
@@ -2157,14 +2173,18 @@ class BaselinePolicy:
             # build order (append=false replaces the queue). When that
             # happened after this order was issued, hold the task for a
             # bounded pause while the defence move is fresh -- the builder is
-            # evading and cannot build anyway -- then retry the same site for
-            # free: the site was never bad, so it is not blacklisted and no
-            # attempt is burned (Ice Scream 42dcf2bd build-018 / 8c4f74a1
+            # evading and cannot build anyway -- then retry for free: the site
+            # was never bad, so it is not blacklisted, the attempt is given
+            # back, and the point is dropped so the retry re-sites through the
+            # full validation (Ice Scream 42dcf2bd build-018 / 8c4f74a1
             # build-014: the evade fired twice per battle under fire, and each
             # missing_build_order wasted an attempt and a good site while the
-            # assault continued). Past _SELF_WIPE_LIMIT free retries the
-            # normal missing_build_order accounting resumes, so a task under
-            # sustained fire still fails bounded instead of halting forever.
+            # assault continued). A defence move OA refused or the step budget
+            # deferred never applied, so _cancel_defence_wipe drops its record
+            # and the order keeps its normal attribution. Past _SELF_WIPE_LIMIT
+            # free retries the normal missing_build_order accounting resumes,
+            # so a task under sustained fire still fails bounded instead of
+            # halting forever.
             if (task.status == "assigned" and task.builder_id is not None and task.point is not None
                     and self.siting_revision >= 8):
                 builder_id = task.builder_id
@@ -2175,8 +2195,20 @@ class BaselinePolicy:
                         continue
                     if self._self_wipes.get(task.task_id, 0) < _SELF_WIPE_LIMIT:
                         self._self_wipes[task.task_id] = self._self_wipes.get(task.task_id, 0) + 1
+                        # The retry is genuinely free: _issue_build charges one
+                        # attempt per re-issue, so give it back here (the
+                        # defer() precedent) -- otherwise the "free" retries
+                        # would still exhaust max_build_attempts. The point is
+                        # dropped rather than kept: a pending task re-sites
+                        # through the full validation (a remembered enemy hold
+                        # or a new contested frame near the old point is
+                        # refused instead of walked into as a stale
+                        # coordinate), and the site stays out of the blacklist
+                        # because it was never bad.
+                        task.attempts = max(0, task.attempts - 1)
                         task.status = "pending"
                         task.builder_id = None
+                        task.point = None
                         task.last_error = "order_wiped_by_defense"
                         task.updated_tick = tick
                         assigned_builders.discard(builder_id)
