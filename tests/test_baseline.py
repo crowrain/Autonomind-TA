@@ -1420,6 +1420,124 @@ class NavalReadinessTests(unittest.TestCase):
         policy._ensure_roles([commander])
         self.assertIsNone(policy._shipyard_point([commander], []))
 
+    def barrier_lake_maps(self):
+        """Ice Scream-like two-basin map for the approach-distance regression.
+
+        The base stands on a plateau (h=100). A deep channel (x 25-28, z
+        6-13) lies across the plateau's east cliff (x=21, h=185): the only
+        builder-reachable dry shore is the terrace (x 22-24), reached through
+        a long south detour -- the lowland strip (z 16-17) connects to the
+        plateau only at x 10-12. A deep lake (x 12-15, z 0-2) sits on the
+        plateau's north rim with its dry shore steps from the base. The
+        channel is nearer in a straight line; the lake is nearer on foot.
+        Mirrors Ice Scream fb56e33a build-004, where the nearest channel site
+        cost a 7064px walk for a 1894px displacement while a farther lake on
+        the same water body took half the ticks (stepped-clock experiment on
+        OA 0.9.8, seed 4242).
+        """
+        sea = 70
+        nx = nz = 48
+        heights = [100] * (nx * nz)
+
+        def cut(cx0, cx1, cz0, cz1, h):
+            for cx in range(cx0, cx1 + 1):
+                for cz in range(cz0, cz1 + 1):
+                    heights[cz * nx + cx] = h
+
+        cut(12, 15, 0, 2, 0)      # lake on the plateau's north rim
+        cut(21, 21, 5, 15, 185)   # plateau east cliff
+        cut(22, 24, 5, 15, 90)    # terrace east of the cliff
+        cut(25, 28, 6, 13, 0)     # channel across the cliff
+        cut(10, 24, 16, 17, 90)   # lowland strip south of the plateau
+        cut(13, 24, 16, 16, 185)  # the strip connects to the plateau at x 10-12 only
+        return {"width": nx * 64, "height": nz * 64, "cell": 64,
+                "cells_x": nx, "cells_z": nz, "sea": sea, "heights": heights,
+                "metal": [{"x": 6, "z": 6, "amount": 400}]}
+
+    def test_shipyard_point_revision_six_prefers_reachable_shore_over_nearest(self):
+        # fb56e33a build-004 regression (Ice Scream): the nearest deep-water
+        # block sat across the plateau cliff, and the walk to it looped 3.7x
+        # the straight-line distance (~7000 ticks before the yard broke
+        # ground). Revision 6 ranks candidates by the reachable-shore approach
+        # distance, so the nearer-on-foot lake wins even though the channel is
+        # nearer in a straight line. The ranking is a coarse-grid heuristic,
+        # not a path guarantee; the stepped-clock experiment on OA 0.9.8
+        # (seed 4242) confirmed the direction of the effect on the real map.
+        data = self.barrier_lake_maps()
+        policies = {}
+        for revision in (5, 6):
+            policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+            policy._ensure_roles([unit(1, "ARMCOM", (1200, 800))])
+            policies[revision] = policy
+        point5 = policies[5]._shipyard_point([unit(1, "ARMCOM", (1200, 800))], [])
+        point6 = policies[6]._shipyard_point([unit(1, "ARMCOM", (1200, 800))], [])
+        # Revision 5 sites the channel (straight-line nearest); revision 6 the
+        # lake (flood-nearest shore).
+        self.assertGreaterEqual(point5[0], 25 * 64)
+        self.assertLessEqual(point6[0], 16 * 64)
+        # The revision-6 pick's shore is nearer on the reachable flood.
+        self.assertLess(policies[6]._shore_reach_dist(point6, 128),
+                        policies[5]._shore_reach_dist(point5, 128))
+
+    def test_shipyard_point_revision_six_matches_distance_pick_on_flat_map(self):
+        # No cliffs, no detours: the reachable-shore distance grows with the
+        # straight-line distance, so revision 6 sites exactly what revision 5
+        # sites -- the ranking change must not move yards on simple maps.
+        data = water_map_info()
+        picked = []
+        for revision in (5, 6):
+            policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+            commander = unit(1, "ARMCOM", (1200, 100))
+            policy._ensure_roles([commander])
+            picked.append(policy._shipyard_point([commander], []))
+        self.assertEqual(picked[0], picked[1])
+        self.assertIsNotNone(picked[0])
+
+    def test_shipyard_point_revision_six_widens_search_radius(self):
+        # The quickest shore can lie past shipyard_build_range: revision 6
+        # searches to _SHIPYARD_APPROACH_RANGE so a reachable lake farther out
+        # is still sited instead of the search coming up empty.
+        nx = nz = 64
+        heights = [0 if 40 <= cx <= 43 and 10 <= cz <= 13 else 100
+                   for cz in range(nz) for cx in range(nx)]
+        data = {"width": nx * 64, "height": nz * 64, "cell": 64,
+                "cells_x": nx, "cells_z": nz, "sea": 70, "heights": heights,
+                "metal": []}
+        commander = unit(1, "ARMCOM", (200, 100))
+        near = BaselinePolicy(naval_catalog(), data, siting_revision=5)
+        near._ensure_roles([commander])
+        self.assertIsNone(near._shipyard_point([commander], []))
+        far = BaselinePolicy(naval_catalog(), data, siting_revision=6)
+        far._ensure_roles([commander])
+        point = far._shipyard_point([commander], [])
+        self.assertIsNotNone(point)
+        self.assertGreaterEqual(point[0], 40 * 64)
+
+    def test_shipyard_point_revision_six_fails_closed_without_flood(self):
+        # Without a usable elevation flood there is no approach distance to
+        # rank by; revision 6 keeps revision 5's outcome instead of guessing
+        # (no grid -> no deep-water cells at all; base on water -> no shore).
+        gridless = {"width": 2048, "height": 2048, "cell": 64, "metal": []}
+        for revision in (5, 6):
+            policy = BaselinePolicy(naval_catalog(), gridless, siting_revision=revision)
+            commander = unit(1, "ARMCOM", (1200, 100))
+            policy._ensure_roles([commander])
+            self.assertIsNone(policy._shipyard_point([commander], []))
+        water_base = water_map_info()
+        for revision in (5, 6):
+            policy = BaselinePolicy(naval_catalog(), water_base, siting_revision=revision)
+            commander = unit(1, "ARMCOM", (1400, 100))  # cell 21: open water
+            policy._ensure_roles([commander])
+            self.assertIsNone(policy._shipyard_point([commander], []))
+
+    def test_reachable_dist_map_matches_reachable_cells(self):
+        # The revision-6 distance flood and the reachability set must stay the
+        # same ground: one flood, two views.
+        policy = BaselinePolicy(naval_catalog(), self.barrier_lake_maps())
+        commander = unit(1, "ARMCOM", (1200, 800))
+        policy._ensure_roles([commander])
+        self.assertEqual(set(policy._reachable_dist_map()), policy._reachable_cells())
+
     def test_shipyard_produces_warships(self):
         policy = self.policy()
         shipyard = unit(2, "ARMSY", (1312, 96))

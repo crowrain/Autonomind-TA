@@ -65,6 +65,20 @@ _ENEMY_BLOCK_RADIUS_SQ = 96 ** 2
 # while refusing Ice Scream's channel, so the task fails at once instead of
 # stranding builders and burning sites.
 _SHIPYARD_SHORE_REACH_SQ = 128 ** 2
+# Revision 6 widens the shipyard search and ranks candidates by the
+# reachable-shore approach distance (the builder flood's cell distance to the
+# nearest dry cell within the shore reach) instead of the straight line: the
+# nearest deep-water block is not the quickest to reach. On Ice Scream the
+# closest channel site sits across the plateau cliff whose only walkable
+# approach loops south and west (fb56e33a build-004: a 7064px walk for a
+# 1894px displacement, ~7000 ticks before the yard broke ground), while a
+# lake 2674px away with a gentle plateau approach took ~3000 ticks (stepped-
+# clock experiment on OA 0.9.8, seed 4242). 3200px reaches the alternative
+# water bodies around an Ice Scream-like base without searching the whole
+# map. Kept a module constant rather than a config key: the policy config is
+# part of the replay fingerprint, and a new key would break replaying
+# journals recorded before this revision.
+_SHIPYARD_APPROACH_RANGE = 3200
 
 
 class BaselineError(ValueError):
@@ -185,7 +199,9 @@ class BaselinePolicy:
         # unguarded shipyard siting, 2 = finest-fit grid + own-unit guard,
         # 3 = build-site slope proxy, 4 = footprint-exact feature check,
         # shipyard shore reach and enemy-structure metal memory, 5 = shipyard
-        # plot-water check against the recorded elevation grid.
+        # plot-water check against the recorded elevation grid, 6 = shipyard
+        # siting ranked by reachable-shore approach distance over a widened
+        # search radius.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -267,6 +283,7 @@ class BaselinePolicy:
         self._water_cache: set[tuple[int, int]] | None = None
         self._deep_water_cache: set[tuple[int, int]] | None = None
         self._reachable_cache: set[tuple[int, int]] | None = None
+        self._reachable_dist_cache: dict[tuple[int, int], int] | None = None
         self._prev_combat_count: int | None = None
         self._combat_output_tick: int = 0
         self._factory_stall_notified = False
@@ -584,6 +601,49 @@ class BaselinePolicy:
                 queue.append((nx2, nz2))
         return cells
 
+    def _reachable_dist_map(self) -> dict[tuple[int, int], int]:
+        """Flood distance in 4-neighbour cells from the base over the same dry,
+        builder-reachable ground as ``_reachable_cells``.
+
+        Revision 6 ranks shipyard candidates by this: the walk a builder makes
+        to a shore follows reachable ground, not the straight line, and the
+        nearest deep-water block can sit across a cliff whose only reachable
+        approach is a long detour (Ice Scream build-004). Same flood, same
+        parameters as ``_reachable_cells`` -- only the distance is kept.
+        """
+        if self._reachable_dist_cache is not None:
+            return self._reachable_dist_cache
+        dist: dict[tuple[int, int], int] = {}
+        self._reachable_dist_cache = dist
+        info = self.terrain_map
+        heights = info.get("heights")
+        nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+        if (not isinstance(heights, list) or type(nx) is not int or type(nz) is not int
+                or type(sea) is not int or type(cell) is not int or cell <= 0
+                or len(heights) != nx * nz or self.base is None):
+            return dist
+        max_climb = self.config["builder_max_climb"]
+        start = (self.base[0] // cell, self.base[1] // cell)
+        if not (0 <= start[0] < nx and 0 <= start[1] < nz) or heights[start[1] * nx + start[0]] < sea:
+            return dist
+        dist[start] = 0
+        queue = [start]
+        head = 0
+        while head < len(queue):
+            cx, cz = queue[head]
+            head += 1
+            height = heights[cz * nx + cx]
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx2, nz2 = cx + dx, cz + dz
+                if not (0 <= nx2 < nx and 0 <= nz2 < nz) or (nx2, nz2) in dist:
+                    continue
+                other = heights[nz2 * nx + nx2]
+                if other < sea or abs(other - height) > max_climb:
+                    continue
+                dist[(nx2, nz2)] = dist[(cx, cz)] + 1
+                queue.append((nx2, nz2))
+        return dist
+
     def _near_water(self, point: Point, margin: int) -> bool:
         """True when a water cell centre lies within `margin` pixels of `point`."""
         cell = self.metal_map.get("cell")
@@ -857,7 +917,11 @@ class BaselinePolicy:
         lie in water deep enough for the yard (MinWaterDepth), so shallow
         coastal water and shore-clipping footprints are both refused. Require a
         block of deep water around the site wide enough for the 8x8 footprint,
-        nearest first.
+        nearest first. Revision 6 instead ranks the surviving sites by the
+        reachable-shore approach distance: the nearest deep-water block is not
+        always the quickest to reach, and a site across a cliff can cost the
+        builder a walk several times the straight-line distance (Ice Scream
+        build-004).
         """
         if self.base is None:
             return None
@@ -868,7 +932,10 @@ class BaselinePolicy:
         # The coast can lie well past the ground build range: the constructor
         # walks to the waterline and builds from the shore, so search with the
         # wider shipyard reach; the nearest deep-water block still wins.
-        radius = self.config["shipyard_build_range"]
+        # Revision 6 searches further still and lets the approach distance
+        # decide, because the quickest shore may lie past the nearest block.
+        radius = (self.config["shipyard_build_range"] if self.siting_revision < 6
+                  else _SHIPYARD_APPROACH_RANGE)
         clearance = max(1, self.config["shipyard_water_clearance"] // cell)
         footprint = _BUILDING_FOOTPRINTS.get(str(unit_type or "").upper())
         size = max(footprint) * _PLOT_PIXELS if footprint else 8 * _PLOT_PIXELS
@@ -880,7 +947,9 @@ class BaselinePolicy:
         # restores the old behaviour instead of siteing nothing.
         # Revision 1 (legacy replay) keeps the single unguarded pass.
         for guarded in ((True, False) if self.siting_revision >= 2 else (False,)):
-            best: tuple[int, Point] | None = None
+            # Revision <6 ranks by (distance, point); revision 6 by
+            # (approach, distance, point). Both are ordered tuples.
+            best: tuple[Any, ...] | None = None
             for cx, cz in water:
                 point = (cx * cell + cell // 2, cz * cell + cell // 2)
                 px, pz = point
@@ -918,12 +987,71 @@ class BaselinePolicy:
                 # any recorded elevation cell sampling shallower water.
                 if self.siting_revision >= 5 and not self._yard_plot_water_ok(point, unit_type):
                     continue
-                rank = (distance, point)
+                # Revision 6: rank by the reachable-shore approach distance --
+                # the builder flood's cell distance to the nearest dry cell
+                # within the shore reach -- instead of the straight line. The
+                # revision-4 shore check above already refuses candidates with
+                # no reachable shore, so the None guard only re-checks what the
+                # gate filtered. Ties fall back to the straight-line distance,
+                # then the point, keeping the choice deterministic. This is a
+                # heuristic proxy for OA's route search (a coarse 64px flood
+                # over representative heights), not a guarantee of the walk;
+                # it was validated on Ice Scream seed 4242 against stepped-
+                # clock walks on OA 0.9.8.
+                if self.siting_revision >= 6:
+                    approach = self._shore_reach_dist(point, size)
+                    if approach is None:
+                        continue
+                    rank = (approach, distance, point)
+                else:
+                    rank = (distance, point)
                 if best is None or rank < best:
                     best = rank
             if best is not None:
-                return best[1]
+                # The point is the last element of every rank tuple:
+                # (distance, point) below revision 6, (approach, distance,
+                # point) from revision 6 on.
+                return best[-1]
         return None
+
+    def _shore_reach_dist(self, point: Point, size: int) -> int | None:
+        """Flood distance of the nearest builder-reachable dry cell within the
+        shore reach of the footprint centred on `point`, or None when no such
+        cell exists.
+
+        The distance form of ``_shore_reachable``: revision 6 ranks shipyard
+        candidates by it, so the walk the builder actually makes -- over
+        reachable ground, around cliffs -- decides the siting instead of the
+        straight-line distance to the water.
+        """
+        reachable = self._reachable_dist_map()
+        if not reachable:
+            return None
+        info = self.terrain_map
+        cell = info.get("cell")
+        if type(cell) is not int or cell <= 0:
+            return None
+        half = size // 2
+        x0, x1 = point[0] - half, point[0] + half
+        z0, z1 = point[1] - half, point[1] + half
+        margin = int(math.sqrt(_SHIPYARD_SHORE_REACH_SQ))
+        cx0 = max(0, (x0 - margin) // cell)
+        cx1 = min(info.get("cells_x", 0) - 1, (x1 + margin) // cell)
+        cz0 = max(0, (z0 - margin) // cell)
+        cz1 = min(info.get("cells_z", 0) - 1, (z1 + margin) // cell)
+        best = None
+        for cz in range(cz0, cz1 + 1):
+            for cx in range(cx0, cx1 + 1):
+                distance = reachable.get((cx, cz))
+                if distance is None:
+                    continue
+                px, pz = cx * cell + cell // 2, cz * cell + cell // 2
+                dx = max(x0 - px, 0, px - x1)
+                dz = max(z0 - pz, 0, pz - z1)
+                if dx * dx + dz * dz <= _SHIPYARD_SHORE_REACH_SQ:
+                    if best is None or distance < best:
+                        best = distance
+        return best
 
     def _shore_reachable(self, point: Point, size: int) -> bool:
         """True when dry, builder-reachable ground lies within the shore reach
@@ -935,31 +1063,7 @@ class BaselinePolicy:
         that cannot wade to it, and siting it wastes the builder's walk and
         the site (blocked_points) for an order OA will refuse.
         """
-        reachable = self._reachable_cells()
-        if not reachable:
-            return False
-        info = self.terrain_map
-        cell = info.get("cell")
-        if type(cell) is not int or cell <= 0:
-            return False
-        half = size // 2
-        x0, x1 = point[0] - half, point[0] + half
-        z0, z1 = point[1] - half, point[1] + half
-        margin = int(math.sqrt(_SHIPYARD_SHORE_REACH_SQ))
-        cx0 = max(0, (x0 - margin) // cell)
-        cx1 = min(info.get("cells_x", 0) - 1, (x1 + margin) // cell)
-        cz0 = max(0, (z0 - margin) // cell)
-        cz1 = min(info.get("cells_z", 0) - 1, (z1 + margin) // cell)
-        for cz in range(cz0, cz1 + 1):
-            for cx in range(cx0, cx1 + 1):
-                if (cx, cz) not in reachable:
-                    continue
-                px, pz = cx * cell + cell // 2, cz * cell + cell // 2
-                dx = max(x0 - px, 0, px - x1)
-                dz = max(z0 - pz, 0, pz - z1)
-                if dx * dx + dz * dz <= _SHIPYARD_SHORE_REACH_SQ:
-                    return True
-        return False
+        return self._shore_reach_dist(point, size) is not None
 
     def _yard_plot_water_ok(self, point: Point, unit_type: str | None) -> bool:
         """True when no coarse terrain cell overlapping the yard's snapped
