@@ -1512,5 +1512,192 @@ class BaselineChunksTests(unittest.TestCase):
         self.assertEqual(baseline_chunks(args), UNTIL_GAME_OVER_TICKS // 120 + 1)
 
 
+class SitingRevisionFourTests(unittest.TestCase):
+    """Revision-4 siting: footprint-exact features, shipyard shore reach and
+    enemy-structure metal memory. Regressions from the 2026-12-26 control runs
+    (The Pass 4fbd92c0, Ice Scream bd173a82): missing_build_order vanished
+    build orders and no_available_site exhausted metal/shipyard sites."""
+
+    def enemy_metal_catalog(self):
+        types = [dict(record) for record in catalog()["types"]]
+        types.append({"type": "CORMEX", "builds": [], "weapons": [], "speed": 0})
+        return {"types": types}
+
+    def channel_map_info(self):
+        """2048x2048 map: dry land, a shallow shelf, a deep channel, shelf, land.
+
+        The deep channel (cells x 10..21) fits a shipyard footprint, but the
+        dry shore stands 320px from any footprint that fits: the shelf between
+        them is water a constructor cannot wade (ARMCK MaxWaterDepth 25
+        against the shelf and channel-edge depths). Revision 4 refuses to site
+        there; older revisions keep the old behaviour for replay.
+        """
+        nx = nz = 32
+        sea = 70
+
+        def height(cx):
+            if cx < 6 or cx > 25:
+                return 100    # dry land
+            if cx < 10 or cx > 21:
+                return 50     # shelf: depth 20 -- water, but not deep
+            return 0          # deep channel: depth 70
+
+        heights = [height(cx) for cz in range(nz) for cx in range(nx)]
+        return {"width": 2048, "height": 2048, "cell": 64, "cells_x": nx,
+                "cells_z": nz, "sea": sea, "heights": heights,
+                "metal": [{"x": 2, "z": 2, "amount": 400}]}
+
+    def test_footprint_feature_check_revision_gating(self):
+        # The Pass build-003 regression: ARMLAB (6x6 = 96px) was sited at
+        # (810,240) with Tree5 at (848,272) -- 49px from the ordered point,
+        # past the legacy 32px point clearance, but inside the snapped
+        # footprint OA validates. The order vanished after the builder's walk
+        # (missing_build_order). Revision 4 checks the real footprint;
+        # revision 3 keeps the point clearance so recorded journals replay.
+        data = {"width": 1024, "height": 512, "cell": 64, "cells_x": 16,
+                "cells_z": 8, "sea": 0, "heights": [1] * (16 * 8), "metal": [],
+                "features": [{"x": 848, "z": 272, "footprint_x": 1,
+                              "footprint_z": 1, "name": "Tree5"}]}
+        builder = unit(1, "ARMCOM", (100, 100))
+        for revision, expected in ((3, True), (4, False)):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy.base = (560, 240)
+                self.assertEqual(
+                    policy._point_ok((810, 240), builder, [builder], [], False, "ARMLAB"),
+                    expected)
+        # A site with no feature under its footprint stays acceptable at 4.
+        policy = BaselinePolicy(catalog(), data, siting_revision=4)
+        policy.base = (560, 240)
+        self.assertTrue(policy._point_ok((560, 490), builder, [builder], [], False, "ARMLAB"))
+
+    def test_shipyard_shore_reach_revision_gating(self):
+        # Ice Scream build-004 regression: the only deep water near the base
+        # was a channel whose dry shore stood 168px from the footprint; the
+        # constructor could not cross the shelf and every yard order failed or
+        # wandered (missing_build_order x3, then no_available_site). Revision
+        # 4 requires dry reachable ground within 128px of the footprint.
+        data = self.channel_map_info()
+        commander = unit(1, "ARMCOM", (200, 100))
+        for revision, expected in ((3, True), (4, False)):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander])
+                self.assertTrue(policy.naval_enabled)
+                point = policy._shipyard_point([commander], [], "ARMSY")
+                if expected:
+                    self.assertIsNotNone(point)
+                    self.assertGreaterEqual(point[0], 10 * 64)
+                else:
+                    self.assertIsNone(point)
+
+    def test_shipyard_shore_adjacent_site_stays_buildable(self):
+        # Barrier Reef calibration: the proven yard site (run 8b84bf4e) had
+        # dry reachable ground 112px from the footprint; the 128px shore reach
+        # keeps coastal siting working at revision 4.
+        data = water_map_info()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        policy = BaselinePolicy(naval_catalog(), data, siting_revision=4)
+        policy._ensure_roles([commander])
+        point = policy._shipyard_point([commander], [], "ARMSY")
+        self.assertIsNotNone(point)
+        self.assertGreaterEqual(point[0], 1376)
+
+    def test_shipyard_task_fails_at_once_without_a_reachable_shore(self):
+        # The user-visible fix: the shipyard task fails in one decision
+        # instead of burning three builder walks and blocking three sites.
+        from autonomind.policy import BuildTask
+        data = self.channel_map_info()
+        commander = unit(1, "ARMCOM", (200, 100))
+        policy = BaselinePolicy(naval_catalog(), data, siting_revision=4)
+        policy._ensure_roles([commander])
+        policy.sequence_index = len(policy.build_sequence)
+        policy.tasks["build-001"] = BuildTask("build-001", "shipyard", "ARMSY", 0)
+        decision = policy.decide(observation([commander], 0), {})
+        task = next(t for t in decision.tasks if t["task_id"] == "build-001")
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["last_error"], "no_available_site")
+        self.assertEqual(len(policy.blocked_points), 0)
+
+    def test_shipyard_task_prefers_commander_at_revision_four(self):
+        # Both completed yards in the recorded runs were raised by the
+        # commander (ARMCOM wades 35); constructors (ARMCK wades 25) failed
+        # every water-channel attempt. Revision 4 sends shipyard tasks to the
+        # commander first; older revisions keep constructors first.
+        from autonomind.policy import BuildTask
+        data = water_map_info()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        constructor = unit(2, "ARMCK", (1250, 150))
+        for revision, expected_units in ((2, [2]), (4, [1])):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander, constructor])
+                policy.sequence_index = len(policy.build_sequence)
+                policy.tasks["build-001"] = BuildTask("build-001", "shipyard", "ARMSY", 0)
+                decision = policy.decide(observation([commander, constructor], 0), {})
+                yard = next(a for a in decision.actions if a.arguments.get("type") == "ARMSY")
+                self.assertEqual(yard.arguments["units"], expected_units)
+
+    def test_enemy_structure_memory_skips_metal_site(self):
+        # The Pass build-006 regression: enemy CORMEX extractors took both of
+        # the map's remaining metal veins while builders marched to them; the
+        # visible-enemy check missed the sites between sightings and the
+        # orders failed at the occupied plots. Revision 4 remembers static
+        # enemy positions and skips metal sites near a hold even when the
+        # structure is not visible.
+        data = map_info()
+        commander = unit(1, "ARMCOM", (400, 400))
+        enemy = unit(2, "CORMEX", (416, 416), owner=1)
+        policy = BaselinePolicy(self.enemy_metal_catalog(), data, siting_revision=4)
+        policy._ensure_roles([commander])
+        policy.decide(observation([commander, enemy], 0), {})
+        self.assertIn((416, 416), policy._enemy_holds)
+        # The held site is skipped with no enemies visible now; the next vein
+        # (384px away, past the 192px contested radius) is still returned.
+        point = policy._metal_point(policy.base, "ARMMEX", [commander], [], None)
+        self.assertEqual(point, (416, 800))
+        # Revision 2 has no memory: the nearest site is returned regardless.
+        legacy = BaselinePolicy(self.enemy_metal_catalog(), data, siting_revision=2)
+        legacy._ensure_roles([commander])
+        self.assertEqual(legacy._metal_point(legacy.base, "ARMMEX", [commander], [], None),
+                         (416, 416))
+        # The hold expires after the memory window.
+        policy.decide(observation([commander], 9600), {})
+        self.assertNotIn((416, 416), policy._enemy_holds)
+        self.assertEqual(policy._metal_point(policy.base, "ARMMEX", [commander], [], None),
+                         (416, 416))
+
+    def test_assigned_metal_task_resets_when_enemy_takes_the_site(self):
+        # The Pass build-006 regression, second half: while the builder
+        # marched to a vein, an enemy CORMEX was raised on the ordered plot.
+        # OA cannot kick an enemy off a plot, so the order would fail after
+        # the blocked wait; revision 4 resets the task as soon as the enemy
+        # structure is seen on the site, saving the builder's walk.
+        data = map_info()
+        commander = unit(1, "ARMCOM", (400, 400))
+        policy = BaselinePolicy(self.enemy_metal_catalog(), data, siting_revision=4)
+        first = policy.decide(observation([commander], 0), {})
+        action = next(a for a in first.actions if a.arguments.get("kind") == "build")
+        point = tuple(action.arguments["point"])
+        queues = {1: {"primary": [build_order("ARMMEX", point)]}}
+        enemy = unit(2, "CORMEX", point, owner=1)
+        second = policy.decide(observation([commander, enemy], 120), queues)
+        task = next(t for t in second.tasks if t["task_id"] == action.task_id)
+        self.assertEqual(task["last_error"], "site_blocked_by_enemy")
+        self.assertEqual(task["status"], "pending")
+        self.assertIn(point, policy.blocked_points)
+        self.assertTrue(any("enemy structure" in note for note in second.notes))
+        # Revision 2 keeps the old behaviour: the order stays until OA drops it.
+        legacy = BaselinePolicy(self.enemy_metal_catalog(), data, siting_revision=2)
+        first2 = legacy.decide(observation([commander], 0), {})
+        action2 = next(a for a in first2.actions if a.arguments.get("kind") == "build")
+        point2 = tuple(action2.arguments["point"])
+        queues2 = {1: {"primary": [build_order("ARMMEX", point2)]}}
+        enemy2 = unit(2, "CORMEX", point2, owner=1)
+        second2 = legacy.decide(observation([commander, enemy2], 120), queues2)
+        task2 = next(t for t in second2.tasks if t["task_id"] == action2.task_id)
+        self.assertEqual(task2["status"], "assigned")
+
+
 if __name__ == "__main__":
     unittest.main()
