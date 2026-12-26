@@ -178,8 +178,14 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # strategy behaviour on top: commander idle work kept within
         # commander_build_range of the base, reactive metal expansion while a
         # drained reserve shows demand, and batched army attack/guard orders.
+        # Revision 8 adds the under-fire construction handling: a build order
+        # wiped by the controller's own defence move is retried without
+        # burning an attempt or blacklisting the site (bounded free retries
+        # and a bounded pause), an idle commander beyond the work radius walks
+        # home, shipyard siting prefers enemy-free shelf-clean water, and the
+        # post-death empty observation no longer marks builders lost.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 7
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 8
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None

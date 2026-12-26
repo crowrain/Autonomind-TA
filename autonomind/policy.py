@@ -89,6 +89,37 @@ _SHIPYARD_APPROACH_RANGE = 3200
 # energy-crisis reactive solar, which uses the energy_crisis_percent config).
 _REACTIVE_METAL_EXTRA = 3
 _METAL_EXPANSION_PERCENT = 25
+# Revision 8 constants (strategy behaviour, not siting). Kept as module
+# constants for the same replay reason as the revision-7 ones: a new config
+# key would change the policy fingerprint of new recordings against old
+# journals, and user settings files must keep loading unchanged.
+# _SELF_WIPE_LIMIT caps how many times one build task may be retried for
+# free after the controller's own defence order wiped its build order. The
+# commander evade move is append=false, so it replaces the queue and cancels
+# a live build order (Ice Scream 42dcf2bd build-018 and 8c4f74a1 build-014:
+# the evade fired twice per battle under fire, each time burning an attempt
+# and blacklisting a good site while the assault continued). _SELF_WIPE_
+# COOLDOWN is the bounded pause between the wipe and the retry: the threat
+# that caused the wipe gets time to move on instead of meeting the builder
+# again immediately. Both bounds keep construction from halting or looping
+# forever -- after the limit the normal missing_build_order accounting
+# resumes, and the stall/total-time backstops still apply to assigned tasks.
+_SELF_WIPE_LIMIT = 3
+_SELF_WIPE_COOLDOWN = 600
+# Revision 8 widens the shipyard plot-water check. OA validates the yard's
+# real per-plot heights when the builder arrives, and the coarse recorded
+# grids alias the shallow shelf beside a deep-water cell (Ice Scream
+# 8c4f74a1 build-014 attempt 2: the 48px cell (3240,5688) sampled deep and
+# the snapped 128px footprint window sampled deep (0..15), but the shelf
+# cells 32px south -- heights 36..58 against the sea-30 threshold -- are
+# exactly where the commander stopped 32px from the plot and OA dropped the
+# order). Requiring every terrain cell overlapping the footprint expanded
+# by this margin to sample deep enough refuses shelf-hugging sites while
+# keeping open-water ones (the completed (5016,7032) yard passes with room
+# to spare). The check is a preference, not a hard requirement: when no
+# clean site exists the revision-7 siting still applies, so a yard is never
+# refused for want of a margin.
+_SHIPYARD_WATER_MARGIN = 32
 
 
 class BaselineError(ValueError):
@@ -112,6 +143,9 @@ class BuildTask:
     updated_tick: int = 0
     progress: int = -1
     last_error: str | None = None
+    # Tick the current build order was issued (revision 8: the self-wipe
+    # check compares defence-move ticks against it; internal, not in view()).
+    order_tick: int = -1
 
     def view(self) -> dict[str, Any]:
         return {
@@ -220,7 +254,11 @@ class BaselinePolicy:
         # the whole match), and army attack/guard orders are batched per group
         # instead of one order per unit (the six-order step budget trickled
         # single-unit attacks). Journals recorded with revisions 1-6 replay
-        # with their recorded behaviour.
+        # with their recorded behaviour; revision 8 (new recordings) adds the
+        # under-fire construction handling: self-wiped build orders are
+        # retried bounded and free, an idle commander beyond the work radius
+        # walks home, shipyard siting prefers enemy-free shelf-clean water,
+        # and the post-death empty observation stops marking builders lost.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -319,6 +357,12 @@ class BaselinePolicy:
         # Positions of static enemy structures, with the tick their hold
         # expires (_remember_enemy_holds); metal siting skips sites near them.
         self._enemy_holds: dict[Point, int] = {}
+        # Revision 8: builder id -> tick of the last defence move the
+        # controller issued to it while its build order was still in the
+        # queue (the move cancels the order -- append=false replaces it),
+        # and the per-task count of free self-wipe retries.
+        self._defense_wipes: dict[int, int] = {}
+        self._self_wipes: dict[str, int] = {}
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -701,6 +745,14 @@ class BaselinePolicy:
             self.tasks[task_id] = BuildTask(task_id, role, self.role_types[role], tick, updated_tick=tick)
 
     def _reconcile(self, tick: int, own: list[dict[str, Any]], notes: list[str]) -> None:
+        # Revision 8: an observation with no own units is the post-death
+        # terminal snapshot -- OA reports units=[] before game_over flips
+        # (Ice Scream 8c4f74a1: build-014 got builder_lost at t=84000 while
+        # its builder, a constructor at full health, was still alive; the
+        # game ended at 84060). Marking every assigned builder lost there is
+        # noise, not information, so the reconciliation is skipped entirely.
+        if self.siting_revision >= 8 and not own:
+            return
         ids = {unit.get("id") for unit in own}
         for task in self.tasks.values():
             if task.status not in ("pending", "assigned"):
@@ -867,7 +919,7 @@ class BaselinePolicy:
                 limit = self.config["commander_build_range"] ** 2
             return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
         if task.role == "shipyard":
-            return self._shipyard_point(own, reserved, task.unit_type)
+            return self._shipyard_point(own, reserved, task.unit_type, enemies)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
@@ -928,7 +980,8 @@ class BaselinePolicy:
         return None
 
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point],
-                        unit_type: str | None = None) -> Point | None:
+                        unit_type: str | None = None,
+                        enemies: list[dict[str, Any]] | None = None) -> Point | None:
         """A deep-water cell near the base for the shipyard.
 
         Ships need water, so the shipyard is sited ON the water. OA validates
@@ -941,6 +994,15 @@ class BaselinePolicy:
         always the quickest to reach, and a site across a cliff can cost the
         builder a walk several times the straight-line distance (Ice Scream
         build-004).
+
+        Revision 8 adds a preferred first pass: sites free of visible enemies
+        within the contested radius (the metal siting's rule -- a builder at a
+        contested frame stalls under fire, Ice Scream 8c4f74a1: the yard
+        rebuild walked the commander back into the water where CORROY/CORSUB
+        were hunting him) and clear of the shallow shelf beside the deep water
+        (_SHIPYARD_WATER_MARGIN). Both are preferences: the revision-7 passes
+        follow, so a yard is never refused for want of a clean site and older
+        revisions replay unchanged.
         """
         if self.base is None:
             return None
@@ -965,7 +1027,19 @@ class BaselinePolicy:
         # cell near the base is that close to own units, the unguarded pass
         # restores the old behaviour instead of siteing nothing.
         # Revision 1 (legacy replay) keeps the single unguarded pass.
-        for guarded in ((True, False) if self.siting_revision >= 2 else (False,)):
+        # Each pass is (own-unit guard, enemy-free required, shelf margin
+        # required): revision 8 tries the clean combination first and falls
+        # back through the revision-7 passes; revisions 2-7 and 1 keep exactly
+        # their recorded pass structure.
+        if self.siting_revision >= 8:
+            passes: tuple[tuple[bool, bool, bool], ...] = (
+                (True, True, True), (True, False, False), (False, False, False))
+        elif self.siting_revision >= 2:
+            passes = ((True, False, False), (False, False, False))
+        else:
+            passes = ((False, False, False),)
+        contested_sq = self.config["contested_radius"] ** 2
+        for own_guard, enemy_free, margin_required in passes:
             # Revision <6 ranks by (distance, point); revision 6 by
             # (approach, distance, point). Both are ordered tuples.
             best: tuple[Any, ...] | None = None
@@ -981,8 +1055,17 @@ class BaselinePolicy:
                     continue
                 if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
                     continue
-                if guarded and any(self._distance(point, self._position(unit)) <= 160 ** 2
-                                   for unit in own):
+                if own_guard and any(self._distance(point, self._position(unit)) <= 160 ** 2
+                                     for unit in own):
+                    continue
+                # Revision 8: a visible enemy near the site stalls the frame
+                # under fire (the metal siting skips such sites for the same
+                # reason). Only the preferred pass requires it; the fallback
+                # passes keep the revision-7 behaviour so a raid never costs
+                # the yard outright.
+                if (enemy_free and enemies
+                        and any(self._distance(self._position(enemy), point) <= contested_sq
+                                for enemy in enemies)):
                     continue
                 if not all((cx + dx, cz + dz) in water
                            for dx in range(-clearance, clearance + 1)
@@ -1005,6 +1088,14 @@ class BaselinePolicy:
                 # build-004). Reject a yard whose snapped footprint overlaps
                 # any recorded elevation cell sampling shallower water.
                 if self.siting_revision >= 5 and not self._yard_plot_water_ok(point, unit_type):
+                    continue
+                # Revision 8: refuse a site whose snapped footprint plus a
+                # small margin overlaps shallower recorded water -- the shelf
+                # beside the deep cell is where OA's per-plot validation stops
+                # the builder (Ice Scream 8c4f74a1 build-014 attempt 2). A
+                # preference of the first pass only: the fallback passes keep
+                # the revision-5 window so no yard is refused outright.
+                if margin_required and not self._yard_shelf_margin_ok(point, unit_type):
                     continue
                 # Revision 6: rank by the reachable-shore approach distance --
                 # the builder flood's cell distance to the nearest dry cell
@@ -1123,6 +1214,52 @@ class BaselinePolicy:
         x0 = ((point[0] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
         z0 = ((point[1] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
         x1, z1 = x0 + size - 1, z0 + size - 1
+        threshold = sea - self.config["shipyard_min_water_depth"]
+        for cz in range(z0 // cell, z1 // cell + 1):
+            if not 0 <= cz < nz:
+                continue
+            for cx in range(x0 // cell, x1 // cell + 1):
+                if 0 <= cx < nx and heights[cz * nx + cx] > threshold:
+                    return False
+        return True
+
+    def _yard_shelf_margin_ok(self, point: Point, unit_type: str | None) -> bool:
+        """True when no terrain cell near the yard's snapped footprint samples
+        shallower water than the yard's MinWaterDepth.
+
+        Revision 8 widens the revision-5 window by ``_SHIPYARD_WATER_MARGIN``
+        on every side. OA validates the yard's real per-plot heights when the
+        builder arrives, and the coarse recorded grids alias the shelf beside
+        a deep-water cell: on Ice Scream the 48px cell (3240,5688) sampled
+        deep and the snapped 128px footprint window sampled deep (0..15), but
+        the shelf cells 32px south (heights 36..58 against the sea-30
+        threshold) are exactly where the commander stopped 32px from the plot
+        and OA dropped the order (8c4f74a1 build-014 attempt 2). The expanded
+        window refuses such shelf-hugging sites while keeping open-water ones
+        (the completed (5016,7032) yard passes with room to spare). It is a
+        preference of the first siting pass, not a hard requirement, and maps
+        without a usable elevation grid keep the older check.
+        """
+        footprint = _BUILDING_FOOTPRINTS.get(str(unit_type or "").upper())
+        if footprint is None:
+            return True
+        info = self.terrain_map
+        heights = info.get("heights")
+        nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+        if (not isinstance(heights, list) or type(nx) is not int or type(nz) is not int
+                or type(sea) is not int or type(cell) is not int or cell <= 0
+                or len(heights) != nx * nz):
+            return True
+        size = max(footprint) * _PLOT_PIXELS
+        half = size // 2
+        # Same snap as the build mission (tick_missions_build.cpp), expanded
+        # by the margin on every side.
+        origin_x = ((point[0] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        origin_z = ((point[1] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        x0 = origin_x - _SHIPYARD_WATER_MARGIN
+        z0 = origin_z - _SHIPYARD_WATER_MARGIN
+        x1 = origin_x + size - 1 + _SHIPYARD_WATER_MARGIN
+        z1 = origin_z + size - 1 + _SHIPYARD_WATER_MARGIN
         threshold = sea - self.config["shipyard_min_water_depth"]
         for cz in range(z0 // cell, z1 // cell + 1):
             if not 0 <= cz < nz:
@@ -1485,6 +1622,25 @@ class BaselinePolicy:
                     actions.append(Action({"units": [unit_id], "kind": "move",
                                            "point": [point[0], point[1]], "append": False},
                                           f"commander {unit_id} recalls from a repair target outside the work radius"))
+            if (not issued and work_limit_sq is not None
+                    and self.siting_revision >= 8 and self.base is not None
+                    and self._distance(self.base, position) > work_limit_sq
+                    and not orders):
+                # Revision 8: an idle commander beyond the work radius walks
+                # home. Revision 7 keeps his idle work near the base but left
+                # him wherever a finished task or an evade drop (Ice Scream
+                # 42dcf2bd: ~14500 ticks Standby 2400px from base after the
+                # shipyard completed, then pulled back through the assault by
+                # a new metal task). The recall is a single move order: it is
+                # not re-issued while the walk sits in the queue, and it stops
+                # applying inside the radius, so it cannot loop; defence and
+                # construction orders keep priority (this builder is unassigned
+                # and unordered, and the stale-repair recall above covers the
+                # queue-with-stale-repair case).
+                point = self.base
+                actions.append(Action({"units": [unit_id], "kind": "move",
+                                       "point": [point[0], point[1]], "append": False},
+                                      f"commander {unit_id} returns to base from beyond the work radius"))
 
     def _stale_repair(self, orders: list[dict[str, Any]], own: list[dict[str, Any]],
                       work_limit_sq: int) -> bool:
@@ -1540,6 +1696,7 @@ class BaselinePolicy:
             return None
         task.builder_id, task.status, task.updated_tick = builder_id, "assigned", tick
         task.attempts += 1
+        task.order_tick = tick
         task.builder_best_dist = None
         task.builder_seen.clear()
         task.builder_progress_dist = None
@@ -1952,6 +2109,23 @@ class BaselinePolicy:
         self._reactive_economy(tick, own, observation, enemies)
         defense, used = self._defense(own, enemies, queues)
         actions = list(defense)
+        if self.siting_revision >= 8:
+            # Revision 8: remember defence moves that cancel a live build
+            # order (append=false replaces the queue). The queue checked here
+            # is the OA state before the move applies, so a build order still
+            # in it is exactly the order the move wipes; an order OA already
+            # dropped is not recorded and keeps its normal attribution.
+            for action in defense:
+                arguments = action.arguments
+                if arguments.get("kind") != "move":
+                    continue
+                for unit_id in arguments.get("units", []):
+                    task = next((item for item in self.tasks.values()
+                                 if item.status == "assigned" and item.builder_id == unit_id
+                                 and item.point is not None), None)
+                    if (task is not None
+                            and self._has_build(self._queue(queues, unit_id), task.unit_type)):
+                        self._defense_wipes[unit_id] = tick
 
         builders = {unit["id"]: unit for unit in own if unit.get("build") == 100
                     and str(unit.get("type", "")).upper() in (self.commander_type, self.builder_type)
@@ -1979,6 +2153,39 @@ class BaselinePolicy:
                 assigned_builders.discard(blocked_builder)
                 notes.append(f"{task.task_id}: site blocked by an enemy structure; retry another site")
                 continue
+            # Revision 8: the controller's own defence move can cancel a live
+            # build order (append=false replaces the queue). When that
+            # happened after this order was issued, hold the task for a
+            # bounded pause while the defence move is fresh -- the builder is
+            # evading and cannot build anyway -- then retry the same site for
+            # free: the site was never bad, so it is not blacklisted and no
+            # attempt is burned (Ice Scream 42dcf2bd build-018 / 8c4f74a1
+            # build-014: the evade fired twice per battle under fire, and each
+            # missing_build_order wasted an attempt and a good site while the
+            # assault continued). Past _SELF_WIPE_LIMIT free retries the
+            # normal missing_build_order accounting resumes, so a task under
+            # sustained fire still fails bounded instead of halting forever.
+            if (task.status == "assigned" and task.builder_id is not None and task.point is not None
+                    and self.siting_revision >= 8):
+                builder_id = task.builder_id
+                wiped_at = self._defense_wipes.get(builder_id, -1)
+                if (wiped_at >= 0 and wiped_at >= task.order_tick
+                        and not self._has_build(self._queue(queues, builder_id), task.unit_type)):
+                    if tick - wiped_at <= _SELF_WIPE_COOLDOWN:
+                        continue
+                    if self._self_wipes.get(task.task_id, 0) < _SELF_WIPE_LIMIT:
+                        self._self_wipes[task.task_id] = self._self_wipes.get(task.task_id, 0) + 1
+                        task.status = "pending"
+                        task.builder_id = None
+                        task.last_error = "order_wiped_by_defense"
+                        task.updated_tick = tick
+                        assigned_builders.discard(builder_id)
+                        notes.append(f"{task.task_id}: build order wiped by a defence move; "
+                                     "retrying the site")
+                        continue
+                    # Free retries exhausted: fall through to the normal
+                    # missing_build_order accounting below (when the builder
+                    # is free), which blocks the site and burns an attempt.
             if task.status == "assigned" and task.builder_id in builders:
                 builder_id = task.builder_id
                 assert builder_id is not None

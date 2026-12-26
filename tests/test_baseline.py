@@ -10,7 +10,7 @@ from autonomind.baseline import apply_actions, baseline_chunks, own_queues, term
 from autonomind.battle import UNTIL_GAME_OVER_TICKS
 from autonomind.journal import Journal
 from autonomind.mcp import MCPError, MCPToolError
-from autonomind.policy import BaselineError, BaselinePolicy
+from autonomind.policy import BaselineError, BaselinePolicy, BuildTask
 from autonomind.survival import SurvivalPolicy
 
 
@@ -2189,6 +2189,322 @@ class StrategyRevisionSevenTests(unittest.TestCase):
                 else:
                     self.assertEqual([sorted(a.arguments["units"]) for a in guards],
                                      [[3], [4], [5], [6]])
+
+
+class StrategyRevisionEightTests(unittest.TestCase):
+    """Revision 8: under-fire construction handling (Ice Scream 42dcf2bd
+    build-018 / 8c4f74a1 build-014). The commander evade move is
+    append=false, so it cancels a live build order; revision 7 charged every
+    such wipe as missing_build_order -- an attempt burned and a good site
+    blacklisted, twice per battle while the assault continued. Revision 8
+    holds the task for a bounded pause, retries the site for free (bounded),
+    walks an idle far commander home, prefers enemy-free shelf-clean shipyard
+    water, and stops marking builders lost on the post-death empty
+    observation. Revisions 1-7 keep their recorded behaviour."""
+
+    def metal_policy(self, revision, commander_pos=(500, 500)):
+        data = dict(map_info())
+        data["metal"] = [{"x": 6, "z": 6, "amount": 400}, {"x": 12, "z": 6, "amount": 400}]
+        commander = unit(1, "ARMCOM", commander_pos)
+        policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+        policy._ensure_roles([commander])
+        return policy, commander
+
+    def assign_metal_task(self, policy, commander, point, tick, order_tick):
+        task = BuildTask("build-001", "metal", "ARMMEX", 0)
+        task.status, task.builder_id, task.point = "assigned", 1, point
+        task.attempts, task.order_tick, task.updated_tick = 1, order_tick, tick
+        policy.tasks["build-001"] = task
+        return task
+
+    def test_self_wiped_build_order_holds_then_retries_free_revision_eight(self):
+        # 42dcf2bd build-018 regression through the full decide() cycle: the
+        # evade move cancels the build order under fire; revision 8 holds the
+        # task for the bounded pause, then retries the SAME site for free --
+        # no missing_build_order, no blacklisted site, no burned attempt.
+        policy, commander = self.metal_policy(8)
+        site = policy.metal[0]
+        task = self.assign_metal_task(policy, commander, site, 1000, 1000)
+        enemy = unit(50, "CORTHUD", (560, 500), owner=1)  # inside the danger radius
+        build_q = {1: {"primary": [build_order("ARMMEX", site)], "secondary": []}}
+        # t=1120: the evade fires while the build order is still in the queue.
+        decision = policy.decide(observation([commander, enemy], tick=1120), build_q)
+        evades = [a for a in decision.actions if a.arguments.get("kind") == "move"
+                  and a.arguments.get("units") == [1]]
+        self.assertEqual(len(evades), 1)  # the defence move that cancels the order
+        self.assertEqual(policy._defense_wipes.get(1), 1120)
+        self.assertEqual(task.status, "assigned")
+        # t=1240: the order is gone (the evade applied), the threat still near:
+        # the task is held for the bounded pause, not failed.
+        moved_commander = unit(1, "ARMCOM", (320, 500))  # the evade moved him
+        evade_q = {1: {"primary": [{"kind": "Move", "point": [260, 0, 500]}], "secondary": []}}
+        decision = policy.decide(observation([moved_commander, enemy], tick=1240), evade_q)
+        self.assertEqual(task.status, "assigned")
+        self.assertEqual(task.point, site)
+        self.assertIsNone(task.last_error)
+        # t=1840: the pause expired (720 > 600) and the threat is gone: the
+        # free retry returns the task to the queue with the site kept.
+        calm_q = {1: {"primary": [], "secondary": []}}
+        decision = policy.decide(observation([moved_commander], tick=1840), calm_q)
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "order_wiped_by_defense")
+        self.assertEqual(task.point, site)
+        self.assertNotIn(site, policy.blocked_points)
+        self.assertEqual(task.attempts, 1)  # the wipe did not burn an attempt
+        # t=1960: the site is re-issued for free (the attempt grows only with
+        # the new order, exactly as a fresh assignment would).
+        decision = policy.decide(observation([moved_commander], tick=1960), calm_q)
+        self.assertEqual(task.status, "assigned")
+        self.assertEqual(task.point, site)
+        self.assertEqual(task.builder_id, 1)
+        self.assertEqual(task.attempts, 2)
+        self.assertEqual(task.order_tick, 1960)
+        builds = [a for a in decision.actions if a.arguments.get("kind") == "build"]
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(builds[0].arguments["point"], list(site))
+
+    def test_self_wipe_attribution_needs_the_order_in_the_queue_at_the_evade(self):
+        # An order OA already dropped is not a self-wipe: when the build order
+        # is absent from the queue at the evade tick, the wipe is not recorded
+        # and the normal missing_build_order accounting applies.
+        policy, commander = self.metal_policy(8)
+        site = policy.metal[0]
+        task = self.assign_metal_task(policy, commander, site, 1000, 1000)
+        enemy = unit(50, "CORTHUD", (560, 500), owner=1)
+        # The queue holds no build order at the evade tick (OA dropped it).
+        policy.decide(observation([commander, enemy], tick=1120),
+                      {1: {"primary": [{"kind": "Standby"}], "secondary": []}})
+        self.assertNotIn(1, policy._defense_wipes)
+        # Threat gone, order still absent: normal missing_build_order.
+        decision = policy.decide(observation([commander], tick=1240),
+                                 {1: {"primary": [], "secondary": []}})
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "missing_build_order")
+        self.assertIn(site, policy.blocked_points)
+
+    def test_self_wipe_limit_resumes_normal_accounting_revision_eight(self):
+        # Past _SELF_WIPE_LIMIT free retries the pause expiry falls through to
+        # the normal missing_build_order path: the site is blacklisted and the
+        # task can fail -- construction never loops or halts forever.
+        from autonomind.policy import _SELF_WIPE_LIMIT
+        policy, commander = self.metal_policy(8)
+        site = policy.metal[0]
+        # updated_tick stays fresh so the stall backstop does not fire before
+        # the self-wipe accounting is reached.
+        task = self.assign_metal_task(policy, commander, site, 1150, 400)
+        policy._defense_wipes[1] = 500
+        policy._self_wipes["build-001"] = _SELF_WIPE_LIMIT
+        decision = policy.decide(observation([commander], tick=1200),
+                                 {1: {"primary": [], "secondary": []}})
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "missing_build_order")
+        self.assertIn(site, policy.blocked_points)
+
+    def test_self_wipe_revision_seven_keeps_the_old_behaviour(self):
+        # Replay compatibility: revision 7 charges the wiped order as
+        # missing_build_order (attempt semantics and blacklist unchanged).
+        policy, commander = self.metal_policy(7)
+        site = policy.metal[0]
+        task = self.assign_metal_task(policy, commander, site, 1000, 1000)
+        enemy = unit(50, "CORTHUD", (560, 500), owner=1)
+        policy.decide(observation([commander, enemy], tick=1120),
+                      {1: {"primary": [build_order("ARMMEX", site)], "secondary": []}})
+        self.assertNotIn(1, policy._defense_wipes)  # recording is revision-8 only
+        decision = policy.decide(observation([commander], tick=1240),
+                                 {1: {"primary": [], "secondary": []}})
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "missing_build_order")
+        self.assertIn(site, policy.blocked_points)
+
+    def test_idle_commander_walks_home_revision_eight(self):
+        # 42dcf2bd regression: the commander stood ~14500 ticks 2400px from
+        # base after his shipyard task completed, then a new task pulled him
+        # back through the assault. Revision 8 walks an idle far commander
+        # home; revision 7 leaves him where he is.
+        for revision in (7, 8):
+            with self.subTest(revision=revision):
+                policy, _ = self.metal_policy(revision)
+                policy.base = (500, 500)
+                far = unit(1, "ARMCOM", (3000, 3000))  # ~3535px from base
+                actions: list = []
+                policy._idle_builder_work([far], {1: far}, set(), {}, actions)
+                moves = [a for a in actions if a.arguments.get("kind") == "move"]
+                if revision >= 8:
+                    self.assertEqual(len(moves), 1)
+                    self.assertEqual(moves[0].arguments["point"], [500, 500])
+                    self.assertIn("returns to base", moves[0].reason)
+                else:
+                    self.assertEqual(moves, [])
+
+    def test_idle_commander_recall_is_bounded_and_prioritised_revision_eight(self):
+        policy, _ = self.metal_policy(8)
+        policy.base = (500, 500)
+        # Inside the work radius: no recall.
+        near = unit(1, "ARMCOM", (1200, 700))  # ~728px from base
+        actions: list = []
+        policy._idle_builder_work([near], {1: near}, set(), {}, actions)
+        self.assertEqual([a for a in actions if a.arguments.get("kind") == "move"], [])
+        # A move already in the queue: the recall is not re-issued (no loop).
+        far = unit(1, "ARMCOM", (3000, 3000))
+        actions = []
+        queues = {1: {"primary": [{"kind": "Move", "point": [2900, 0, 3000]}], "secondary": []}}
+        policy._idle_builder_work([far], {1: far}, set(), queues, actions)
+        self.assertEqual([a for a in actions if a.arguments.get("kind") == "move"], [])
+        # Assigned to construction: defence/build orders keep priority.
+        actions = []
+        policy._idle_builder_work([far], {1: far}, {1}, {}, actions)
+        self.assertEqual(actions, [])
+
+    def shelf_margin_maps(self):
+        """Two-grid map for the shelf-margin regression (8c4f74a1 build-014).
+
+        The 48px metal grid carries two deep-water blocks: cells (27-29,
+        17-19) around P=(1368,888) and cells (35-37, 25-27) around
+        P2=(1752,1272). The recorded 64px elevation grid carries two deep
+        water regions -- cells (20-23, 11-16) under P and cells (25-29,
+        17-22) under P2 -- so the snapped footprint windows of both sites
+        sample deep (P: cells 20-22 x 13-14; P2: cells 26-28 x 19-20) and
+        revision 5 accepts both. But the shelf cell (21,15)=36 sits inside
+        P's expanded margin window (cells 20-22 x 12-15) and outside its
+        revision-5 window: P hugs the shelf, P2 sits in open water. It
+        mirrors the confirmed failure: OA validated P's plots only after the
+        builder's walk and dropped the order where the commander stopped on
+        the shelf (heights 36..58 against the sea-30 threshold).
+        """
+        sea = 55
+        metal_heights = [100] * (64 * 64)
+        for cz in range(17, 20):
+            for cx in range(27, 30):
+                metal_heights[cz * 64 + cx] = 0
+        for cz in range(25, 28):
+            for cx in range(35, 38):
+                metal_heights[cz * 64 + cx] = 0
+        metal = {"width": 3072, "height": 3072, "cell": 48, "cells_x": 64,
+                 "cells_z": 64, "sea": sea, "heights": metal_heights, "metal": []}
+        terrain_heights = [100] * (48 * 48)
+        for cz in range(11, 17):
+            for cx in range(20, 24):
+                terrain_heights[cz * 48 + cx] = 0
+        for cz in range(17, 23):
+            for cx in range(25, 30):
+                terrain_heights[cz * 48 + cx] = 0
+        terrain_heights[15 * 48 + 21] = 36  # the shelf beside P, outside the rev5 window
+        terrain = {"width": 3072, "height": 3072, "cell": 64, "cells_x": 48,
+                   "cells_z": 48, "sea": sea, "heights": terrain_heights, "metal": []}
+        return metal, terrain
+
+    def test_shipyard_point_avoids_the_shelf_revision_eight(self):
+        # Revision 8 prefers the shelf-clean site P2 over the nearer
+        # shelf-hugging P; revision 7 (and revision 5) still site P, so older
+        # journals replay unchanged.
+        metal, terrain = self.shelf_margin_maps()
+        picks = {}
+        for revision in (5, 7, 8):
+            policy = BaselinePolicy(naval_catalog(), metal, terrain=terrain,
+                                    siting_revision=revision)
+            policy.base = (1200, 900)
+            picks[revision] = policy._shipyard_point([], [], "ARMSY")
+        self.assertEqual(picks[5], (1368, 888))   # rev5 window is clean at P
+        self.assertEqual(picks[7], (1368, 888))   # rev7 keeps the old siting
+        self.assertEqual(picks[8], (1752, 1272))  # rev8 prefers the clean P2
+
+    def test_shipyard_point_shelf_margin_falls_back_to_revision_seven(self):
+        # The margin is a preference, not a hard requirement: with only the
+        # shelf-hugging site available, revision 8 sites it instead of
+        # refusing the yard outright.
+        metal, terrain = self.shelf_margin_maps()
+        # Remove the clean block from both grids so only P remains.
+        for cz in range(25, 28):
+            for cx in range(35, 38):
+                metal["heights"][cz * 64 + cx] = 100
+        for cz in range(17, 23):
+            for cx in range(25, 30):
+                terrain["heights"][cz * 48 + cx] = 100
+        policy = BaselinePolicy(naval_catalog(), metal, terrain=terrain, siting_revision=8)
+        policy.base = (1200, 900)
+        self.assertEqual(policy._shipyard_point([], [], "ARMSY"), (1368, 888))
+
+    def test_shipyard_point_prefers_enemy_free_site_revision_eight(self):
+        # The metal siting's contested rule for shipyards: a visible enemy
+        # near the best water cell loses to a clean cell (revision 8), while
+        # revision 7 sites the contested cell as before.
+        data = water_map_info()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        enemy = unit(50, "CORSUB", (1400, 96), owner=1)  # on the nearest water cell
+        picks = {}
+        for revision in (7, 8):
+            policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+            policy._ensure_roles([commander])
+            picks[revision] = policy._shipyard_point([commander], [], "ARMSY", [enemy])
+        self.assertEqual(picks[7], (1376, 96))  # rev7 ignores the enemy
+        self.assertNotEqual(picks[8], (1376, 96))
+        self.assertGreater(policy._distance(picks[8], (1400, 96)), 192 ** 2)
+
+    def test_shipyard_point_contested_fallback_keeps_the_yard_revision_eight(self):
+        # When every water cell is contested, the fallback passes keep the
+        # revision-7 site instead of failing the yard for want of clean water.
+        heights = [0 if 20 <= cx <= 22 and 10 <= cz <= 12 else 100
+                   for cz in range(32) for cx in range(32)]
+        data = {"width": 2048, "height": 2048, "cell": 64, "cells_x": 32,
+                "cells_z": 32, "sea": 70, "heights": heights, "metal": []}
+        commander = unit(1, "ARMCOM", (1200, 100))
+        enemy = unit(50, "CORSUB", (1376, 736), owner=1)  # on the only site
+        policy = BaselinePolicy(naval_catalog(), data, siting_revision=8)
+        policy._ensure_roles([commander])
+        self.assertEqual(policy._shipyard_point([commander], [], "ARMSY", [enemy]),
+                         (1376, 736))
+
+    def test_shipyard_point_revision_eight_keeps_open_water_sites(self):
+        # No false rejections on open water: revision 8 sites exactly what
+        # revision 7 sites when the water is deep and enemy-free.
+        data = water_map_info()
+        commander = unit(1, "ARMCOM", (1200, 100))
+        picked = []
+        for revision in (7, 8):
+            policy = BaselinePolicy(naval_catalog(), data, siting_revision=revision)
+            policy._ensure_roles([commander])
+            picked.append(policy._shipyard_point([commander], [], "ARMSY"))
+        self.assertEqual(picked[0], picked[1])
+        self.assertIsNotNone(picked[0])
+
+    def test_empty_observation_does_not_mark_builder_lost_revision_eight(self):
+        # 8c4f74a1 regression: the post-death snapshot reports units=[] while
+        # game_over has not flipped yet; revision 7 marked the assigned
+        # builder lost (a false error -- the builder was alive at full
+        # health), revision 8 skips the reconciliation entirely.
+        commander = unit(1, "ARMCOM", (100, 100))
+        for revision in (7, 8):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._ensure_roles([commander])
+                task = BuildTask("build-014", "shipyard", "ARMSY", 0)
+                task.status, task.builder_id, task.point = "assigned", 13, (5016, 6984)
+                policy.tasks["build-014"] = task
+                notes: list = []
+                policy._reconcile(84000, [], notes)
+                if revision >= 8:
+                    self.assertEqual(notes, [])
+                    self.assertEqual(task.status, "assigned")
+                    self.assertIsNone(task.last_error)
+                else:
+                    self.assertEqual(task.last_error, "builder_lost")
+                    self.assertEqual(task.status, "pending")
+
+    def test_reconcile_still_marks_real_builder_lost_revision_eight(self):
+        # The empty-observation skip must not hide a genuine loss: with own
+        # units present and the builder gone, builder_lost still fires.
+        commander = unit(1, "ARMCOM", (100, 100))
+        other = unit(2, "ARMMEX", (300, 300))
+        policy = BaselinePolicy(catalog(), map_info(), siting_revision=8)
+        policy._ensure_roles([commander])
+        task = BuildTask("build-001", "metal", "ARMMEX", 0)
+        task.status, task.builder_id, task.point = "assigned", 13, (416, 416)
+        policy.tasks["build-001"] = task
+        notes: list = []
+        policy._reconcile(1000, [commander, other], notes)
+        self.assertEqual(task.last_error, "builder_lost")
+        self.assertEqual(task.status, "pending")
+        self.assertTrue(any("builder lost" in note for note in notes))
 
 
 if __name__ == "__main__":
