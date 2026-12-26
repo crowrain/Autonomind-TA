@@ -1904,5 +1904,177 @@ class SitingRevisionFourTests(unittest.TestCase):
         self.assertEqual(task2["status"], "assigned")
 
 
+class StrategyRevisionSevenTests(unittest.TestCase):
+    """Revision-7 strategy behaviour: commander idle work stays near the base,
+    a drained metal reserve expands extraction, and army attack/guard orders
+    are batched per group. Regressions from the Ice Scream LLM losses
+    (af8230bd, fb56e33a, 420a6b12): the commander drifted into enemy territory
+    on repair/reclaim chains and died (the match-ending loss condition) three
+    times, the fixed 3-extractor economy left production metal-limited for the
+    whole match, and single-unit attack orders trickled the army into piecemeal
+    fights. Revisions 1-6 keep their recorded behaviour for replay."""
+
+    def test_commander_repair_stays_near_base_revision_seven(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(5, "ARMCK", (1500, 1500))
+        far = unit(9, "ARMPW", (1400, 1400))    # ~1843px from the base
+        near = unit(8, "ARMPW", (300, 140))     # ~200px from the base
+        far["health"], near["health"] = 50, 250
+        own = [commander, constructor, far, near]
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._ensure_roles(own)
+                policy._prev_health = {8: 300, 9: 300}
+                actions: list = []
+                policy._idle_builder_work(own, {1: commander, 5: constructor}, set(), {}, actions)
+                repairs = {a.arguments["units"][0]: a.arguments["target"]
+                           for a in actions if a.arguments.get("kind") == "repair"}
+                if revision >= 7:
+                    # The commander refuses the distant most-damaged unit; the
+                    # constructor takes it instead.
+                    self.assertEqual(repairs.get(1), 8)
+                    self.assertEqual(repairs.get(5), 9)
+                else:
+                    # Legacy: the commander walks out to the most damaged unit.
+                    self.assertEqual(repairs.get(1), 9)
+                    self.assertEqual(repairs.get(5), 8)
+
+    def test_commander_reclaim_stays_near_base_revision_seven(self):
+        data = dict(map_info())
+        data["features"] = [{"x": 1400, "z": 1400, "footprint_x": 2, "footprint_z": 2,
+                             "name": "Tree5"}]
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                # Fresh units per revision: _ensure_roles takes the base from
+                # the commander's start position, before any drift.
+                commander = unit(1, "ARMCOM", (100, 100))
+                constructor = unit(5, "ARMCK", (1368, 1440))
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander])
+                # Drifted far from the base (repair chain or an old order), the
+                # feature is inside his reclaim radius but ~1840px from base.
+                commander["position"] = [1368, 0, 1432]
+                actions: list = []
+                policy._idle_builder_work([commander, constructor],
+                                          {1: commander, 5: constructor}, set(), {}, actions)
+                reclaims = {a.arguments["units"][0] for a in actions
+                            if a.arguments.get("kind") == "reclaim"}
+                if revision >= 7:
+                    self.assertNotIn(1, reclaims)
+                    self.assertIn(5, reclaims)
+                else:
+                    self.assertIn(1, reclaims)
+                    self.assertIn(5, reclaims)
+
+    def test_reactive_metal_expansion_revision_seven(self):
+        data = dict(map_info())
+        data["metal"] = [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},
+                         {"x": 12, "z": 6, "amount": 400}, {"x": 20, "z": 20, "amount": 400}]
+        commander = unit(1, "ARMCOM", (100, 100))
+        lab = unit(2, "ARMLAB", (300, 300))
+        mexes = [unit(10 + i, "ARMMEX", (500 + 100 * i, 500)) for i in range(3)]
+        own = [commander, lab] + mexes
+        obs = observation(own, tick=1000)
+        obs["economy"] = {"metal": {"amount": 100, "storage": 1000, "income": 5, "expense": 5},
+                          "energy": {"amount": 1000, "storage": 1000, "income": 100, "expense": 50}}
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy._ensure_roles(own)
+                policy._reactive_metal(1000, own, obs, [])
+                metals = [t for t in policy.tasks.values() if t.role == "metal"]
+                if revision >= 7:
+                    self.assertEqual(len(metals), 1)
+                    self.assertEqual(metals[0].status, "pending")
+                else:
+                    self.assertEqual(metals, [])
+        # The expansion stops at metal_target + _REACTIVE_METAL_EXTRA extractors.
+        from autonomind.policy import _REACTIVE_METAL_EXTRA
+        mexes6 = own + [unit(20 + i, "ARMMEX", (900 + 100 * i, 500))
+                        for i in range(_REACTIVE_METAL_EXTRA)]
+        policy = BaselinePolicy(catalog(), data, siting_revision=7)
+        policy._ensure_roles(mexes6)
+        policy._reactive_metal(1000, mexes6, obs, [])
+        self.assertEqual([t for t in policy.tasks.values() if t.role == "metal"], [])
+        # A healthy reserve does not trigger expansion.
+        rich = observation(own, tick=1000)
+        rich["economy"] = {"metal": {"amount": 900, "storage": 1000, "income": 5, "expense": 5},
+                           "energy": {"amount": 1000, "storage": 1000, "income": 100, "expense": 50}}
+        policy = BaselinePolicy(catalog(), data, siting_revision=7)
+        policy._ensure_roles(own)
+        policy._reactive_metal(1000, own, rich, [])
+        self.assertEqual([t for t in policy.tasks.values() if t.role == "metal"], [])
+        # Without a factory there is no army to feed.
+        policy = BaselinePolicy(catalog(), data, siting_revision=7)
+        own_no_lab = [commander] + mexes
+        policy._ensure_roles(own_no_lab)
+        policy._reactive_metal(1000, own_no_lab, obs, [])
+        self.assertEqual([t for t in policy.tasks.values() if t.role == "metal"], [])
+
+    def test_reactive_metal_fires_inside_decide_revision_seven(self):
+        # Integration: once the fixed sequence is saturated on metal (three
+        # extractors complete) and the reserve is drained, decide() queues the
+        # reactive extractor through _reactive_economy.
+        data = dict(map_info())
+        data["metal"] = [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},
+                         {"x": 12, "z": 6, "amount": 400}, {"x": 20, "z": 20, "amount": 400}]
+        commander = unit(1, "ARMCOM", (100, 100))
+        lab = unit(2, "ARMLAB", (300, 300))
+        ck = unit(11, "ARMCK", (200, 200))
+        mexes = [unit(10 + i, "ARMMEX", (500 + 100 * i, 500)) for i in range(3)]
+        own = [commander, lab, ck] + mexes
+        obs = observation(own, tick=5000)
+        obs["economy"] = {"metal": {"amount": 100, "storage": 1000, "income": 5, "expense": 5},
+                          "energy": {"amount": 1000, "storage": 1000, "income": 100, "expense": 50}}
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                decision = policy.decide(obs, {})
+                metals = [t for t in decision.tasks if t["role"] == "metal"]
+                if revision >= 7:
+                    self.assertEqual(len(metals), 1)
+                    self.assertIn(metals[0]["status"], ("pending", "assigned"))
+                else:
+                    self.assertEqual(metals, [])
+
+    def test_army_attack_orders_batched_revision_seven(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        army = [unit(2 + i, "ARMPW", (200 + 50 * i, 200)) for i in range(5)]
+        enemy = unit(50, "CORTHUD", (600, 600), owner=1)
+        own = [commander] + army
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._ensure_roles(own)
+                actions = policy._scout_and_army(own, [enemy], [], {}, set())
+                attacks = [a for a in actions if a.arguments.get("kind") == "attack"]
+                if revision >= 7:
+                    self.assertEqual(len(attacks), 1)
+                    self.assertEqual(sorted(attacks[0].arguments["units"]), [3, 4, 5, 6])
+                    self.assertEqual(attacks[0].arguments["target"], 50)
+                else:
+                    self.assertEqual([sorted(a.arguments["units"]) for a in attacks],
+                                     [[3], [4], [5], [6]])
+
+    def test_small_army_guard_orders_batched_revision_seven(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        army = [unit(2 + i, "ARMPW", (200 + 50 * i, 200)) for i in range(5)]
+        own = [commander] + army
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy.config["attack_group"] = 8  # below the group size: guard
+                policy._ensure_roles(own)
+                actions = policy._scout_and_army(own, [], [], {}, set())
+                guards = [a for a in actions if a.arguments.get("kind") == "guard"]
+                if revision >= 7:
+                    self.assertEqual(len(guards), 1)
+                    self.assertEqual(sorted(guards[0].arguments["units"]), [3, 4, 5, 6])
+                else:
+                    self.assertEqual([sorted(a.arguments["units"]) for a in guards],
+                                     [[3], [4], [5], [6]])
+
+
 if __name__ == "__main__":
     unittest.main()

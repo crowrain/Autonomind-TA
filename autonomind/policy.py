@@ -79,6 +79,16 @@ _SHIPYARD_SHORE_REACH_SQ = 128 ** 2
 # part of the replay fingerprint, and a new key would break replaying
 # journals recorded before this revision.
 _SHIPYARD_APPROACH_RANGE = 3200
+# Revision 7 constants (strategy behaviour, not siting). Kept as module
+# constants for the same replay reason as _SHIPYARD_APPROACH_RANGE: a new
+# config key would change the policy fingerprint of new recordings against
+# old journals. _REACTIVE_METAL_EXTRA caps the extractors built beyond
+# metal_target while a drained reserve shows the factory spending every unit
+# of income; _METAL_EXPANSION_PERCENT is the reserve fraction at or below
+# which that expansion queues one more extractor (the mirror of the
+# energy-crisis reactive solar, which uses the energy_crisis_percent config).
+_REACTIVE_METAL_EXTRA = 3
+_METAL_EXPANSION_PERCENT = 25
 
 
 class BaselineError(ValueError):
@@ -201,7 +211,16 @@ class BaselinePolicy:
         # shipyard shore reach and enemy-structure metal memory, 5 = shipyard
         # plot-water check against the recorded elevation grid, 6 = shipyard
         # siting ranked by reachable-shore approach distance over a widened
-        # search radius.
+        # search radius, 7 = strategy behaviour on top of revision 6: the
+        # commander keeps his idle repair/reclaim work within
+        # commander_build_range of the base (the reclaim/repair chains dragged
+        # him across the map into enemy territory -- Ice Scream losses), a
+        # drained metal reserve queues another extractor while unclaimed sites
+        # remain (the fixed metal_target cap left the army metal-limited for
+        # the whole match), and army attack/guard orders are batched per group
+        # instead of one order per unit (the six-order step budget trickled
+        # single-unit attacks). Journals recorded with revisions 1-6 replay
+        # with their recorded behaviour.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -1288,6 +1307,7 @@ class BaselinePolicy:
             if (active == 0 and failures < 3
                     and completed < self.config["energy_target"] + self.config["reactive_energy_cap"]):
                 self._new_task(tick, "energy")
+        self._reactive_metal(tick, own, observation, enemies)
         if self.synth_type is None:
             return
         m_amount, m_storage = metal.get("amount"), metal.get("storage")
@@ -1311,6 +1331,51 @@ class BaselinePolicy:
         if (slack and metal_pressure and active == 0 and failures < 3
                 and completed < self.config["synth_max"]):
             self._new_task(tick, "synth")
+
+    def _reactive_metal(self, tick: int, own: list[dict[str, Any]],
+                        observation: dict[str, Any], enemies: list[dict[str, Any]]) -> None:
+        """Queue another extractor while a drained reserve shows demand and
+        unclaimed sites remain.
+
+        Revision 7. The fixed sequence stops at metal_target extractors, but a
+        long offensive match keeps the factory spending every unit of income:
+        the metal reserve sat near zero for most of the Ice Scream losses
+        (420a6b12: 3 extractors, ~5 metal/s, reserve 0 from t14400, storage at
+        the cap by t78000 while the army died; 80 units lost against 79
+        produced) while the Core AI fielded 5+ visible extractors. Production
+        is metal-limited, so the cap converts directly into a smaller army.
+        This mirrors the reactive energy logic: trigger on a drained reserve
+        with a factory standing and an unclaimed, uncontested site, one task
+        at a time, failures counted, and a hard cap above the sequence target.
+        When the sites run out this stops and the synthesizer path takes over.
+        """
+        if self.siting_revision < 7 or self.base is None:
+            return
+        factory_type = self.role_types.get("factory")
+        if not factory_type or not self._completed(own, factory_type):
+            return
+        economy = observation.get("economy")
+        if not isinstance(economy, dict):
+            return
+        metal = economy.get("metal") if isinstance(economy.get("metal"), dict) else {}
+        m_amount, m_storage = metal.get("amount"), metal.get("storage")
+        if not (type(m_amount) in (int, float) and type(m_storage) in (int, float) and m_storage > 0):
+            return
+        if m_amount / m_storage * 100 > _METAL_EXPANSION_PERCENT:
+            return
+        reserved = [item.point for item in self.tasks.values()
+                    if item.status in ("pending", "assigned") and item.point is not None]
+        if self._metal_point(self.base, self.role_types["metal"], own, reserved,
+                             None, enemies) is None:
+            return
+        active = sum(task.status in ("pending", "assigned") and task.role == "metal"
+                     for task in self.tasks.values())
+        completed = len(self._completed(own, self.role_types["metal"]))
+        failures = sum(task.status == "failed" and task.role == "metal"
+                       for task in self.tasks.values())
+        if (active == 0 and failures < 3
+                and completed < self.config["metal_target"] + _REACTIVE_METAL_EXTRA):
+            self._new_task(tick, "metal")
 
     def _idle_builder_work(self, own: list[dict[str, Any]], builders: dict[Any, dict[str, Any]],
                            assigned: set[int], queues: dict[int, dict[str, Any]],
@@ -1337,6 +1402,22 @@ class BaselinePolicy:
         for unit_id in sorted(builders):
             if unit_id in assigned:
                 continue
+            builder = builders[unit_id]
+            # Revision 7: the commander keeps his idle work near the base. The
+            # repair order carries no distance limit, so a damaged army unit
+            # away from home pulled him out, and the reclaim chains then held
+            # him there feature by feature (Ice Scream fb56e33a: a repair at
+            # t22440 followed by ~30 reclaim orders at a point 2500px from the
+            # base; he died there at t33420. 420a6b12: the same drift over 458
+            # reclaim orders ended with his death at t90120; af8230bd likewise
+            # at t66090). Losing the commander ends the match, so he only
+            # repairs or reclaims within commander_build_range of the base --
+            # the same range that keeps his metal builds home -- while
+            # dedicated constructors stay unrestricted.
+            work_limit_sq = None
+            if (self.siting_revision >= 7 and self.base is not None
+                    and str(builder.get("type", "")).upper() == self.commander_type):
+                work_limit_sq = self.config["commander_build_range"] ** 2
             orders = self._queue(queues, unit_id)
             damaged = sorted(
                 (unit for unit in own if unit.get("build") == 100
@@ -1345,6 +1426,9 @@ class BaselinePolicy:
                  and unit["id"] in self._prev_health
                  and unit["health"] < self._prev_health[unit["id"]]),
                 key=lambda unit: (unit["health"] - self._prev_health[unit["id"]], unit["id"]))
+            if work_limit_sq is not None:
+                damaged = [unit for unit in damaged
+                           if self._distance(self.base, self._position(unit)) <= work_limit_sq]
             if damaged:
                 target = int(damaged[0]["id"])
                 if not self._has_target(orders, target, ("repair",)):
@@ -1375,6 +1459,8 @@ class BaselinePolicy:
                 continue
             nearest = min(centers, key=lambda item: (self._distance(position, item), item))
             point = (nearest[0], nearest[1])
+            if work_limit_sq is not None and self._distance(self.base, point) > work_limit_sq:
+                continue
             if self._distance(position, point) > radius or self._has_point(orders, point, ("reclaim",)):
                 continue
             actions.append(Action({"units": [unit_id], "kind": "reclaim",
@@ -1727,6 +1813,40 @@ class BaselinePolicy:
                 self._combat_point = None
             if target is None and target_point is None:
                 actions.extend(self._sweep(remaining))
+            elif self.siting_revision >= 7:
+                # Revision 7: one batched order per group of 64 instead of one
+                # order per unit. A step applies at most six orders and defers
+                # the rest, so per-unit attack orders trickled the army onto
+                # the target a few units per step while the first units were
+                # already dying (Ice Scream 420a6b12: 625 single-unit attack
+                # orders, 104 of them deferred; 420a6b12/fb56e33a/af8230bd
+                # all lost the commander and the army to piecemeal fights).
+                # A batched order commits the whole group at once -- the
+                # concentrated-fire behaviour the knowledge base
+                # (cp-ta-concentrated-fire) gives the planner -- and frees the
+                # step budget for the other controllers. Semantics are
+                # unchanged: every listed unit attacks the same target; the
+                # per-unit path below stays for replaying revisions 1-6.
+                ids: list[int] = []
+                for unit in remaining:
+                    orders = self._queue(queues, unit["id"])
+                    if target is not None and self._has_target(orders, target["id"], ("attack", "suppress")):
+                        continue
+                    if target_point is not None and self._has_point(orders, target_point, ("attack",)):
+                        continue
+                    ids.append(unit["id"])
+                if target is not None:
+                    reason = f"army attacks visible unit {target['id']}"
+                else:
+                    reason = "army attacks ground at an unidentified radar contact"
+                for start in range(0, len(ids), 64):
+                    batch = ids[start:start + 64]
+                    arguments: dict[str, Any] = {"units": batch, "kind": "attack", "append": False}
+                    if target is not None:
+                        arguments["target"] = target["id"]
+                    else:
+                        arguments["point"] = list(target_point)
+                    actions.append(Action(arguments, reason))
             else:
                 for unit in remaining:
                     orders = self._queue(queues, unit["id"])
@@ -1750,10 +1870,14 @@ class BaselinePolicy:
             commanders = self._completed(own, self.commander_type) if self.commander_type else []
             guard = commanders[0]["id"] if commanders else None
             if guard is not None:
-                for unit in remaining:
-                    if unit["id"] != guard and not self._has_target(self._queue(queues, unit["id"]), guard, ("guard",)):
-                        actions.append(Action({"units": [unit["id"]], "kind": "guard", "target": guard,
-                                               "append": False}, "small army guards the commander"))
+                guard_ids = [unit["id"] for unit in remaining
+                             if unit["id"] != guard
+                             and not self._has_target(self._queue(queues, unit["id"]), guard, ("guard",))]
+                step = 64 if self.siting_revision >= 7 else 1
+                for start in range(0, len(guard_ids), step):
+                    actions.append(Action({"units": guard_ids[start:start + step], "kind": "guard",
+                                           "target": guard, "append": False},
+                                          "small army guards the commander"))
         return actions
 
     def decide(self, observation: dict[str, Any], queues: dict[int, dict[str, Any]]) -> Decision:
