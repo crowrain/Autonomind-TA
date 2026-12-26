@@ -2687,5 +2687,74 @@ class StrategyRevisionNineTests(unittest.TestCase):
                             self.assertEqual(moves[0].arguments["point"], [100, 100])
 
 
+class StrategyRevisionTenTests(unittest.TestCase):
+    """Revision 10 keeps dedicated constructors inside the home radius."""
+
+    def distant_policy(self, revision):
+        data = {"width": 4096, "height": 4096, "cell": 64,
+                "metal": [{"x": 30, "z": 30, "amount": 400}]}
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+        return policy, [commander, constructor], (1952, 1952)
+
+    def test_distant_metal_is_not_assigned_to_constructor_revision_ten(self):
+        for revision in (9, 10):
+            with self.subTest(revision=revision):
+                policy, own, point = self.distant_policy(revision)
+                decision = policy.decide(observation(own), {})
+                builds = [a for a in decision.actions
+                          if a.arguments.get("kind") == "build"
+                          and a.arguments.get("type") == "ARMMEX"]
+                if revision == 9:
+                    self.assertEqual(len(builds), 1)
+                    self.assertEqual(builds[0].arguments["point"], list(point))
+                else:
+                    self.assertEqual(builds, [])
+                    task = policy.tasks["build-001"]
+                    self.assertEqual(task.status, "failed")
+                    self.assertEqual(task.last_error, "no_available_site")
+                    # The rejected distant task must not starve the next role.
+                    self.assertEqual(policy.tasks["build-002"].status, "assigned")
+
+    def test_near_metal_is_still_assigned_revision_ten(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        policy = BaselinePolicy(catalog(), map_info(), siting_revision=10)
+        decision = policy.decide(observation([commander, constructor]), {})
+        build = next(a for a in decision.actions
+                     if a.arguments.get("kind") == "build"
+                     and a.arguments.get("type") == "ARMMEX")
+        self.assertEqual(build.arguments["units"], [3])
+
+    def test_distant_shipyard_is_not_assigned_to_constructor_revision_ten(self):
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        for revision in (9, 10):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(naval_catalog(), water_map_info(), siting_revision=revision)
+                policy._ensure_roles([commander])
+                task = BuildTask("build-004", "shipyard", "ARMSY", 0)
+                point = policy._choose_point(task, constructor, [commander, constructor], [])
+                if revision == 9:
+                    self.assertIsNotNone(point)
+                    self.assertGreater(policy._distance(policy.base, point),
+                                       policy.config["commander_build_range"] ** 2)
+                else:
+                    self.assertIsNone(point)
+
+    def test_home_only_filter_applies_to_generic_build_points(self):
+        data = {"width": 4096, "height": 4096, "cell": 64, "metal": []}
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        point = (1952, 1952)
+        for revision in (9, 10):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander])
+                allowed = policy._point_ok(point, constructor, [commander, constructor], [])
+                self.assertEqual(allowed, revision == 9)
+
+
 if __name__ == "__main__":
     unittest.main()

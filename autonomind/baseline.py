@@ -187,8 +187,9 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # Revision 9 keeps dedicated constructors' idle repair/reclaim work
         # within the same home radius as the commander, preventing them from
         # walking into enemy territory to repair a distant army unit.
+        # Revision 10 also keeps their build tasks inside that home radius.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 9
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 10
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None

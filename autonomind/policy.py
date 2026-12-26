@@ -262,6 +262,8 @@ class BaselinePolicy:
         # Revision 9 (new recordings) extends the home-work boundary to
         # dedicated constructors: their repair/reclaim orders otherwise drag
         # them into enemy territory.
+        # Revision 10 keeps dedicated constructors' build tasks inside the
+        # same home radius, eliminating solo trips to distant enemy territory.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -846,6 +848,9 @@ class BaselinePolicy:
                   reserved: list[Point], avoid_water: bool = False,
                   unit_type: str | None = None) -> bool:
         """Shared validity check for a non-metal building point."""
+        if (self._home_only_constructor(builder)
+                and self._distance(self.base, point) > self.config["commander_build_range"] ** 2):
+            return False
         if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
             return False
         if over_deposit(self.deposits, self.metal_map.get("cell"), point):
@@ -914,15 +919,17 @@ class BaselinePolicy:
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
         if task.role == "metal":
-            # The commander stays near base; distant deposits are left to the
-            # constructors so the most valuable unit never marches across the map.
+            # The commander and revision-10 constructors stay near base.
             limit = None
             if (self.base is not None
-                    and str(builder.get("type", "")).upper() == self.commander_type):
+                    and (str(builder.get("type", "")).upper() == self.commander_type
+                         or self._home_only_constructor(builder))):
                 limit = self.config["commander_build_range"] ** 2
             return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
         if task.role == "shipyard":
-            return self._shipyard_point(own, reserved, task.unit_type, enemies)
+            max_distance_sq = (self.config["commander_build_range"] ** 2
+                               if self._home_only_constructor(builder) else None)
+            return self._shipyard_point(own, reserved, task.unit_type, enemies, max_distance_sq)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
@@ -937,6 +944,11 @@ class BaselinePolicy:
                 return point
         return self._base_area_point(builder, own, reserved, avoid_water=False,
                                      unit_type=task.unit_type)
+
+    def _home_only_constructor(self, builder: dict[str, Any]) -> bool:
+        """Revision 10: dedicated constructors never take distant build tasks."""
+        return (self.siting_revision >= 10 and self.base is not None
+                and str(builder.get("type", "")).upper() == self.builder_type)
 
     def _base_area_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
                          reserved: list[Point], avoid_water: bool,
@@ -984,7 +996,8 @@ class BaselinePolicy:
 
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point],
                         unit_type: str | None = None,
-                        enemies: list[dict[str, Any]] | None = None) -> Point | None:
+                        enemies: list[dict[str, Any]] | None = None,
+                        max_distance_sq: int | None = None) -> Point | None:
         """A deep-water cell near the base for the shipyard.
 
         Ships need water, so the shipyard is sited ON the water. OA validates
@@ -1053,6 +1066,8 @@ class BaselinePolicy:
                     continue
                 distance = self._distance(point, self.base)
                 if distance == 0 or distance > radius ** 2:
+                    continue
+                if max_distance_sq is not None and distance > max_distance_sq:
                     continue
                 if point in self.blocked_points:
                     continue
@@ -1312,7 +1327,8 @@ class BaselinePolicy:
             return point
         return None
 
-    def _has_unclaimed_metal(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
+    def _has_unclaimed_metal(self, task: BuildTask, own: list[dict[str, Any]],
+                             home_only: bool = False) -> bool:
         """True while some metal site is still unclaimed, free or contested.
 
         Contested sites deliberately count: the task must stay queued until a
@@ -1321,7 +1337,8 @@ class BaselinePolicy:
         reserved = [item.point for item in self.tasks.values()
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
-        return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, None) is not None
+        limit = self.config["commander_build_range"] ** 2 if home_only and self.base is not None else None
+        return self._metal_point(self.base or (0, 0), task.unit_type, own, reserved, limit) is not None
 
     def _metal_stranded(self, task: BuildTask, own: list[dict[str, Any]]) -> bool:
         """True when a metal task has no way to progress: no *completed*
@@ -2275,17 +2292,21 @@ class BaselinePolicy:
                     point = task.point
                     if point is None:
                         point = self._choose_point(task, candidate, own, enemies)
-                    elif (task.role == "metal" and self.base is not None
-                            and str(candidate.get("type", "")).upper() == self.commander_type
-                            and self._distance(self.base, point) > self.config["commander_build_range"] ** 2):
-                        point = None  # a stale far site the commander must not travel to
+                    elif (self.base is not None
+                            and self._distance(self.base, point) > self.config["commander_build_range"] ** 2
+                            and ((task.role == "metal"
+                                  and str(candidate.get("type", "")).upper() == self.commander_type)
+                                 or self._home_only_constructor(candidate))):
+                        point = None  # a stale far site this builder must not travel to
                     if point is not None:
                         chosen = (candidate, point)
                         break
                 if chosen is None:
                     # Only a range-limited commander was free. Keep the task queued while
                     # metal remains for a constructor to claim; otherwise it has no site.
-                    if task.role == "metal" and self._has_unclaimed_metal(task, own):
+                    home_only = (self.base is not None and self.siting_revision >= 10 and any(
+                        str(unit.get("type", "")).upper() == self.builder_type for unit in available))
+                    if task.role == "metal" and self._has_unclaimed_metal(task, own, home_only):
                         continue
                     task.status = "failed"
                     task.last_error = "no_available_site"
