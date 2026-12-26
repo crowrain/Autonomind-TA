@@ -39,10 +39,29 @@ def load_settings(path: Path | None) -> dict[str, int] | None:
 
 
 def validate_step(step: dict[str, Any], before: int, requested: int) -> int:
-    """Accept a short step only as a possible game-over; the caller verifies the outcome."""
+    """Accept a short step only as a possible game-over; the caller verifies the outcome.
+
+    A zero-tick step is accepted only when it carries the game-over event.
+    OA answers a clock.step whose match ended before the step ran with ran 0
+    and the game_over event (mcp actions.cpp clock_result: a ran-0 reply
+    without game_over is refused as "the clock did not step"), and rejecting
+    that here loses the outcome: the run fails with "Clock returned an
+    invalid baseline step" instead of recording the win or loss (Ice Scream
+    b8f47173: the match ended at tick ~63000 -- the last enemy unit died --
+    and the run failed that way instead of finishing). The caller then takes
+    the usual game-over path and recovers the outcome from the event buffer.
+    The rejected payload is included in the error so a recurring failure is
+    diagnosable from the journal alone.
+    """
     ran = step.get("ran")
-    if type(ran) is not int or not 1 <= ran <= requested or step.get("tick") != before + ran:
-        raise MCPError("Clock returned an invalid baseline step")
+    if type(ran) is not int or not 0 <= ran <= requested:
+        raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
+    if ran == 0:
+        if step_reports_game_over(step):
+            return 0
+        raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
+    if step.get("tick") != before + ran:
+        raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
     return ran
 
 

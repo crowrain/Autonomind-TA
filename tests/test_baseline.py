@@ -1591,6 +1591,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MCPError):
             validate_step({"ran": 31, "tick": 61}, 30, 30)
 
+    async def test_clock_zero_tick_step_accepted_only_with_game_over(self):
+        # b8f47173 regression: OA answers a clock.step whose match ended
+        # before the step ran with ran 0 and the game_over event (mcp
+        # actions.cpp clock_result). The run must hand that step to the
+        # game-over path instead of failing on step validation; a ran-0 step
+        # without the event is still invalid.
+        self.assertEqual(validate_step({"ran": 0, "tick": 63000,
+                                        "events": ["game_over"]}, 63000, 120), 0)
+        self.assertEqual(validate_step({"ran": 0, "tick": 63001,
+                                        "events": [{"event": "game_over"}]},
+                                       63000, 120), 0)
+        with self.assertRaises(MCPError):
+            validate_step({"ran": 0, "tick": 63000}, 63000, 120)
+        with self.assertRaises(MCPError):
+            validate_step({"ran": 0, "tick": 63000, "events": ["unit_idle"]},
+                          63000, 120)
+        with self.assertRaises(MCPError):
+            validate_step({"ran": -1, "tick": 62999}, 63000, 120)
+
     async def test_queue_reader_rejects_another_tick(self):
         class FakeClient:
             async def tool(self, name, arguments):
