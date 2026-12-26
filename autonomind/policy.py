@@ -21,6 +21,50 @@ _BUILDER_SEEN_LIMIT = 160
 # progress; backs the build_total_ticks total-time limit in _reconcile. Kept in
 # real px (not squared px) so the bar does not shrink as the builder nears.
 _BUILDER_PROGRESS_DELTA = 128
+# OA's 16px build-plot size; map.info features are listed in these tiles.
+_PLOT_PIXELS = 16
+# Building footprints in OA build plots, from the game data's units/*.FBI
+# FootprintX/Z. OA validates the whole footprint against features and heights
+# (Match::building_site), not just the ordered point, so the legacy siting --
+# a fixed point clearance -- sited plots a tree overlapped just past the
+# point but inside the footprint; OA refused them only after the builder's
+# walk and the order vanished (missing_build_order; The Pass build-003: a
+# 6x6 ARMLAB at (810,240) with Tree5 at (848,272), 49px from the point,
+# inside the snapped 96px footprint). Facing east/west swaps the footprint's
+# width and depth, so the check uses the square bound of each footprint.
+_BUILDING_FOOTPRINTS: dict[str, tuple[int, int]] = {
+    "ARMMEX": (3, 3), "CORMMEX": (3, 3),
+    "ARMSOLAR": (5, 5), "CORSOLAR": (5, 5),
+    "ARMLAB": (6, 6), "CORLAB": (6, 6),
+    "ARMMAKR": (3, 3), "CORMAKR": (4, 3),
+    "ARMSY": (8, 8), "CORSY": (8, 8),
+    "ARMLLT": (2, 2), "CORLLT": (2, 2),
+}
+# An enemy structure standing on a build plot holds it: OA's build-site
+# kickout moves only the placer's own units, so the site stays blocked until
+# the order fails after the builder's blocked wait (The Pass build-006: enemy
+# CORMEX extractors took both of the map's remaining metal veins while the
+# builders marched to them, 300+ ticks of blocked retries each). Enemy static
+# positions are remembered this long -- visibility flickers and builders walk
+# for thousands of ticks -- and metal sites within the contested radius of a
+# remembered hold are skipped like visible enemies.
+_ENEMY_SITE_MEMORY_TICKS = 9600
+# A visible static enemy within this radius of an assigned site blocks the
+# plot, so the task is reset early instead of burning the builder's walk and
+# OA's blocked-retry loop.
+_ENEMY_BLOCK_RADIUS_SQ = 96 ** 2
+# A shipyard site needs dry, builder-reachable ground near its footprint.
+# Constructors cannot wade deep water (ARMCK MaxWaterDepth 25 against the
+# commander's 35), and a builder that cannot reach the shore never completes
+# the approach -- the order wanders or fails (Ice Scream build-004: three
+# channel sites with the dry shore 168px+ from the footprint, ARMCK circling
+# 14000+ ticks without closing, the commander -- the only unit that wades
+# deep enough -- the one that could build). The nearest dry reachable cell
+# must lie within this many pixels of the footprint: 128 keeps the proven
+# Barrier Reef shore (dry ground 112px from the yard, built to completion)
+# while refusing Ice Scream's channel, so the task fails at once instead of
+# stranding builders and burning sites.
+_SHIPYARD_SHORE_REACH_SQ = 128 ** 2
 
 
 class BaselineError(ValueError):
@@ -138,7 +182,9 @@ class BaselinePolicy:
         self.config = dict(DEFAULT_CONFIG)
         # Siting behaviour generation, kept out of the config fingerprint so
         # journals recorded before versioning still match: 1 = legacy grid and
-        # unguarded shipyard siting, 2 = finest-fit grid + own-unit guard.
+        # unguarded shipyard siting, 2 = finest-fit grid + own-unit guard,
+        # 3 = build-site slope proxy, 4 = footprint-exact feature check,
+        # shipyard shore reach and enemy-structure metal memory.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -229,10 +275,13 @@ class BaselinePolicy:
         self._terrain_sites: list[Point] | None = None
         # Optional metal synthesizer (side+"MAKR"); None when the side cannot build one.
         self.synth_type: str | None = None
-        self._feature_rects: list[tuple[int, int, int, int]] | None = None
+        self._feature_cache: list[tuple[int, int, int, int]] | None = None
         # Health of own units as of the previous decision, for damage detection.
         self._prev_health: dict[int, int] = {}
         self._feature_centers: list[tuple[int, int, str]] | None = None
+        # Positions of static enemy structures, with the tick their hold
+        # expires (_remember_enemy_holds); metal siting skips sites near them.
+        self._enemy_holds: dict[Point, int] = {}
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -377,14 +426,9 @@ class BaselinePolicy:
         return [unit for unit in own if str(unit.get("type", "")).upper() == unit_type
                 and unit.get("build") == 100]
 
-    def _on_feature(self, point: Point, clearance: int) -> bool:
-        """True when `point` falls inside a static feature footprint plus clearance.
-
-        OA refuses construction that overlaps trees or rocks, and the refusal
-        only shows up later as a stalled frame; map.info lists the features
-        from the first tick, so build points can avoid them upfront.
-        """
-        if self._feature_rects is None:
+    def _feature_rects(self) -> list[tuple[int, int, int, int]]:
+        """Static map feature footprints in map pixels, from map.info."""
+        if self._feature_cache is None:
             rects: list[tuple[int, int, int, int]] = []
             for feature in self.metal_map.get("features") or []:
                 if (isinstance(feature, dict) and type(feature.get("x")) is int
@@ -394,11 +438,47 @@ class BaselinePolicy:
                     rects.append((feature["x"], feature["z"],
                                   feature["x"] + feature["footprint_x"] * 16,
                                   feature["z"] + feature["footprint_z"] * 16))
-            self._feature_rects = rects
+            self._feature_cache = rects
+        return self._feature_cache
+
+    def _on_feature(self, point: Point, clearance: int) -> bool:
+        """True when `point` falls inside a static feature footprint plus clearance.
+
+        OA refuses construction that overlaps trees or rocks, and the refusal
+        only shows up later as a stalled frame; map.info lists the features
+        from the first tick, so build points can avoid them upfront.
+        """
         x, z = point
         return any(x >= x0 - clearance and x <= x1 + clearance
                    and z >= z0 - clearance and z <= z1 + clearance
-                   for x0, z0, x1, z1 in self._feature_rects)
+                   for x0, z0, x1, z1 in self._feature_rects())
+
+    def _site_feature_ok(self, point: Point, unit_type: str | None) -> bool:
+        """True when no static feature overlaps the building's snapped footprint.
+
+        OA validates the whole footprint (Match::building_site), so a feature
+        past the ordered point's clearance but inside the footprint refuses
+        the site only after the builder's walk -- the order then vanishes
+        (missing_build_order). Revision 4 snaps the ordered point to OA's
+        16px build grid the way the build mission does and checks the real
+        footprint; older revisions keep the legacy point clearance so
+        recorded journals replay unchanged. Types outside the footprint table
+        keep the point check.
+        """
+        if self.siting_revision < 4:
+            return not self._on_feature(point, self.config["feature_clearance"])
+        footprint = _BUILDING_FOOTPRINTS.get(str(unit_type or "").upper())
+        if footprint is None:
+            return not self._on_feature(point, self.config["feature_clearance"])
+        size = max(footprint) * _PLOT_PIXELS
+        half = size // 2
+        # The build mission snaps the footprint origin onto the plot grid:
+        # origin = (point - half + half_plot) >> 4 (tick_missions_build.cpp).
+        x0 = ((point[0] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        z0 = ((point[1] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        x1, z1 = x0 + size, z0 + size
+        return not any(fx0 < x1 and fx1 > x0 and fz0 < z1 and fz1 > z0
+                       for fx0, fz0, fx1, fz1 in self._feature_rects())
 
     def _centers(self) -> list[tuple[int, int, str]]:
         """Center of every static map feature, in map pixels, from map.info."""
@@ -628,13 +708,14 @@ class BaselinePolicy:
                     task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
 
     def _point_ok(self, point: Point, builder: dict[str, Any], own: list[dict[str, Any]],
-                  reserved: list[Point], avoid_water: bool = False) -> bool:
+                  reserved: list[Point], avoid_water: bool = False,
+                  unit_type: str | None = None) -> bool:
         """Shared validity check for a non-metal building point."""
         if not (0 <= point[0] < self.width and 0 <= point[1] < self.height):
             return False
         if over_deposit(self.deposits, self.metal_map.get("cell"), point):
             return False
-        if self._on_feature(point, self.config["feature_clearance"]):
+        if not self._site_feature_ok(point, unit_type):
             return False
         if self.siting_revision >= 3 and not self._site_slope_ok(point):
             return False
@@ -706,22 +787,25 @@ class BaselinePolicy:
                 limit = self.config["commander_build_range"] ** 2
             return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
         if task.role == "shipyard":
-            return self._shipyard_point(own, reserved)
+            return self._shipyard_point(own, reserved, task.unit_type)
         assert self.base is not None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
                 self._terrain_sites = defense_sites(self.metal_map, self.base, self.width, self.height)
             for point in self._terrain_sites:
-                if self._point_ok(point, builder, own, reserved):
+                if self._point_ok(point, builder, own, reserved, unit_type=task.unit_type):
                     return point
         if task.role == "factory":
-            point = self._base_area_point(builder, own, reserved, avoid_water=True)
+            point = self._base_area_point(builder, own, reserved, avoid_water=True,
+                                          unit_type=task.unit_type)
             if point is not None:
                 return point
-        return self._base_area_point(builder, own, reserved, avoid_water=False)
+        return self._base_area_point(builder, own, reserved, avoid_water=False,
+                                     unit_type=task.unit_type)
 
     def _base_area_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
-                         reserved: list[Point], avoid_water: bool) -> Point | None:
+                         reserved: list[Point], avoid_water: bool,
+                         unit_type: str | None = None) -> Point | None:
         """First buildable point among the fixed base offsets, then the wide
         grid search. Factories try water-free sites first: a spawn exit facing
         water head-blocks production, so water-adjacent spots are only used as
@@ -734,12 +818,13 @@ class BaselinePolicy:
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
-            if self._point_ok(point, builder, own, reserved, avoid_water):
+            if self._point_ok(point, builder, own, reserved, avoid_water, unit_type):
                 return point
-        return self._search_point(builder, own, reserved, avoid_water)
+        return self._search_point(builder, own, reserved, avoid_water, unit_type)
 
     def _search_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
-                      reserved: list[Point], avoid_water: bool = False) -> Point | None:
+                      reserved: list[Point], avoid_water: bool = False,
+                      unit_type: str | None = None) -> Point | None:
         """Deterministic wide search for any buildable point around the base.
 
         Fixed offsets can all be blocked on feature-dense maps or by a crowded
@@ -758,11 +843,12 @@ class BaselinePolicy:
                 grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
         grid.sort()
         for _, point in grid:
-            if self._point_ok(point, builder, own, reserved, avoid_water):
+            if self._point_ok(point, builder, own, reserved, avoid_water, unit_type):
                 return point
         return None
 
-    def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point]) -> Point | None:
+    def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point],
+                        unit_type: str | None = None) -> Point | None:
         """A deep-water cell near the base for the shipyard.
 
         Ships need water, so the shipyard is sited ON the water. OA validates
@@ -783,6 +869,8 @@ class BaselinePolicy:
         # wider shipyard reach; the nearest deep-water block still wins.
         radius = self.config["shipyard_build_range"]
         clearance = max(1, self.config["shipyard_water_clearance"] // cell)
+        footprint = _BUILDING_FOOTPRINTS.get(str(unit_type or "").upper())
+        size = max(footprint) * _PLOT_PIXELS if footprint else 8 * _PLOT_PIXELS
         # Mirror _point_ok's rule: never site a yard within 160 px of an own
         # unit. A structure standing or dying on the cell blocks OA's
         # building-site test (the plot holds a unit), and the order then fails
@@ -811,12 +899,56 @@ class BaselinePolicy:
                            for dx in range(-clearance, clearance + 1)
                            for dz in range(-clearance, clearance + 1)):
                     continue
+                # Revision 4: the builder must be able to stand on dry,
+                # reachable ground near the footprint. A constructor cannot
+                # wade deep water, so a site whose shore lies beyond the
+                # builder's reach strands it in the water and the order fails
+                # (Ice Scream build-004). Checked last: it is the priciest
+                # filter and only deep-water blocks survive the cheap ones.
+                if self.siting_revision >= 4 and not self._shore_reachable(point, size):
+                    continue
                 rank = (distance, point)
                 if best is None or rank < best:
                     best = rank
             if best is not None:
                 return best[1]
         return None
+
+    def _shore_reachable(self, point: Point, size: int) -> bool:
+        """True when dry, builder-reachable ground lies within the shore reach
+        of the footprint centred on `point`.
+
+        The reachability flood keeps the check on ground a builder can walk to
+        from the base; water cells never enter it, so the nearest candidate is
+        dry shore. A site failing this check cannot be built by a constructor
+        that cannot wade to it, and siting it wastes the builder's walk and
+        the site (blocked_points) for an order OA will refuse.
+        """
+        reachable = self._reachable_cells()
+        if not reachable:
+            return False
+        info = self.terrain_map
+        cell = info.get("cell")
+        if type(cell) is not int or cell <= 0:
+            return False
+        half = size // 2
+        x0, x1 = point[0] - half, point[0] + half
+        z0, z1 = point[1] - half, point[1] + half
+        margin = int(math.sqrt(_SHIPYARD_SHORE_REACH_SQ))
+        cx0 = max(0, (x0 - margin) // cell)
+        cx1 = min(info.get("cells_x", 0) - 1, (x1 + margin) // cell)
+        cz0 = max(0, (z0 - margin) // cell)
+        cz1 = min(info.get("cells_z", 0) - 1, (z1 + margin) // cell)
+        for cz in range(cz0, cz1 + 1):
+            for cx in range(cx0, cx1 + 1):
+                if (cx, cz) not in reachable:
+                    continue
+                px, pz = cx * cell + cell // 2, cz * cell + cell // 2
+                dx = max(x0 - px, 0, px - x1)
+                dz = max(z0 - pz, 0, pz - z1)
+                if dx * dx + dz * dz <= _SHIPYARD_SHORE_REACH_SQ:
+                    return True
+        return False
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,
@@ -836,6 +968,14 @@ class BaselinePolicy:
         walkable = bool(reachable) and type(cell) is int and cell > 0
         for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
             if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
+                continue
+            # Revision 4: a remembered enemy structure holds the site even
+            # while the structure is not visible -- builders march for
+            # thousands of ticks and visibility flickers, and an enemy unit
+            # on the plot cannot be kicked off (The Pass build-006).
+            if (self.siting_revision >= 4 and self._enemy_holds
+                    and any(self._distance(point, held) <= contested
+                            for held in self._enemy_holds)):
                 continue
             if any(str(unit.get("type", "")).upper() == unit_type
                    and self._distance(self._position(unit), point) < 128 ** 2 for unit in own):
@@ -904,6 +1044,49 @@ class BaselinePolicy:
                 continue
             used += 1
         return used
+
+    def _remember_enemy_holds(self, tick: int, enemies: list[dict[str, Any]]) -> None:
+        """Remember where static enemy structures stand; forget stale holds.
+
+        OA's build-site kickout moves only the placer's own units, so an
+        enemy structure on a plot blocks construction until the order fails
+        after the builder's blocked wait. The hold outlives the sighting for
+        ``_ENEMY_SITE_MEMORY_TICKS``: enemy extractors and plants do not move,
+        and a builder re-walking to a taken vein wastes thousands of ticks.
+        """
+        expiry = tick + _ENEMY_SITE_MEMORY_TICKS
+        for unit in enemies:
+            if unit.get("build") != 100:
+                continue
+            record = self.types.get(str(unit.get("type", "")).upper())
+            if record is None or record.get("speed", 0) != 0:
+                continue
+            position = unit.get("position")
+            if (not isinstance(position, list) or len(position) != 3
+                    or type(position[0]) is not int or type(position[2]) is not int):
+                continue
+            self._enemy_holds[(position[0], position[2])] = expiry
+        if self._enemy_holds:
+            stale = [held for held, until in self._enemy_holds.items() if until <= tick]
+            for held in stale:
+                del self._enemy_holds[held]
+
+    def _enemy_holds_site(self, point: Point, enemies: list[dict[str, Any]]) -> bool:
+        """True when a visible static enemy stands within blocking range of
+        `point`, so its plot cannot be built on any more."""
+        for unit in enemies:
+            if unit.get("build") != 100:
+                continue
+            record = self.types.get(str(unit.get("type", "")).upper())
+            if record is None or record.get("speed", 0) != 0:
+                continue
+            position = unit.get("position")
+            if (not isinstance(position, list) or len(position) != 3
+                    or type(position[0]) is not int or type(position[2]) is not int):
+                continue
+            if self._distance(point, (position[0], position[2])) <= _ENEMY_BLOCK_RADIUS_SQ:
+                return True
+        return False
 
     def _new_task(self, tick: int, role: str) -> BuildTask:
         self.task_sequence += 1
@@ -1427,6 +1610,8 @@ class BaselinePolicy:
             self._last_enemy_seen = (tick, self._position(seen))
         if enemies and any(str(unit.get("type", "")).upper() in self.air_threat_types for unit in enemies):
             self._last_air_threat = tick
+        if self.siting_revision >= 4:
+            self._remember_enemy_holds(tick, enemies)
         notes: list[str] = []
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
@@ -1440,6 +1625,26 @@ class BaselinePolicy:
         assigned_builders = {task.builder_id for task in self.tasks.values()
                              if task.status == "assigned" and task.builder_id is not None}
         for task in sorted(self.tasks.values(), key=lambda item: (item.created_tick, item.task_id)):
+            if (task.status == "assigned" and task.builder_id is not None
+                    and self.siting_revision >= 4 and task.point is not None
+                    and self._enemy_holds_site(task.point, enemies)):
+                # An enemy structure now stands on the plot. OA cannot kick
+                # it off, so the order would fail after the builder's
+                # blocked wait; reset now and let the builder turn around
+                # instead of marching into a blocked site. Checked before the
+                # builders filter: an enemy near a site also pulls the
+                # commander into defence, which would hide the task here.
+                blocked_builder = task.builder_id
+                self.blocked_points.add(task.point)
+                task.point, task.builder_id = None, None
+                task.status = ("failed"
+                               if task.attempts >= self.config["max_build_attempts"]
+                               else "pending")
+                task.last_error = "site_blocked_by_enemy"
+                task.updated_tick = tick
+                assigned_builders.discard(blocked_builder)
+                notes.append(f"{task.task_id}: site blocked by an enemy structure; retry another site")
+                continue
             if task.status == "assigned" and task.builder_id in builders:
                 builder_id = task.builder_id
                 assert builder_id is not None
@@ -1456,12 +1661,24 @@ class BaselinePolicy:
                 available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
                 if not available:
                     continue
-                # Dedicated constructors take construction work first; the commander is
-                # the last resort, so it stays near base instead of marching across the
-                # map to a far deposit.
-                available.sort(key=lambda unit: (
-                    1 if str(unit.get("type", "")).upper() == self.commander_type else 0,
-                    unit["id"]))
+                if self.siting_revision >= 4 and task.role == "shipyard":
+                    # Shipyards go to the commander first. The commander wades
+                    # deeper than a constructor (ARMCOM MaxWaterDepth 35 vs
+                    # ARMCK 25) and raised every completed yard in the recorded
+                    # runs, while constructors failed each water-channel attempt
+                    # (Ice Scream build-004: ARMCK circling the channel while the
+                    # commander stood at the site). The commander is still the
+                    # last resort for every other role and stays near base.
+                    available.sort(key=lambda unit: (
+                        0 if str(unit.get("type", "")).upper() == self.commander_type else 1,
+                        unit["id"]))
+                else:
+                    # Dedicated constructors take construction work first; the commander is
+                    # the last resort, so it stays near base instead of marching across the
+                    # map to a far deposit.
+                    available.sort(key=lambda unit: (
+                        1 if str(unit.get("type", "")).upper() == self.commander_type else 0,
+                        unit["id"]))
                 chosen = None
                 for candidate in available:
                     point = task.point
