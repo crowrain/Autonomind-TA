@@ -2009,6 +2009,79 @@ class StrategyRevisionSevenTests(unittest.TestCase):
         actions = self.idle_work_at_factory_exit(7, [(1280, 100)], include_constructor=True)
         self.assertEqual(actions, {1: ("move", [948, 100]), 5: ("reclaim", [1280, 100])})
 
+    def test_commander_recalls_from_repair_target_that_moved_out_revision_seven(self):
+        # Review regression: the repair check guards only NEW orders; a target
+        # that walks past the work radius leaves its order in OA's queue and
+        # the commander keeps chasing it. Revision 7 recalls him to the base;
+        # revision 6 keeps the old behaviour for replay. The unrestricted
+        # constructor is never recalled.
+        commander = unit(1, "ARMCOM", (200, 200))
+        constructor = unit(3, "ARMCK", (260, 260))
+        target = unit(14, "ARMPW", (2400, 2400))
+        own = [commander, constructor, target]
+        queues = {1: {"primary": [{"kind": "RepairUnit", "target": 14}], "secondary": []}}
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._ensure_roles([commander])
+                actions: list = []
+                policy._idle_builder_work(own, {1: commander, 3: constructor}, set(), queues, actions)
+                moves = [a for a in actions if a.arguments.get("kind") == "move"]
+                if revision >= 7:
+                    self.assertEqual(len(moves), 1)
+                    self.assertEqual(moves[0].arguments["units"], [1])
+                    self.assertEqual(moves[0].arguments["point"], [200, 200])
+                    self.assertIn("recall", moves[0].reason)
+                else:
+                    self.assertEqual(actions, [])
+
+    def test_recall_never_overwrites_construction_or_defence_orders(self):
+        # Review constraint: the stale-repair recall must not overwrite
+        # assigned construction (a build order) or defence/active orders.
+        commander = unit(1, "ARMCOM", (200, 200))
+        target = unit(14, "ARMPW", (2400, 2400))
+        own = [commander, target]
+        repair = {"kind": "RepairUnit", "target": 14}
+        cases = {
+            "construction": {"kind": "MobileBuild", "build": "ARMMEX", "point": [416, 416]},
+            "evasion": {"kind": "Move", "point": [300, 200]},
+            "attack": {"kind": "Attack", "target": 50},
+            "guard": {"kind": "Guard", "target": 1},
+        }
+        policy = BaselinePolicy(catalog(), map_info(), siting_revision=7)
+        policy._ensure_roles([commander])
+        for name, active in cases.items():
+            with self.subTest(case=name):
+                queues = {1: {"primary": [active, repair], "secondary": []}}
+                actions: list = []
+                policy._idle_builder_work(own, {1: commander}, set(), queues, actions)
+                self.assertEqual([a for a in actions if a.arguments.get("kind") == "move"], [])
+
+    def test_commander_reclaim_prefers_feature_inside_work_radius_revision_seven(self):
+        # Review regression without factory-exit interference: the nearest
+        # feature can sit outside the work radius while another lies inside;
+        # revision 7 picks the inside one instead of skipping the work,
+        # revision 6 reclaims the nearest.
+        data = dict(map_info())
+        data["features"] = [
+            {"x": 1400, "z": 200, "footprint_x": 2, "footprint_z": 2, "name": "Tree5"},   # centre (1416,216)
+            {"x": 1084, "z": 184, "footprint_x": 2, "footprint_z": 2, "name": "Rock01"},  # centre (1100,200)
+        ]
+        for revision in (6, 7):
+            with self.subTest(revision=revision):
+                commander = unit(1, "ARMCOM", (200, 200))
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                policy._ensure_roles([commander])
+                commander["position"] = [1400, 0, 200]  # drifted past the radius
+                actions: list = []
+                policy._idle_builder_work([commander], {1: commander}, set(), {}, actions)
+                reclaims = [a for a in actions if a.arguments.get("kind") == "reclaim"]
+                self.assertEqual(len(reclaims), 1)
+                if revision >= 7:
+                    self.assertEqual(reclaims[0].arguments["point"], [1100, 200])
+                else:
+                    self.assertEqual(reclaims[0].arguments["point"], [1416, 216])
+
     def test_reactive_metal_expansion_revision_seven(self):
         data = dict(map_info())
         data["metal"] = [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},

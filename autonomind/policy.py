@@ -1449,6 +1449,7 @@ class BaselinePolicy:
             # parked on the exit head-blocks production. Builders that have
             # reclaim work leave the zone on their own; only those with nothing
             # to do inside the clearance are pushed out.
+            issued = False
             if factory_positions:
                 near = [fpos for fpos in factory_positions
                         if self._distance(position, fpos) < clearance]
@@ -1461,16 +1462,57 @@ class BaselinePolicy:
                             actions.append(Action({"units": [unit_id], "kind": "move",
                                                    "point": [target[0], target[1]], "append": False},
                                                   f"builder {unit_id} clears factory exit"))
-                            continue
-            if not eligible_centers:
-                continue
-            nearest = min(eligible_centers, key=lambda item: (self._distance(position, item), item))
-            point = (nearest[0], nearest[1])
-            if self._distance(position, point) > radius or self._has_point(orders, point, ("reclaim",)):
-                continue
-            actions.append(Action({"units": [unit_id], "kind": "reclaim",
-                                   "point": [point[0], point[1]], "append": False},
-                                  f"builder {unit_id} reclaims feature at ({point[0]}, {point[1]})"))
+                            issued = True
+            if not issued and eligible_centers:
+                nearest = min(eligible_centers, key=lambda item: (self._distance(position, item), item))
+                point = (nearest[0], nearest[1])
+                if (self._distance(position, point) <= radius
+                        and not self._has_point(orders, point, ("reclaim",))):
+                    actions.append(Action({"units": [unit_id], "kind": "reclaim",
+                                           "point": [point[0], point[1]], "append": False},
+                                          f"builder {unit_id} reclaims feature at ({point[0]}, {point[1]})"))
+                    issued = True
+            if (not issued and work_limit_sq is not None
+                    and self._stale_repair(orders, own, work_limit_sq)):
+                # Revision 7 (review): the repair check above guards only NEW
+                # orders. A repair target that walks past the work radius
+                # leaves its order in OA's queue, and the commander keeps
+                # chasing it; recall him to the base when that stale repair is
+                # the only work left. Construction and defence orders keep
+                # priority and are never overwritten (_stale_repair).
+                point = self.base
+                if not self._has_point(orders, point, ("move",)):
+                    actions.append(Action({"units": [unit_id], "kind": "move",
+                                           "point": [point[0], point[1]], "append": False},
+                                          f"commander {unit_id} recalls from a repair target outside the work radius"))
+
+    def _stale_repair(self, orders: list[dict[str, Any]], own: list[dict[str, Any]],
+                      work_limit_sq: int) -> bool:
+        """True when the queue's remaining work is a repair order whose target
+        has moved past the commander's work radius, with nothing else to
+        preserve.
+
+        Revision 7 (review): the repair-issuing check only guards NEW orders,
+        so a target that walks past the radius leaves its order in the queue
+        and the commander chasing it; the queue is re-checked every tick.
+        Orders belonging to assigned construction (a build order) or to
+        defence and other active work (move/attack/guard/patrol) make the
+        queue busy: the recall never overwrites them.
+        """
+        if self.base is None:
+            return False
+        stale = False
+        for order in orders:
+            kind = str(order.get("kind", "")).lower()
+            if "repair" in kind:
+                target = next((unit for unit in own if unit.get("id") == order.get("target")), None)
+                if (target is not None
+                        and self._distance(self.base, self._position(target)) > work_limit_sq):
+                    stale = True
+            elif (order.get("build") or "build" in kind
+                  or any(piece in kind for piece in ("move", "attack", "guard", "patrol"))):
+                return False
+        return stale
 
     def _evict_point(self, position: Point, factory: Point) -> Point | None:
         """Point just outside the factory clearance zone, away from the factory."""
