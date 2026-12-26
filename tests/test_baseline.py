@@ -1967,6 +1967,48 @@ class StrategyRevisionSevenTests(unittest.TestCase):
                     self.assertIn(1, reclaims)
                     self.assertIn(5, reclaims)
 
+    def idle_work_at_factory_exit(self, revision, centers, include_constructor=False):
+        data = dict(map_info())
+        # map.info records a feature's corner, rather than its center.
+        data["features"] = [{"x": x - 8, "z": z - 8, "footprint_x": 1,
+                             "footprint_z": 1, "name": "Tree"} for x, z in centers]
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+        policy._ensure_roles([commander])
+        commander["position"] = [1100, 0, 100]
+        factory = unit(4, "ARMLAB", (1140, 100))
+        own = [commander, factory]
+        builders = {1: commander}
+        if include_constructor:
+            constructor = unit(5, "ARMCK", (1100, 110))
+            own.append(constructor)
+            builders[5] = constructor
+        actions = []
+        policy._idle_builder_work(own, builders, set(), {}, actions)
+        return {a.arguments["units"][0]: (a.arguments["kind"], a.arguments["point"])
+                for a in actions}
+
+    def test_out_of_home_reclaim_does_not_block_factory_exit_revision_seven(self):
+        # The feature is outside the factory clearance and inside reclaim
+        # range, but outside the commander's permitted home work radius.
+        for revision, expected in ((6, ("reclaim", [1280, 100])),
+                                   (7, ("move", [948, 100]))):
+            with self.subTest(revision=revision):
+                self.assertEqual(self.idle_work_at_factory_exit(revision, [(1280, 100)]),
+                                 {1: expected})
+
+    def test_commander_chooses_nearest_eligible_reclaim_revision_seven(self):
+        # The nearest feature is forbidden; the second-nearest is legal.
+        for revision, expected in ((6, ("reclaim", [1280, 100])),
+                                   (7, ("reclaim", [900, 100]))):
+            with self.subTest(revision=revision):
+                self.assertEqual(self.idle_work_at_factory_exit(
+                    revision, [(1280, 100), (900, 100)]), {1: expected})
+
+    def test_commander_reclaim_filter_does_not_limit_constructor_revision_seven(self):
+        actions = self.idle_work_at_factory_exit(7, [(1280, 100)], include_constructor=True)
+        self.assertEqual(actions, {1: ("move", [948, 100]), 5: ("reclaim", [1280, 100])})
+
     def test_reactive_metal_expansion_revision_seven(self):
         data = dict(map_info())
         data["metal"] = [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400},

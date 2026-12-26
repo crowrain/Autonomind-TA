@@ -1438,6 +1438,13 @@ class BaselinePolicy:
                                           f"builder {unit_id} repairs damaged unit {target}"))
                 continue
             position = self._position(builders[unit_id])
+            # The exit check and reclaim selection must agree on which work
+            # this builder can do. Keep the shared centers intact for the
+            # unrestricted constructors and legacy revisions.
+            eligible_centers = centers
+            if work_limit_sq is not None:
+                eligible_centers = [center for center in centers
+                                    if self._distance(self.base, (center[0], center[1])) <= work_limit_sq]
             # Evict idle builders from the factory spawn exit: a constructor
             # parked on the exit head-blocks production. Builders that have
             # reclaim work leave the zone on their own; only those with nothing
@@ -1446,8 +1453,8 @@ class BaselinePolicy:
                 near = [fpos for fpos in factory_positions
                         if self._distance(position, fpos) < clearance]
                 if near:
-                    has_work = bool(centers) and \
-                        min(self._distance(position, (c[0], c[1])) for c in centers) <= radius
+                    has_work = bool(eligible_centers) and \
+                        min(self._distance(position, (c[0], c[1])) for c in eligible_centers) <= radius
                     if not has_work:
                         target = self._evict_point(position, near[0])
                         if target is not None and not self._has_point(orders, target, ("move",)):
@@ -1455,12 +1462,10 @@ class BaselinePolicy:
                                                    "point": [target[0], target[1]], "append": False},
                                                   f"builder {unit_id} clears factory exit"))
                             continue
-            if not centers:
+            if not eligible_centers:
                 continue
-            nearest = min(centers, key=lambda item: (self._distance(position, item), item))
+            nearest = min(eligible_centers, key=lambda item: (self._distance(position, item), item))
             point = (nearest[0], nearest[1])
-            if work_limit_sq is not None and self._distance(self.base, point) > work_limit_sq:
-                continue
             if self._distance(position, point) > radius or self._has_point(orders, point, ("reclaim",)):
                 continue
             actions.append(Action({"units": [unit_id], "kind": "reclaim",
