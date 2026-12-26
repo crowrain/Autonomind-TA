@@ -184,7 +184,8 @@ class BaselinePolicy:
         # journals recorded before versioning still match: 1 = legacy grid and
         # unguarded shipyard siting, 2 = finest-fit grid + own-unit guard,
         # 3 = build-site slope proxy, 4 = footprint-exact feature check,
-        # shipyard shore reach and enemy-structure metal memory.
+        # shipyard shore reach and enemy-structure metal memory, 5 = shipyard
+        # plot-water check against the recorded elevation grid.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -907,6 +908,16 @@ class BaselinePolicy:
                 # filter and only deep-water blocks survive the cheap ones.
                 if self.siting_revision >= 4 and not self._shore_reachable(point, size):
                     continue
+                # Revision 5: OA validates every footprint plot against the
+                # yard's MinWaterDepth with the plot's high_height (the plot
+                # and its east/south/south-east neighbours), while map.info
+                # reports one representative height per cell. A shore-clipping
+                # footprint passes the cell-centre checks above and is still
+                # refused by OA after the builder's walk (Ice Scream
+                # build-004). Reject a yard whose snapped footprint overlaps
+                # any recorded elevation cell sampling shallower water.
+                if self.siting_revision >= 5 and not self._yard_plot_water_ok(point, unit_type):
+                    continue
                 rank = (distance, point)
                 if best is None or rank < best:
                     best = rank
@@ -949,6 +960,54 @@ class BaselinePolicy:
                 if dx * dx + dz * dz <= _SHIPYARD_SHORE_REACH_SQ:
                     return True
         return False
+
+    def _yard_plot_water_ok(self, point: Point, unit_type: str | None) -> bool:
+        """True when no coarse terrain cell overlapping the yard's snapped
+        footprint samples water shallower than the yard's MinWaterDepth.
+
+        OA refuses a yard plot whose high_height -- the max of the plot and
+        its east, south and south-east neighbours (map_runtime prepare()) --
+        rises above sea - MinWaterDepth (Match::site_clear_for), so a
+        footprint hugging the shore fails even when every sampled cell centre
+        is deep enough (Ice Scream build-004: the 48px ring sampled deep
+        centres around (4056,9240), but the 64px cell (3968,9280) samples the
+        shallow shore plot (250,582)=33 that sits inside the window of
+        footprint plot (250,581); OA refused the yard after the commander's
+        walk and the order vanished). map.info reports one representative
+        height per cell -- the centre plot -- so the recorded cell=64
+        elevation grid is the closest proxy for the failing plot: a cell
+        sampling above the depth threshold marks shore ground inside or just
+        past the footprint. The check snaps the ordered point onto OA's 16px
+        build grid the way the build mission does and rejects the yard when
+        any cell overlapping the snapped footprint samples too shallow. Types
+        outside the footprint table and maps without a usable elevation grid
+        keep the older revision's checks.
+        """
+        footprint = _BUILDING_FOOTPRINTS.get(str(unit_type or "").upper())
+        if footprint is None:
+            return True
+        info = self.terrain_map
+        heights = info.get("heights")
+        nx, nz, sea, cell = (info.get(key) for key in ("cells_x", "cells_z", "sea", "cell"))
+        if (not isinstance(heights, list) or type(nx) is not int or type(nz) is not int
+                or type(sea) is not int or type(cell) is not int or cell <= 0
+                or len(heights) != nx * nz):
+            return True
+        size = max(footprint) * _PLOT_PIXELS
+        half = size // 2
+        # The build mission snaps the footprint origin onto the plot grid:
+        # origin = (point - half + half_plot) >> 4 (tick_missions_build.cpp).
+        x0 = ((point[0] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        z0 = ((point[1] - half + _PLOT_PIXELS // 2) // _PLOT_PIXELS) * _PLOT_PIXELS
+        x1, z1 = x0 + size - 1, z0 + size - 1
+        threshold = sea - self.config["shipyard_min_water_depth"]
+        for cz in range(z0 // cell, z1 // cell + 1):
+            if not 0 <= cz < nz:
+                continue
+            for cx in range(x0 // cell, x1 // cell + 1):
+                if 0 <= cx < nx and heights[cz * nx + cx] > threshold:
+                    return False
+        return True
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,
