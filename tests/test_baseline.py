@@ -1678,6 +1678,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MCPError):
             validate_step({"ran": -1, "tick": 62999}, 63000, 120)
 
+    async def test_revision_14_accepts_only_short_clock_counter_discrepancy(self):
+        step = {"tick": 217835, "ran": 34, "events": []}
+        with self.assertRaises(MCPError):
+            validate_step(step, 217800, 120)
+        self.assertEqual(validate_step(step, 217800, 120,
+                                       allow_tick_discrepancy=True), 35)
+        with self.assertRaises(MCPError):
+            validate_step({"tick": 217921, "ran": 120, "events": []},
+                          217800, 120, allow_tick_discrepancy=True)
+
     async def test_queue_reader_rejects_another_tick(self):
         class FakeClient:
             async def tool(self, name, arguments):
