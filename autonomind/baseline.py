@@ -38,8 +38,11 @@ def load_settings(path: Path | None) -> dict[str, int] | None:
     return value
 
 
-def validate_step(step: dict[str, Any], before: int, requested: int) -> int:
-    """Accept a short step only as a possible game-over; the caller verifies the outcome.
+def validate_step(step: dict[str, Any], before: int, requested: int, *,
+                  allow_tick_discrepancy: bool = False) -> int:
+    """Validate a clock step and return the number of ticks advanced.
+
+    A short step is accepted as a possible game-over; the caller verifies the outcome.
 
     A zero-tick step is accepted only when it carries the game-over event.
     OA answers a clock.step whose match ended before the step ran with ran 0
@@ -51,7 +54,10 @@ def validate_step(step: dict[str, Any], before: int, requested: int) -> int:
     and the run failed that way instead of finishing). The caller then takes
     the usual game-over path and recovers the outcome from the event buffer.
     The rejected payload is included in the error so a recurring failure is
-    diagnosable from the journal alone.
+    diagnosable from the journal alone.  Revision 14 can additionally accept
+    OA's one-tick counter discrepancy on a short step: run_granted_ticks may
+    omit ran when run_one_match_step returns false after advancing the game
+    tick.  The return value is the actual elapsed tick count in that case.
     """
     ran = step.get("ran")
     if type(ran) is not int or not 0 <= ran <= requested:
@@ -60,9 +66,13 @@ def validate_step(step: dict[str, Any], before: int, requested: int) -> int:
         if step_reports_game_over(step):
             return 0
         raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
-    if step.get("tick") != before + ran:
-        raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
-    return ran
+    tick = step.get("tick")
+    if tick == before + ran:
+        return ran
+    if (allow_tick_discrepancy and ran < requested
+            and tick == before + ran + 1):
+        return ran + 1
+    raise MCPError(f"Clock returned an invalid baseline step: {step} before={before}")
 
 
 async def own_queues(client: OAClient, observation: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -196,8 +206,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # Revision 13 makes reclaim work one-shot, waits for busy builders,
         # expires blocked plots, distinguishes lost frames, and separates air
         # and ground defence in offensive survival.
+        # Revision 14 tolerates only the observed short-step OA clock counter
+        # discrepancy; older revisions retain the strict validator.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 13
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 14
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
@@ -313,8 +325,13 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                                                 "tasks": decision.tasks})
                     step = await apply_actions(client, policy, journal, decision.actions,
                                                observation["tick"], step_ticks)
-                    ran = validate_step(step, observation["tick"], step_ticks)
-                    journal.append("step_result", {"tick": step["tick"], "ran": ran})
+                    reported_ran = step.get("ran")
+                    ran = validate_step(step, observation["tick"], step_ticks,
+                                        allow_tick_discrepancy=siting_revision >= 14)
+                    step_result = {"tick": step["tick"], "ran": ran}
+                    if reported_ran != ran:
+                        step_result["reported_ran"] = reported_ran
+                    journal.append("step_result", step_result)
                     final_tick = step["tick"]
                     if step_reports_game_over(step):
                         # game_over tears down the match status, but OA keeps the
