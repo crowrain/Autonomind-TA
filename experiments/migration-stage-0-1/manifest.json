@@ -1,0 +1,208 @@
+{
+ "stage": 0,
+ "title": "Этап 0: фиксация исходного состояния (docs/migration-v2.md)",
+ "created_at": "2026-12-27T21:51:08+00:00",
+ "baseline": {
+  "repository": "crowrain/Autonomind-TA",
+  "git_revision_main": "25a984c",
+  "git_revision_note": "main после слияния PR #74 (документация); поведение контроллера — ревизия 15 из PR #73 (ac01d72)",
+  "siting_revision": 15,
+  "plan_start_revision": "ac01d72"
+ },
+ "stand": {
+  "oa_version": "0.9.8",
+  "oa_sha256": "9a1be208f994b6b5b8896164f4f93497f645b2d5af02c4c13dcd15ebb35747dd",
+  "game_data": "Total Annihilation 3.1",
+  "game_data_sha256": "3620a6287c33d6cf408b5d85fa25cbfb7298ea80862b09e8387e8b3e454786c8",
+  "center_host": "192.168.1.92:8765",
+  "runs_storage": "/home/denis/.local/state/autonomind-ta/runs",
+  "llm_profile": {
+   "model": "qwen4-35b-a3b-ud-q4_k_xl-strata",
+   "version": 22,
+   "timeout": 60,
+   "interval_ticks": 1800,
+   "valid_ticks": 3600,
+   "base_url": "не фиксируется: внутренний адрес сервера; профиль без ключей"
+  },
+  "secrets": "ключи LLM и токены центра в Git отсутствуют; ключ LLM — только в окружении сервера (llm.env)"
+ },
+ "frozen_configuration": {
+  "launch": {
+   "ticks": 15000,
+   "chunks": 1,
+   "sample_ticks": 120,
+   "until_game_over": true,
+   "knowledge_mode": "on",
+   "pace_ms": 0
+  },
+  "scenario": {
+   "side": "ARM",
+   "opponent": "Computer (Core)",
+   "map": "Ice Scream",
+   "difficulty": "Medium",
+   "start_location": "Fixed"
+  },
+  "policy_rev15": {
+   "air_threat_memory_ticks": 9600,
+   "attack_group": 2,
+   "attack_point_hold": 128,
+   "base_defense_radius": 900,
+   "build_stall_ticks": 600,
+   "build_total_ticks": 9600,
+   "builder_max_climb": 20,
+   "commander_build_range": 1024,
+   "commander_danger_radius": 360,
+   "contested_radius": 192,
+   "energy_crisis_percent": 15,
+   "energy_target": 3,
+   "factory_clear_radius": 128,
+   "factory_queue": 5,
+   "factory_stall_ticks": 9600,
+   "factory_water_margin": 128,
+   "feature_clearance": 32,
+   "max_build_attempts": 4,
+   "max_builders": 2,
+   "metal_target": 3,
+   "naval_max_ships": 6,
+   "naval_water_ratio": 15,
+   "point_search_radius": 640,
+   "reactive_energy_cap": 2,
+   "reclaim_radius": 640,
+   "scout_arrival_radius": 96,
+   "shipyard_build_range": 2048,
+   "shipyard_min_water_depth": 30,
+   "shipyard_water_clearance": 64,
+   "sweep_blind_ticks": 19200,
+   "sweep_idle_ticks": 4800,
+   "sweep_radius": 256,
+   "sweep_stall_ticks": 38400,
+   "synth_energy_net_min": 70,
+   "synth_max": 1,
+   "synth_metal_fraction_max": 30,
+   "synth_metal_net_max": 3,
+   "version": 1
+  }
+ },
+ "control_journals": [
+  {
+   "journal_file": "ctrl14_4243.jsonl",
+   "stand_request_id": null,
+   "revision": 14,
+   "seed": 4243,
+   "map": "Ice Scream",
+   "scenario": "offense",
+   "mode": "llm",
+   "outcome_class": "lost",
+   "final_tick": 70440,
+   "missing_build_order_entries": 2,
+   "plan_expected": {
+    "outcome_class": "lost",
+    "final_tick": 70440,
+    "missing_build_order_entries": 2
+   },
+   "plan_check_passed": true,
+   "sha256": "e8f6e085194d7b04aa1cf4b091527a85454882b04029f9ba5b3c95a76f45b87c",
+   "size_bytes": 6823267,
+   "storage": "/home/denis/.local/state/autonomind-ta/runs/ (копия: /home/denis/ryzen9-5060tiX2/.work/ctrl14_4243.jsonl)"
+  },
+  {
+   "journal_file": "ctrl14_4244.jsonl",
+   "stand_request_id": null,
+   "revision": 14,
+   "seed": 4244,
+   "map": "Ice Scream",
+   "scenario": "offense",
+   "mode": "llm",
+   "outcome_class": "won",
+   "final_tick": 42300,
+   "missing_build_order_entries": 0,
+   "plan_expected": {
+    "outcome_class": "won",
+    "final_tick": 42300,
+    "missing_build_order_entries": 0
+   },
+   "plan_check_passed": true,
+   "sha256": "916305cd7224d37f7876436285228e2aec0d5d98317afe37bb90376393c48b15",
+   "size_bytes": 3403520,
+   "storage": "/home/denis/.local/state/autonomind-ta/runs/ (копия: /home/denis/ryzen9-5060tiX2/.work/ctrl14_4244.jsonl)"
+  },
+  {
+   "journal_file": "ctrl15_4243.jsonl",
+   "stand_request_id": "1a248f3d-f612-4f8e-bc2f-60476481305f",
+   "revision": 15,
+   "seed": 4243,
+   "map": "Ice Scream",
+   "scenario": "offense",
+   "mode": "llm",
+   "outcome_class": "lost",
+   "final_tick": 91200,
+   "missing_build_order_entries": 0,
+   "plan_expected": {
+    "outcome_class": "lost",
+    "final_tick": 91200,
+    "missing_build_order_entries": 0
+   },
+   "plan_check_passed": true,
+   "sha256": "2213f97bf8616644d535dc2e05c93da9666bf49361e9ce37661962d199c310f4",
+   "size_bytes": 9555875,
+   "storage": "/home/denis/.local/state/autonomind-ta/runs/1a248f3d-f612-4f8e-bc2f-60476481305f.jsonl"
+  },
+  {
+   "journal_file": "ctrl15_4244.jsonl",
+   "stand_request_id": "90c3cf57-d618-4666-a023-5793f877536d",
+   "revision": 15,
+   "seed": 4244,
+   "map": "Ice Scream",
+   "scenario": "offense",
+   "mode": "llm",
+   "outcome_class": "lost",
+   "final_tick": 167490,
+   "missing_build_order_entries": 2,
+   "plan_expected": {
+    "outcome_class": "lost",
+    "final_tick": 167490,
+    "missing_build_order_entries": 2
+   },
+   "plan_check_passed": true,
+   "sha256": "2c16d999e5af39805fdb0391fe7e3451b75bb31ca41bdbc6e9ab01932c78dcc5",
+   "size_bytes": 18367608,
+   "storage": "/home/denis/.local/state/autonomind-ta/runs/90c3cf57-d618-4666-a023-5793f877536d.jsonl"
+  }
+ ],
+ "interruption_examples": [
+  {
+   "journal_file": "ctrl13_4244.failed.jsonl",
+   "revision": 13,
+   "seed": 4244,
+   "class": "обрыв (run_failed)",
+   "error": "Clock returned an invalid baseline step: {'tick': 217835, 'ran': 34, 'events': []} before=217800",
+   "sha256": "30c4d798c6dee32dda224dbe7a5f6d9638479dc6d66c880680311e138b525c85",
+   "note": "реальный пример обрыва; в серию не входит"
+  },
+  {
+   "journal_file": "ctrl12_4244.partial.jsonl",
+   "revision": 12,
+   "seed": 4244,
+   "class": "обрыв (журнал неполный, без терминальной записи)",
+   "sha256": "38d211e26d83bde252be64a67070f8e366ae3d88bc0e690bc06f227349840dfc",
+   "note": "реальный пример прерванного журнала; в серию не входит"
+  }
+ ],
+ "fragments": {
+  "directory": "experiments/migration-stage-0-1/fragments",
+  "anonymization": "заменён адрес LLM на нейтральный пример из документации; позиции юнитов и точки строительства обнулены; рельеф/фичи карты опущены; сохранены структура, ревизия, seed, переходы ошибок и исходы",
+  "coverage": "выигрыш, поражение, обрыв (run_failed), обрыв (неполный); лимит покрыт юнит-тестами",
+  "files": [
+   "fragment-rev12-4244-partial.jsonl",
+   "fragment-rev13-4244-failed.jsonl",
+   "fragment-rev14-4243-lost-mbo2.jsonl",
+   "fragment-rev14-4244-won.jsonl",
+   "fragment-rev15-4243-lost.jsonl",
+   "fragment-rev15-4244-lost-mbo2.jsonl"
+  ]
+ },
+ "tests": {
+  "command": "python3 -m unittest discover -s tests",
+  "result": "OK"
+ }
+}
