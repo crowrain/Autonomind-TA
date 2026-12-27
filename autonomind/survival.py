@@ -18,7 +18,7 @@ class SurvivalPolicy(BaselinePolicy):
                             "max_builders": 2})
         # Defense towers prefer map corridors (chokepoints) over fixed offsets;
         # the baseline fixed-offset placement remains the fallback.
-        if style == "defense":
+        if style == "defense" or self.siting_revision >= 12:
             self.terrain_defense = True
         self.fallback_config = {key: self.config[key] for key in
                                 ("attack_group", "factory_queue", "max_builders")}
@@ -32,6 +32,13 @@ class SurvivalPolicy(BaselinePolicy):
             raise BaselineError("Survival scenarios require the ARM commander")
         if self.style == "defense":
             self.role_types["defense"] = self._required(self.types["ARMCOM"]["builds"], "ARMLLT", "light laser tower")
+        elif self.siting_revision >= 12:
+            # Offense previously had no static defence at all.  Make the
+            # tower optional here so catalogues without ARMLLT keep working;
+            # the reactive task is created only when the role is available.
+            tower = "ARMLLT"
+            if tower in self.types["ARMCOM"]["builds"] and tower in self.types:
+                self.role_types["defense"] = tower
 
     def _ensure_tasks(self, tick: int, own: list[dict[str, Any]]) -> None:
         builders = [u for u in own if u.get("build") == 100

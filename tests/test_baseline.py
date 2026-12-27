@@ -2824,5 +2824,97 @@ class StrategyRevisionTenTests(unittest.TestCase):
                 self.assertEqual(allowed, revision == 9)
 
 
+class StrategyRevisionTwelveTests(unittest.TestCase):
+    """Visible-threat base defence and multi-threat commander evasion."""
+
+    def policy(self, revision=12):
+        types = catalog()["types"]
+        for record in types:
+            if record["type"] == "ARMCOM":
+                record["builds"].append("ARMLLT")
+        types.extend([
+            {"type": "ARMLLT", "builds": [], "weapons": ["LASER"], "speed": 0},
+            {"type": "CORMEX", "builds": [], "weapons": [], "speed": 0},
+            {"type": "CORTHUD", "builds": [], "weapons": ["ROCKET"], "speed": 1},
+        ])
+        return SurvivalPolicy({"types": types}, map_info(), "offense", siting_revision=revision)
+
+    def test_reactive_tower_requires_visible_armed_threat_and_revision(self):
+        commander = unit(1, "ARMCOM", (500, 500))
+        armed = unit(50, "CORTHUD", (1100, 500), owner=1)
+        unarmed = unit(51, "CORMEX", (1100, 500), owner=1)
+        far = unit(52, "CORTHUD", (1800, 1800), owner=1)
+        for revision, enemy, expected in ((11, armed, False), (12, armed, True),
+                                          (12, unarmed, False), (12, far, False)):
+            with self.subTest(revision=revision, enemy=enemy["type"]):
+                policy = self.policy(revision)
+                policy._ensure_roles([commander])
+                policy._reactive_defense(0, [commander], [enemy])
+                self.assertEqual(any(task.role == "defense" for task in policy.tasks.values()), expected)
+
+    def test_reactive_tower_is_bounded_and_can_be_replaced(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (500, 500))
+        enemy = unit(50, "CORTHUD", (1100, 500), owner=1)
+        policy._ensure_roles([commander])
+        policy._reactive_defense(0, [commander], [enemy])
+        policy._reactive_defense(120, [commander], [enemy])
+        self.assertEqual(sum(task.role == "defense" for task in policy.tasks.values()), 1)
+        first = next(task for task in policy.tasks.values() if task.role == "defense")
+        first.status = "done"
+        tower = unit(60, "ARMLLT", (650, 500))
+        policy._reactive_defense(240, [commander, tower], [enemy])
+        self.assertEqual(sum(task.role == "defense" for task in policy.tasks.values()), 2)
+        second = [task for task in policy.tasks.values() if task.role == "defense"][-1]
+        second.status = "done"
+        policy._reactive_defense(360, [commander, tower, unit(61, "ARMLLT", (750, 500))], [enemy])
+        self.assertEqual(sum(task.role == "defense" for task in policy.tasks.values()), 2)
+        # Losing both towers permits a bounded replacement, not an unbounded
+        # stream of tasks while the same visible threat remains.
+        policy._reactive_defense(480, [commander], [enemy])
+        self.assertEqual(sum(task.role == "defense" for task in policy.tasks.values()), 3)
+
+    def test_defense_task_has_priority_and_avoids_visible_enemy(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (500, 500))
+        # Outside the commander's 360px evade radius but inside the 900px base
+        # radius, so the commander remains available for construction.
+        enemy = unit(50, "CORTHUD", (1100, 500), owner=1)
+        policy._ensure_roles([commander])
+        economy = policy._new_task(0, "metal")
+        defense = policy._new_task(1, "defense")
+        decision = policy.decide(observation([commander, enemy], tick=2), {})
+        builds = [action for action in decision.actions if action.arguments.get("kind") == "build"]
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(builds[0].arguments["type"], "ARMLLT")
+        self.assertEqual(builds[0].task_id, defense.task_id)
+        self.assertEqual(economy.status, "pending")
+        point = tuple(builds[0].arguments["point"])
+        self.assertGreater(policy._distance(point, (1100, 500)), policy.config["contested_radius"] ** 2)
+
+    def test_evade_considers_all_visible_threats(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (500, 500))
+        policy._ensure_roles([commander])
+        east = unit(50, "CORTHUD", (600, 500), owner=1)
+        west = unit(51, "CORTHUD", (400, 500), owner=1)
+        destination = policy._evade_destination(commander, [east, west])
+        old_destination = (260, 500)  # the old single-target retreat, away from east
+        new_clearance = min(policy._distance(destination, policy._position(enemy)) for enemy in (east, west))
+        old_clearance = min(policy._distance(old_destination, policy._position(enemy)) for enemy in (east, west))
+        self.assertGreater(new_clearance, old_clearance)
+        self.assertNotEqual(destination, old_destination)
+
+    def test_quiet_offense_decision_is_unchanged_from_revision_eleven(self):
+        commander = unit(1, "ARMCOM", (500, 500))
+        decisions = []
+        for revision in (11, 12):
+            policy = self.policy(revision)
+            decision = policy.decide(observation([commander]), {})
+            decisions.append(([(action.arguments, action.reason, action.task_id, action.priority)
+                               for action in decision.actions], decision.tasks))
+        self.assertEqual(decisions[0], decisions[1])
+
+
 if __name__ == "__main__":
     unittest.main()

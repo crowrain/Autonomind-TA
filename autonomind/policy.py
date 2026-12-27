@@ -120,6 +120,12 @@ _SELF_WIPE_COOLDOWN = 600
 # clean site exists the revision-7 siting still applies, so a yard is never
 # refused for want of a margin.
 _SHIPYARD_WATER_MARGIN = 32
+# Revision 12 adds a bounded reactive ground-defence response to the
+# offensive survival strategy.  It is driven only by enemies in the current
+# player view; radar contacts remain unidentified and are never promoted to
+# unit facts.  The cap limits spending while still allowing a destroyed tower
+# to be replaced.
+_REACTIVE_DEFENSE_CAP = 2
 
 
 class BaselineError(ValueError):
@@ -267,6 +273,10 @@ class BaselinePolicy:
         # same home radius, eliminating solo trips to distant enemy territory.
         # Revision 11 clears idle or reclaiming builders from the factory
         # clearance zone before they can block production.
+        # Revision 12 adds reactive base defence to the offensive survival
+        # strategy: a visible threat can queue a light laser tower, defence
+        # work gets priority, and its site avoids visible enemies.  The LLM
+        # plan and all configuration keys remain unchanged.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -934,11 +944,14 @@ class BaselinePolicy:
                                if self._home_only_constructor(builder) else None)
             return self._shipyard_point(own, reserved, task.unit_type, enemies, max_distance_sq)
         assert self.base is not None
+        defense_enemies = (enemies or []) if (task.role == "defense"
+                                              and self._reactive_defense_enabled()) else None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
                 self._terrain_sites = defense_sites(self.metal_map, self.base, self.width, self.height)
             for point in self._terrain_sites:
-                if self._point_ok(point, builder, own, reserved, unit_type=task.unit_type):
+                if (self._point_ok(point, builder, own, reserved, unit_type=task.unit_type)
+                        and (defense_enemies is None or self._defense_site_safe(point, defense_enemies))):
                     return point
         if task.role == "factory":
             point = self._base_area_point(builder, own, reserved, avoid_water=True,
@@ -946,7 +959,7 @@ class BaselinePolicy:
             if point is not None:
                 return point
         return self._base_area_point(builder, own, reserved, avoid_water=False,
-                                     unit_type=task.unit_type)
+                                     unit_type=task.unit_type, enemies=defense_enemies)
 
     def _home_only_constructor(self, builder: dict[str, Any]) -> bool:
         """Revision 10: dedicated constructors never take distant build tasks."""
@@ -955,7 +968,8 @@ class BaselinePolicy:
 
     def _base_area_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
                          reserved: list[Point], avoid_water: bool,
-                         unit_type: str | None = None) -> Point | None:
+                         unit_type: str | None = None,
+                         enemies: list[dict[str, Any]] | None = None) -> Point | None:
         """First buildable point among the fixed base offsets, then the wide
         grid search. Factories try water-free sites first: a spawn exit facing
         water head-blocks production, so water-adjacent spots are only used as
@@ -968,13 +982,15 @@ class BaselinePolicy:
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
-            if self._point_ok(point, builder, own, reserved, avoid_water, unit_type):
+            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type)
+                    and (enemies is None or self._defense_site_safe(point, enemies))):
                 return point
-        return self._search_point(builder, own, reserved, avoid_water, unit_type)
+        return self._search_point(builder, own, reserved, avoid_water, unit_type, enemies)
 
     def _search_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
                       reserved: list[Point], avoid_water: bool = False,
-                      unit_type: str | None = None) -> Point | None:
+                      unit_type: str | None = None,
+                      enemies: list[dict[str, Any]] | None = None) -> Point | None:
         """Deterministic wide search for any buildable point around the base.
 
         Fixed offsets can all be blocked on feature-dense maps or by a crowded
@@ -993,9 +1009,20 @@ class BaselinePolicy:
                 grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
         grid.sort()
         for _, point in grid:
-            if self._point_ok(point, builder, own, reserved, avoid_water, unit_type):
+            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type)
+                    and (enemies is None or self._defense_site_safe(point, enemies))):
                 return point
         return None
+
+    def _defense_site_safe(self, point: Point, enemies: list[dict[str, Any]]) -> bool:
+        """Revision 12: prefer no visible enemy on or beside a tower plot.
+
+        This is a placement preference, not a claim about enemies outside the
+        current player view.  The caller supplies only observed enemies.
+        """
+        contested = self.config["contested_radius"] ** 2
+        return not any(self._distance(point, self._position(enemy)) <= contested
+                       for enemy in enemies)
 
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point],
                         unit_type: str | None = None,
@@ -1436,6 +1463,59 @@ class BaselinePolicy:
         task = BuildTask(task_id, role, self.role_types[role], tick, updated_tick=tick)
         self.tasks[task_id] = task
         return task
+
+    def _reactive_defense_enabled(self) -> bool:
+        """Whether the revision-12 offensive defence controller is active."""
+        return self.siting_revision >= 12 and getattr(self, "style", None) == "offense"
+
+    def _enemy_is_potential_threat(self, enemy: dict[str, Any]) -> bool:
+        """Classify a *visible* unit without inventing hidden capabilities.
+
+        Unknown visible types remain conservative threats.  Known unarmed
+        structures do not by themselves justify spending metal on a tower.
+        """
+        record = self.types.get(str(enemy.get("type", "")).upper())
+        if record is None:
+            return True
+        return any(isinstance(weapon, str) and weapon and weapon.upper() != "NOWEAPON"
+                   for weapon in (record.get("weapons") or []))
+
+    def _visible_defense_threats(self, own: list[dict[str, Any]],
+                                 enemies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Visible potential threats near the base or the living commander."""
+        if not self._reactive_defense_enabled() or self.base is None:
+            return []
+        commanders = self._completed(own, self.commander_type) if self.commander_type else []
+        anchor = self._position(commanders[0]) if commanders else self.base
+        threats = []
+        for enemy in enemies:
+            if not self._enemy_is_potential_threat(enemy):
+                continue
+            position = self._position(enemy)
+            if (self._distance(position, self.base) <= self.config["base_defense_radius"] ** 2
+                    or (commanders and self._distance(position, anchor)
+                        <= self.config["commander_danger_radius"] ** 2)):
+                threats.append(enemy)
+        return threats
+
+    def _reactive_defense(self, tick: int, own: list[dict[str, Any]],
+                          enemies: list[dict[str, Any]]) -> None:
+        """Queue a bounded tower response to a currently visible threat."""
+        if not self._reactive_defense_enabled() or "defense" not in self.role_types:
+            return
+        if not self._visible_defense_threats(own, enemies):
+            return
+        tower = self.role_types["defense"]
+        active = sum(task.status in ("pending", "assigned") and task.role == "defense"
+                     for task in self.tasks.values())
+        in_progress = any(str(unit.get("type", "")).upper() == tower and unit.get("build") != 100
+                          for unit in own)
+        completed = len(self._completed(own, tower))
+        failures = sum(task.status == "failed" and task.role == "defense"
+                       for task in self.tasks.values())
+        if (not active and not in_progress and failures < 3
+                and completed < _REACTIVE_DEFENSE_CAP):
+            self._new_task(tick, "defense")
 
     def _reactive_economy(self, tick: int, own: list[dict[str, Any]],
                           observation: dict[str, Any], enemies: list[dict[str, Any]]) -> None:
@@ -2002,6 +2082,29 @@ class BaselinePolicy:
                          f"and no enemies; spawn exit likely blocked")
             self._factory_stall_notified = True
 
+    def _evade_destination(self, commander: dict[str, Any],
+                           threats: list[dict[str, Any]]) -> Point:
+        """Choose a revision-12 retreat using all currently visible threats.
+
+        A single nearest target can make the commander walk towards a second
+        attacker.  Score every candidate by its distance to the closest
+        threat, cap that score at the danger radius, then prefer home and a
+        shorter move.  No off-screen position or weapon range is assumed.
+        """
+        x, z = self._position(commander)
+        danger = self.config["commander_danger_radius"] ** 2
+        candidates: list[tuple[int, int, int, int, int]] = []
+        for dx, dz in ((400, 0), (-400, 0), (0, 400), (0, -400),
+                       (280, 280), (-280, 280), (280, -280), (-280, -280)):
+            px = max(32, min(self.width - 33, x + dx))
+            pz = max(32, min(self.height - 33, z + dz))
+            separation = min((self._distance((px, pz), self._position(enemy))
+                              for enemy in threats), default=0)
+            home = self._distance((px, pz), self.base) if self.base is not None else 0
+            movement = (px - x) ** 2 + (pz - z) ** 2
+            candidates.append((min(separation, danger), -home, -movement, px, pz))
+        return max(candidates)[-2:]
+
     def _defense(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
                  queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
         if not enemies or self.base is None or self.commander_type is None:
@@ -2013,7 +2116,14 @@ class BaselinePolicy:
                      <= self.config["base_defense_radius"] ** 2]
         near_commander = [unit for unit in enemies if self._distance(self._position(unit), anchor)
                           <= self.config["commander_danger_radius"] ** 2] if commander is not None else []
-        threatened = near_base if near_base else near_commander
+        revision12_offense = self._reactive_defense_enabled()
+        if revision12_offense:
+            # A base threat must not hide a closer threat to the commander.
+            threatened = list(near_base)
+            threatened.extend(unit for unit in near_commander
+                              if unit["id"] not in {item["id"] for item in threatened})
+        else:
+            threatened = near_base if near_base else near_commander
         if not threatened:
             return [], set()
         target = min(threatened, key=lambda unit: (self._distance(anchor, self._position(unit)), unit["id"]))
@@ -2030,14 +2140,17 @@ class BaselinePolicy:
                                        "append": False}, f"defend base from visible {target['id']}"))
                 used.update(batch)
         if commander is not None and near_commander:
-            x, z = anchor
-            ex, ez = self._position(target)
-            dx, dz = x - ex, z - ez
-            if dx == 0 and dz == 0:
-                dx = 1
-            scale = max(abs(dx), abs(dz), 1)
-            point = (max(0, min(self.width - 1, x + 240 * dx // scale)),
-                     max(0, min(self.height - 1, z + 240 * dz // scale)))
+            if revision12_offense:
+                point = self._evade_destination(commander, near_commander)
+            else:
+                x, z = anchor
+                ex, ez = self._position(target)
+                dx, dz = x - ex, z - ez
+                if dx == 0 and dz == 0:
+                    dx = 1
+                scale = max(abs(dx), abs(dz), 1)
+                point = (max(0, min(self.width - 1, x + 240 * dx // scale)),
+                         max(0, min(self.height - 1, z + 240 * dz // scale)))
             if not self._has_point(self._queue(queues, commander["id"]), point, ("move",)):
                 actions.append(Action({"units": [commander["id"]], "kind": "move",
                                        "point": list(point), "append": False}, "commander evades visible threat"))
@@ -2184,6 +2297,7 @@ class BaselinePolicy:
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
         self._reactive_economy(tick, own, observation, enemies)
+        self._reactive_defense(tick, own, enemies)
         defense, used = self._defense(own, enemies, queues)
         actions = list(defense)
         if self.siting_revision >= 8:
@@ -2209,7 +2323,12 @@ class BaselinePolicy:
                     and unit["id"] not in used}
         assigned_builders = {task.builder_id for task in self.tasks.values()
                              if task.status == "assigned" and task.builder_id is not None}
-        for task in sorted(self.tasks.values(), key=lambda item: (item.created_tick, item.task_id)):
+        defense_first = (self._reactive_defense_enabled() and any(
+            task.role == "defense" and task.status in ("pending", "assigned")
+            for task in self.tasks.values()))
+        for task in sorted(self.tasks.values(), key=lambda item: (
+                0 if defense_first and item.role == "defense" else 1,
+                item.created_tick, item.task_id)):
             if (task.status == "assigned" and task.builder_id is not None
                     and self.siting_revision >= 4 and task.point is not None
                     and self._enemy_holds_site(task.point, enemies)):
