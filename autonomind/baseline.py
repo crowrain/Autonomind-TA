@@ -193,8 +193,11 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # clearance zone before assigning new work, preventing spawn blockage.
         # Revision 12 adds visible-threat-driven base towers, defence-task
         # priority and safer tower siting to the offensive survival strategy.
+        # Revision 13 makes reclaim work one-shot, waits for busy builders,
+        # expires blocked plots, distinguishes lost frames, and separates air
+        # and ground defence in offensive survival.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 12
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 13
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None

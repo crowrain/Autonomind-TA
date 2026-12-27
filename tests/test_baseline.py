@@ -2916,5 +2916,180 @@ class StrategyRevisionTwelveTests(unittest.TestCase):
         self.assertEqual(decisions[0], decisions[1])
 
 
+class StrategyRevisionThirteenTests(unittest.TestCase):
+    """Regression tests for construction lifecycle and typed base defence."""
+
+    def typed_policy(self, revision=13, features=None):
+        types = catalog()["types"]
+        for record in types:
+            if record["type"] == "ARMCOM":
+                record["builds"].append("ARMLLT")
+            if record["type"] == "ARMLAB":
+                record["builds"].append("ARMJETH")
+        types.extend([
+            {"type": "ARMLLT", "name": "Light Laser Tower", "builds": [],
+             "weapons": ["LASER"], "speed": 0},
+            {"type": "ARMJETH", "name": "Anti-Air Kbot", "description": "Anti-Air Kbot",
+             "builds": [], "weapons": ["AA"], "speed": 2},
+            {"type": "CORVENG", "name": "Fighter", "description": "Fighter",
+             "builds": [], "weapons": ["AIR_MISSILE"], "speed": 8},
+            {"type": "CORFINK", "name": "Air Scout", "description": "Air Scout",
+             "builds": [], "weapons": ["NOWEAPON"], "speed": 8},
+            {"type": "CORTHUD", "name": "Artillery Kbot", "builds": [],
+             "weapons": ["ROCKET"], "speed": 1},
+            {"type": "CORMEX", "name": "Extracts Metal", "builds": [],
+             "weapons": [], "speed": 0},
+        ])
+        data = map_info()
+        data["features"] = features or []
+        return SurvivalPolicy({"types": types}, data, "offense", siting_revision=revision)
+
+    def test_reclaim_feature_is_not_reissued_after_standby(self):
+        data = map_info()
+        data["features"] = [{"x": 300, "z": 300, "footprint_x": 2,
+                             "footprint_z": 2, "name": "Tree5"}]
+        for revision, second_count in ((12, 1), (13, 0)):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), data, siting_revision=revision)
+                commander = unit(1, "ARMCOM", (100, 100))
+                constructor = unit(3, "ARMCK", (120, 100))
+                own = [commander, constructor]
+                policy._ensure_roles(own)
+                builders = {3: constructor}
+                first = []
+                policy._idle_builder_work(own, builders, set(), {3: {"primary": []}}, first)
+                self.assertEqual(len(first), 1)
+                self.assertEqual(first[0].arguments["kind"], "reclaim")
+                second = []
+                policy._idle_builder_work(own, builders, set(), {3: {"primary": []}}, second)
+                self.assertEqual(len(second), second_count)
+                if revision == 13:
+                    # A known refusal is not a permanent blacklist of work.
+                    policy.defer(first[0])
+                    third = []
+                    policy._idle_builder_work(own, builders, set(), {3: {"primary": []}}, third)
+                    self.assertEqual(len(third), 1)
+
+    def shipyard_wait_policy(self, revision):
+        policy = BaselinePolicy(naval_catalog(), water_map_info(), siting_revision=revision)
+        commander = unit(1, "ARMCOM", (100, 100))
+        constructor = unit(3, "ARMCK", (120, 100))
+        own = [commander, constructor]
+        policy._ensure_roles(own)
+        policy.role_types["shipyard"] = "ARMSY"
+        policy.build_sequence = []
+        policy.sequence_index = 0
+        other = BuildTask("other", "metal", "ARMMEX", 0, point=(100, 260),
+                          builder_id=1, status="assigned", attempts=1, updated_tick=0)
+        yard = BuildTask("yard", "shipyard", "ARMSY", 0)
+        policy.tasks = {"other": other, "yard": yard}
+        queues = {1: {"primary": [build_order("ARMMEX", (100, 260))], "secondary": []}}
+        return policy, own, queues, other, yard
+
+    def test_no_available_site_waits_for_commander_revision_13(self):
+        for revision in (12, 13):
+            with self.subTest(revision=revision):
+                policy, own, queues, other, yard = self.shipyard_wait_policy(revision)
+                policy.decide(observation(own), queues)
+                if revision == 12:
+                    self.assertEqual(yard.status, "failed")
+                    self.assertEqual(yard.last_error, "no_available_site")
+                    continue
+                self.assertEqual(yard.status, "pending")
+                self.assertEqual(yard.last_error, "no_available_site")
+                self.assertEqual(len(policy.tasks), 2)  # no duplicate yard task
+                # The commander finishes his previous job; the same pending
+                # yard can now use his greater water depth and build range.
+                other.status, other.builder_id, other.point = "done", None, None
+                decision = policy.decide(observation(own, tick=120), {})
+                self.assertEqual(yard.status, "assigned")
+                self.assertEqual(yard.builder_id, 1)
+                self.assertTrue(any(action.arguments.get("type") == "ARMSY"
+                                    for action in decision.actions))
+
+    def test_observed_frame_loss_is_distinct_from_missing_order(self):
+        policy = BaselinePolicy(catalog(), map_info(), siting_revision=13)
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy._ensure_roles([commander])
+        task = BuildTask("energy", "energy", "ARMSOLAR", 0, point=(250, 100),
+                         builder_id=1, status="assigned", attempts=1, updated_tick=0)
+        policy.tasks["energy"] = task
+        frame = unit(7, "ARMSOLAR", (250, 100), build=1)
+        notes = []
+        policy._reconcile(120, [commander, frame], notes)
+        self.assertEqual(task.structure_id, 7)
+        policy._reconcile(240, [commander], notes)
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.last_error, "structure_lost")
+        self.assertEqual(task.attempts, 0)
+        self.assertIsNone(task.point)
+        self.assertIn((250, 100), policy.blocked_points)
+
+    def test_blocked_site_expires_only_for_revision_13(self):
+        for revision in (12, 13):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                policy._block_site((250, 100), 0, ttl=100)
+                policy._expire_blocked_sites(99)
+                self.assertIn((250, 100), policy.blocked_points)
+                policy._expire_blocked_sites(100)
+                self.assertEqual((250, 100) in policy.blocked_points, revision == 12)
+
+    def test_no_site_wait_has_total_time_backstop(self):
+        for revision in (12, 13):
+            with self.subTest(revision=revision):
+                policy = BaselinePolicy(catalog(), map_info(), siting_revision=revision)
+                task = BuildTask("yard", "shipyard", "ARMSY", 0)
+                notes = []
+                self.assertEqual(policy._site_wait_active(task, 0, notes), revision == 13)
+                if revision == 13:
+                    self.assertTrue(policy._site_wait_active(
+                        task, policy.config["build_total_ticks"] - 1, notes))
+                    self.assertFalse(policy._site_wait_active(
+                        task, policy.config["build_total_ticks"], notes))
+
+    def test_air_defence_uses_aa_and_does_not_queue_ground_tower(self):
+        for revision in (12, 13):
+            with self.subTest(revision=revision):
+                policy = self.typed_policy(revision)
+                commander = unit(1, "ARMCOM", (500, 500))
+                ground = unit(2, "ARMPW", (520, 500))
+                aa = unit(3, "ARMJETH", (540, 500))
+                enemy = unit(50, "CORVENG", (600, 500), owner=1)
+                decision = policy.decide(observation([commander, ground, aa, enemy]), {})
+                attacks = [action for action in decision.actions
+                           if action.arguments.get("kind") == "attack"]
+                if revision == 12:
+                    self.assertTrue(any(task.role == "defense" for task in policy.tasks.values()))
+                    self.assertEqual(set(attacks[0].arguments["units"]), {2, 3})
+                else:
+                    self.assertFalse(any(task.role == "defense" for task in policy.tasks.values()))
+                    self.assertEqual([action.arguments["units"] for action in attacks], [[3]])
+                    self.assertTrue(any(action.arguments.get("kind") == "move"
+                                        and action.arguments.get("point") == [500, 500]
+                                        and 2 in action.arguments["units"]
+                                        for action in decision.actions))
+
+    def test_unarmed_air_scout_does_not_trigger_attack_or_defence(self):
+        policy = self.typed_policy(13)
+        commander = unit(1, "ARMCOM", (500, 500))
+        ground = unit(2, "ARMPW", (520, 500))
+        scout = unit(50, "CORFINK", (600, 500), owner=1)
+        decision = policy.decide(observation([commander, ground, scout]), {})
+        self.assertFalse(any(task.role == "defense" for task in policy.tasks.values()))
+        self.assertFalse([action for action in decision.actions
+                          if action.arguments.get("kind") in ("attack", "guard")
+                          or action.reason == "commander evades visible threat"])
+
+    def test_quiet_decision_matches_revision_12(self):
+        decisions = []
+        for revision in (12, 13):
+            policy = self.typed_policy(revision)
+            decision = policy.decide(observation([unit(1, "ARMCOM", (500, 500))]), {})
+            decisions.append(([(action.arguments, action.reason, action.task_id, action.priority)
+                               for action in decision.actions], decision.tasks))
+        self.assertEqual(decisions[0], decisions[1])
+
+
 if __name__ == "__main__":
     unittest.main()

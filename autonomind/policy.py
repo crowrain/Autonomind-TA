@@ -127,6 +127,13 @@ _SHIPYARD_WATER_MARGIN = 32
 # to be replaced.
 _REACTIVE_DEFENSE_CAP = 2
 
+# Revision 13 keeps failed-site memory bounded.  A blocked plot can become
+# usable again after a wreck is gone or a route opens; a permanent set caused
+# later tasks to fail with no_available_site even while builders were busy.
+# The timeout reuses the existing build_total_ticks setting, so no new user
+# configuration key or replay fingerprint field is needed.
+_SITE_BLOCK_TTL_FALLBACK = 9600
+
 
 class BaselineError(ValueError):
     """The loaded game cannot support the fixed baseline."""
@@ -152,6 +159,11 @@ class BuildTask:
     # Tick the current build order was issued (revision 8: the self-wipe
     # check compares defence-move ticks against it; internal, not in view()).
     order_tick: int = -1
+    # Revision 13: the last observed incomplete frame and the first tick a
+    # pending task could not be sited.  These are internal bookkeeping, not
+    # new journal fields or configuration.
+    structure_id: int | None = None
+    no_site_since: int | None = None
 
     def view(self) -> dict[str, Any]:
         return {
@@ -277,6 +289,9 @@ class BaselinePolicy:
         # strategy: a visible threat can queue a light laser tower, defence
         # work gets priority, and its site avoids visible enemies.  The LLM
         # plan and all configuration keys remain unchanged.
+        # Revision 13 adds one-shot reclaim work, bounded site memory and
+        # no-site waiting, observed-frame loss attribution, observed-threat
+        # siting for every building, and catalog-driven air/AA defence.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -381,6 +396,11 @@ class BaselinePolicy:
         # and the per-task count of free self-wipe retries.
         self._defense_wipes: dict[int, int] = {}
         self._self_wipes: dict[str, int] = {}
+        # Revision 13: expired blocked plots and one-shot reclaim work.  The
+        # latter is keyed by builder so another constructor can still try a
+        # feature if the first order was explicitly refused or deferred.
+        self._blocked_point_expiry: dict[Point, int] = {}
+        self._reclaim_attempted: set[tuple[int, Point]] = set()
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -484,6 +504,54 @@ class BaselinePolicy:
     @staticmethod
     def _distance(left: Point, right: Point) -> int:
         return (left[0] - right[0]) ** 2 + (left[1] - right[1]) ** 2
+
+    def _block_site(self, point: Point, tick: int, ttl: int | None = None) -> None:
+        """Remember a refused plot, expiring it only for new recordings."""
+        self.blocked_points.add(point)
+        if self.siting_revision >= 13:
+            self._blocked_point_expiry[point] = tick + (
+                ttl or self.config.get("build_total_ticks", _SITE_BLOCK_TTL_FALLBACK))
+
+    def _expire_blocked_sites(self, tick: int) -> None:
+        if self.siting_revision < 13:
+            return
+        for point, expiry in list(self._blocked_point_expiry.items()):
+            if expiry <= tick:
+                self.blocked_points.discard(point)
+                del self._blocked_point_expiry[point]
+
+    def _site_wait_active(self, task: BuildTask, tick: int, notes: list[str]) -> bool:
+        """Keep a revision-13 pending task bounded while no builder/site exists."""
+        if self.siting_revision < 13:
+            return False
+        if task.no_site_since is None:
+            task.no_site_since = tick
+            task.last_error = "no_available_site"
+            task.updated_tick = tick
+            notes.append(f"{task.task_id}: no available construction site; waiting")
+        return tick - task.no_site_since < self.config["build_total_ticks"]
+
+    def _forget_reclaim(self, action: Action) -> None:
+        """Allow an explicitly refused/deferred reclaim to be tried again."""
+        if self.siting_revision < 13 or action.arguments.get("kind") != "reclaim":
+            return
+        point = action.arguments.get("point")
+        if not isinstance(point, list) or len(point) not in (2, 3):
+            return
+        center = (point[0], point[1] if len(point) == 2 else point[2])
+        for unit_id in action.arguments.get("units", []):
+            self._reclaim_attempted.discard((unit_id, center))
+
+    def _is_air_unit(self, unit: dict[str, Any]) -> bool:
+        """Catalog-driven air classification used by typed defence (rev 13)."""
+        name = str(unit.get("type", "")).upper()
+        if name in self.air_threat_types:
+            return True
+        if self.siting_revision < 13:
+            return False
+        record = self.types.get(name, {})
+        text = (str(record.get("name", "")) + " " + str(record.get("description", ""))).lower()
+        return any(word in text for word in ("air scout", "radar plane"))
 
     @staticmethod
     def _position(unit: dict[str, Any]) -> Point:
@@ -778,13 +846,39 @@ class BaselinePolicy:
             if task.point is not None:
                 matching = [unit for unit in own if str(unit.get("type", "")).upper() == task.unit_type
                             and self._distance(self._position(unit), task.point) <= 96 ** 2]
+                # Revision 13: a frame that was actually observed and then
+                # disappeared is a lost structure, not proof that the ordered
+                # point was invalid.  OA own-unit visibility makes an empty
+                # matching set factual here; a newly appearing frame is still
+                # accepted as the current frame instead of being misreported.
+                if (self.siting_revision >= 13 and task.structure_id is not None
+                        and not matching):
+                    lost_point = task.point
+                    task.structure_id = None
+                    task.point = None
+                    task.builder_id = None
+                    task.status = "pending"
+                    task.progress = -1
+                    task.last_error = "structure_lost"
+                    task.updated_tick = tick
+                    # The first attempt did create a frame; rebuilding after
+                    # its destruction must not consume an order-attempt slot.
+                    task.attempts = max(0, task.attempts - 1)
+                    self._block_site(lost_point, tick, self.config["build_stall_ticks"])
+                    notes.append(f"{task.task_id}: observed {task.unit_type} frame was lost; retrying")
+                    continue
                 complete = [unit for unit in matching if unit.get("build") == 100]
                 if complete:
                     task.status, task.builder_id, task.progress = "done", None, 100
+                    if self.siting_revision >= 13:
+                        task.structure_id = None
                     task.updated_tick = tick
                     notes.append(f"{task.task_id}: completed {task.unit_type}")
                     continue
                 if matching:
+                    if self.siting_revision >= 13:
+                        current = max(matching, key=lambda unit: int(unit.get("build") or 0))
+                        task.structure_id = current.get("id")
                     progress = max(int(unit.get("build") or 0) for unit in matching)
                     if progress != task.progress:
                         task.progress, task.updated_tick = progress, tick
@@ -849,7 +943,9 @@ class BaselinePolicy:
                     stalled = True
                 if stalled:
                     if task.point is not None:
-                        self.blocked_points.add(task.point)
+                        self._block_site(task.point, tick)
+                    if self.siting_revision >= 13:
+                        task.structure_id = None
                     task.last_error = "no_progress"
                     notes.append(f"{task.task_id}: no construction progress at {task.point}")
                     task.point = None
@@ -944,22 +1040,27 @@ class BaselinePolicy:
                                if self._home_only_constructor(builder) else None)
             return self._shipyard_point(own, reserved, task.unit_type, enemies, max_distance_sq)
         assert self.base is not None
-        defense_enemies = (enemies or []) if (task.role == "defense"
-                                              and self._reactive_defense_enabled()) else None
+        # Revision 13 applies the same observed-threat siting preference to
+        # every building, not only towers: a frame under a visible raid is
+        # more likely to be lost than one sited away from it.  Older
+        # revisions retain their exact siting inputs for replay.
+        siting_enemies = (enemies or []) if (self.siting_revision >= 13
+                                              or (task.role == "defense"
+                                                  and self._reactive_defense_enabled())) else None
         if task.role == "defense" and self.terrain_defense:
             if self._terrain_sites is None:
                 self._terrain_sites = defense_sites(self.metal_map, self.base, self.width, self.height)
             for point in self._terrain_sites:
                 if (self._point_ok(point, builder, own, reserved, unit_type=task.unit_type)
-                        and (defense_enemies is None or self._defense_site_safe(point, defense_enemies))):
+                        and (siting_enemies is None or self._defense_site_safe(point, siting_enemies))):
                     return point
         if task.role == "factory":
             point = self._base_area_point(builder, own, reserved, avoid_water=True,
-                                          unit_type=task.unit_type)
+                                          unit_type=task.unit_type, enemies=siting_enemies)
             if point is not None:
                 return point
         return self._base_area_point(builder, own, reserved, avoid_water=False,
-                                     unit_type=task.unit_type, enemies=defense_enemies)
+                                     unit_type=task.unit_type, enemies=siting_enemies)
 
     def _home_only_constructor(self, builder: dict[str, Any]) -> bool:
         """Revision 10: dedicated constructors never take distant build tasks."""
@@ -1481,7 +1582,7 @@ class BaselinePolicy:
                    for weapon in (record.get("weapons") or []))
 
     def _visible_defense_threats(self, own: list[dict[str, Any]],
-                                 enemies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                                 enemies: list[dict[str, Any]], ground_only: bool = False) -> list[dict[str, Any]]:
         """Visible potential threats near the base or the living commander."""
         if not self._reactive_defense_enabled() or self.base is None:
             return []
@@ -1490,6 +1591,8 @@ class BaselinePolicy:
         threats = []
         for enemy in enemies:
             if not self._enemy_is_potential_threat(enemy):
+                continue
+            if ground_only and self._is_air_unit(enemy):
                 continue
             position = self._position(enemy)
             if (self._distance(position, self.base) <= self.config["base_defense_radius"] ** 2
@@ -1503,7 +1606,7 @@ class BaselinePolicy:
         """Queue a bounded tower response to a currently visible threat."""
         if not self._reactive_defense_enabled() or "defense" not in self.role_types:
             return
-        if not self._visible_defense_threats(own, enemies):
+        if not self._visible_defense_threats(own, enemies, ground_only=self.siting_revision >= 13):
             return
         tower = self.role_types["defense"]
         active = sum(task.status in ("pending", "assigned") and task.role == "defense"
@@ -1711,6 +1814,9 @@ class BaselinePolicy:
             if work_limit_sq is not None:
                 eligible_centers = [center for center in centers
                                     if self._distance(self.base, (center[0], center[1])) <= work_limit_sq]
+            if self.siting_revision >= 13:
+                eligible_centers = [center for center in eligible_centers
+                                    if (unit_id, (center[0], center[1])) not in self._reclaim_attempted]
             # Evict idle builders from the factory spawn exit: a constructor
             # parked on the exit head-blocks production. Builders that have
             # reclaim work leave the zone on their own; only those with nothing
@@ -1734,6 +1840,11 @@ class BaselinePolicy:
                 point = (nearest[0], nearest[1])
                 if (self._distance(position, point) <= radius
                         and not self._has_point(orders, point, ("reclaim",))):
+                    if self.siting_revision >= 13:
+                        # Static features do not respawn.  Do not recreate the
+                        # same reclaim after OA returns the builder to Standby;
+                        # known refusals are forgotten by reject()/defer().
+                        self._reclaim_attempted.add((unit_id, point))
                     actions.append(Action({"units": [unit_id], "kind": "reclaim",
                                            "point": [point[0], point[1]], "append": False},
                                           f"builder {unit_id} reclaims feature at ({point[0]}, {point[1]})"))
@@ -1842,19 +1953,27 @@ class BaselinePolicy:
         task.builder_seen.clear()
         task.builder_progress_dist = None
         task.builder_progress_tick = -1
+        if self.siting_revision >= 13:
+            task.structure_id = None
+            task.no_site_since = None
+            task.progress = -1
         return Action({"units": [builder_id], "kind": "build", "type": task.unit_type,
                        "point": list(task.point), "facing": (self.task_sequence + task.attempts) % 4,
                        "append": False}, f"{task.task_id}: {task.role}", task.task_id)
 
     def reject(self, action: Action, reason: str) -> None:
         """Apply a known OA refusal; transport-unknown outcomes never call this."""
+        self._forget_reclaim(action)
         self._cancel_defence_wipe(action)
         if action.task_id is not None:
             task = self.tasks[action.task_id]
             if task.point is not None:
-                self.blocked_points.add(task.point)
+                self._block_site(task.point, self.last_tick)
             task.point = None
             task.builder_id = None
+            if self.siting_revision >= 13:
+                task.structure_id = None
+                task.no_site_since = None
             task.updated_tick = self.last_tick
             task.last_error = reason
             task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
@@ -1879,6 +1998,7 @@ class BaselinePolicy:
 
     def defer(self, action: Action) -> None:
         """Undo the local reservation for a build order that was not sent."""
+        self._forget_reclaim(action)
         self._cancel_defence_wipe(action)
         if action.task_id is None:
             return
@@ -2105,6 +2225,83 @@ class BaselinePolicy:
             candidates.append((min(separation, danger), -home, -movement, px, pz))
         return max(candidates)[-2:]
 
+    def _reserve_for_air(self, units: list[dict[str, Any]], commander: dict[str, Any] | None,
+                         queues: dict[int, dict[str, Any]], actions: list[Action]) -> None:
+        """Keep non-AA reserves at home instead of ordering them into air."""
+        if not units:
+            return
+        if self.base is not None:
+            for start in range(0, len(units), 64):
+                ids = [unit["id"] for unit in units[start:start + 64]
+                       if not self._has_point(self._queue(queues, unit["id"]), self.base, ("move",))]
+                if ids:
+                    actions.append(Action({"units": ids, "kind": "move", "point": list(self.base),
+                                           "append": False}, "air defense reserve returns to base"))
+        elif commander is not None:
+            target = commander["id"]
+            for start in range(0, len(units), 64):
+                ids = [unit["id"] for unit in units[start:start + 64]
+                       if not self._has_target(self._queue(queues, unit["id"]), target, ("guard",))]
+                if ids:
+                    actions.append(Action({"units": ids, "kind": "guard", "target": target,
+                                           "append": False}, "air defense reserve guards commander"))
+
+    def _defense_typed(self, own: list[dict[str, Any]], threatened: list[dict[str, Any]],
+                       near_commander: list[dict[str, Any]], commander: dict[str, Any] | None,
+                       queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
+        """Revision 13: separate air targets from the ground-defence response.
+
+        This is a controller policy, not a claim that a particular weapon can
+        or cannot hit a target.  The installed catalogue already identifies
+        AA units and air unit descriptions; use those facts instead of sending
+        every combat unit at every visible aircraft.  Unknown types remain
+        conservative threats through _enemy_is_potential_threat.
+        """
+        anchor = self._position(commander) if commander is not None else self.base
+        assert anchor is not None
+        combat = [unit for unit in own if unit.get("build") == 100
+                  and str(unit.get("type", "")).upper() in self.combat_types]
+        candidates: list[tuple[int, int, dict[str, Any], list[dict[str, Any]], bool]] = []
+        for enemy in threatened:
+            air = self._is_air_unit(enemy)
+            eligible = [unit for unit in combat
+                        if not air or str(unit.get("type", "")).upper() in self.aa_types]
+            if eligible:
+                candidates.append((self._distance(anchor, self._position(enemy)), enemy["id"],
+                                   enemy, eligible, air))
+        if candidates:
+            _, _, target, eligible, target_air = min(candidates, key=lambda item: (item[0], item[1]))
+        else:
+            target = min(threatened, key=lambda unit: (self._distance(anchor, self._position(unit)), unit["id"]))
+            target_air = self._is_air_unit(target)
+            eligible = []
+        actions: list[Action] = []
+        used = {unit["id"] for unit in combat}
+        ids = [unit["id"] for unit in eligible
+               if not self._has_target(self._queue(queues, unit["id"]), target["id"], ("attack", "suppress"))]
+        for start in range(0, len(ids), 64):
+            batch = ids[start:start + 64]
+            if batch:
+                actions.append(Action({"units": batch, "kind": "attack", "target": target["id"],
+                                       "append": False}, f"defend base from visible {target['id']}"))
+        if target_air or not eligible:
+            # Non-AA units hold the commander/base while AA engages aircraft.
+            # With no eligible attacker, the whole combat group holds instead
+            # of making ineffective attack orders.
+            reserve = ([unit for unit in combat
+                        if str(unit.get("type", "")).upper() not in self.aa_types]
+                       if target_air else combat)
+            self._reserve_for_air(reserve, commander, queues, actions)
+        evade_threats = [unit for unit in near_commander
+                         if self._enemy_is_potential_threat(unit)]
+        if commander is not None and evade_threats:
+            point = self._evade_destination(commander, evade_threats)
+            if not self._has_point(self._queue(queues, commander["id"]), point, ("move",)):
+                actions.append(Action({"units": [commander["id"]], "kind": "move",
+                                       "point": list(point), "append": False}, "commander evades visible threat"))
+            used.add(commander["id"])
+        return actions, used
+
     def _defense(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
                  queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
         if not enemies or self.base is None or self.commander_type is None:
@@ -2124,6 +2321,11 @@ class BaselinePolicy:
                               if unit["id"] not in {item["id"] for item in threatened})
         else:
             threatened = near_base if near_base else near_commander
+        if self.siting_revision >= 13 and revision12_offense:
+            threatened = [unit for unit in threatened if self._enemy_is_potential_threat(unit)]
+            if not threatened:
+                return [], set()
+            return self._defense_typed(own, threatened, near_commander, commander, queues)
         if not threatened:
             return [], set()
         target = min(threatened, key=lambda unit: (self._distance(anchor, self._position(unit)), unit["id"]))
@@ -2280,6 +2482,7 @@ class BaselinePolicy:
         if type(tick) is not int or type(player) is not int:
             raise BaselineError("Invalid player observation")
         self.last_tick = tick
+        self._expire_blocked_sites(tick)
         units = observation.get("units")
         if not isinstance(units, list):
             raise BaselineError("Observation has no units")
@@ -2339,8 +2542,11 @@ class BaselinePolicy:
                 # builders filter: an enemy near a site also pulls the
                 # commander into defence, which would hide the task here.
                 blocked_builder = task.builder_id
-                self.blocked_points.add(task.point)
+                self._block_site(task.point, tick)
                 task.point, task.builder_id = None, None
+                if self.siting_revision >= 13:
+                    task.structure_id = None
+                    task.no_site_since = None
                 task.status = ("failed"
                                if task.attempts >= self.config["max_build_attempts"]
                                else "pending")
@@ -2403,8 +2609,11 @@ class BaselinePolicy:
                 assert builder_id is not None
                 if not self._has_build(self._queue(queues, builder_id), task.unit_type):
                     if task.point is not None:
-                        self.blocked_points.add(task.point)
+                        self._block_site(task.point, tick)
                     task.point, task.builder_id = None, None
+                    if self.siting_revision >= 13:
+                        task.structure_id = None
+                        task.no_site_since = None
                     task.status = "failed" if task.attempts >= self.config["max_build_attempts"] else "pending"
                     task.last_error = "missing_build_order"
                     task.updated_tick = tick
@@ -2413,6 +2622,13 @@ class BaselinePolicy:
             elif task.status == "pending":
                 available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
                 if not available:
+                    if self._site_wait_active(task, tick, notes):
+                        continue
+                    if self.siting_revision >= 13:
+                        task.status = "failed"
+                        task.last_error = "no_available_site"
+                        task.updated_tick = tick
+                        notes.append(f"{task.task_id}: no available construction site")
                     continue
                 if self.siting_revision >= 4 and task.role == "shipyard":
                     # Shipyards go to the commander first. The commander wades
@@ -2453,6 +2669,8 @@ class BaselinePolicy:
                         str(unit.get("type", "")).upper() == self.builder_type for unit in available))
                     if task.role == "metal" and self._has_unclaimed_metal(task, own, home_only):
                         continue
+                    if self._site_wait_active(task, tick, notes):
+                        continue
                     task.status = "failed"
                     task.last_error = "no_available_site"
                     notes.append(f"{task.task_id}: no available construction site")
@@ -2469,7 +2687,10 @@ class BaselinePolicy:
         actions.extend(self._naval_orders(own, enemies, queues, used))
         radar = observation.get("radar_contacts") or []
         if self.allow_risky_actions:
-            actions.extend(self._scout_and_army(own, enemies, radar, queues, used))
+            army_enemies = enemies
+            if self.siting_revision >= 13 and self._reactive_defense_enabled():
+                army_enemies = [unit for unit in enemies if self._enemy_is_potential_threat(unit)]
+            actions.extend(self._scout_and_army(own, army_enemies, radar, queues, used))
         self._idle_builder_work(own, builders, assigned_builders, queues, actions)
         self._note_production_stall(tick, own, enemies, notes)
         self._prev_health = {int(unit["id"]): int(unit["health"]) for unit in own
