@@ -391,6 +391,35 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(by_key["P001-llm"]["status"], "unavailable")
             self.assertEqual(len(client.started), 1)
 
+    def test_transient_center_outage_does_not_fail_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"])
+            original_status = client.status
+            failures = {"n": 3}
+
+            def flaky_status():
+                if failures["n"] > 0:
+                    failures["n"] -= 1
+                    raise OSError("connection reset")
+                return original_status()
+
+            client.status = flaky_status
+            original_start = client.start
+
+            def start_and_write(parameters):
+                response = original_start(parameters)
+                client.write_journal(parameters["request_id"], outcome="won")
+                return response
+
+            client.start = start_and_write
+            runner.run()
+            run = runner.manifest["runs"][0]
+            self.assertEqual(run["status"], "complete")
+            self.assertEqual(run["outcome"], "won")
+            self.assertEqual(len(run["attempts"]), 1)
+
     def test_start_conflict_is_retried_not_failed(self):
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient()

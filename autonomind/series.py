@@ -245,6 +245,24 @@ class SeriesRunner:
         self._write_manifest()
 
     # ------------------------------------------------------------------ waiting
+    def _status_safe(self, grace_seconds: float = 900.0) -> dict[str, Any]:
+        """Center status tolerant of brief outages (for example a restart).
+
+        A connection error must not fail an attempt; the runner waits while
+        the center comes back and only gives up after a long grace period.
+        """
+        deadline = time.monotonic() + grace_seconds
+        last_error: Exception | None = None
+        while True:
+            try:
+                return self.client.status()
+            except (OSError, urllib.error.URLError, ValueError) as error:
+                last_error = error
+                if time.monotonic() > deadline:
+                    raise
+                self.log(f"центр временно недоступен ({error}); повтор через {self.poll_seconds} с")
+                self.sleep(self.poll_seconds)
+
     def _wait_for_idle(self) -> None:
         """Wait while the center runs any match.
 
@@ -253,7 +271,7 @@ class SeriesRunner:
         stops a foreign match.
         """
         while True:
-            status = self.client.status()
+            status = self._status_safe()
             if status.get("state") != "running":
                 return
             request_id = (status.get("run") or {}).get("request_id")
@@ -335,7 +353,7 @@ class SeriesRunner:
             # Wait until our run becomes visible as active in the center status.
             grace_deadline = time.monotonic() + 180
             while True:
-                status = self.client.status()
+                status = self._status_safe()
                 current = status.get("run") or {}
                 if current.get("request_id") == run_id and status.get("state") == "running":
                     break
@@ -344,7 +362,7 @@ class SeriesRunner:
                 self.sleep(self.poll_seconds)
             # Poll until our run leaves the running state.
             while True:
-                status = self.client.status()
+                status = self._status_safe()
                 current = status.get("run") or {}
                 if current.get("request_id") == run_id and status.get("state") == "running":
                     if time.monotonic() - started > self.match_timeout:
