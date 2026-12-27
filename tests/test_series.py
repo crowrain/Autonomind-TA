@@ -102,6 +102,21 @@ class FakeClient:
             journal.close()
         return path
 
+    def write_failed_journal(self, run_id, error="Clock stopped", final_tick=1000):
+        path = self.journals_dir / f"{run_id}.jsonl"
+        journal = Journal(path)
+        try:
+            journal.append("run_started", {"format": 4, "mode": "survival-offense",
+                                           "seed": 4243, "expected_map": "Ice Scream",
+                                           "ticks": 15000, "chunks": 1, "sample_ticks": 120,
+                                           "until_game_over": True, "siting_revision": 15,
+                                           "policy": {}, "oa_sha256": "o" * 64,
+                                           "game_data_sha256": "d" * 64})
+            journal.append("run_failed", {"error": error})
+        finally:
+            journal.close()
+        return path
+
 
 def make_runner(directory, client, **kwargs):
     state_dir = Path(directory) / "state"
@@ -236,6 +251,54 @@ class RunnerTests(unittest.TestCase):
             run = runner.manifest["runs"][0]
             self.assertEqual(run["status"], "failed")
             self.assertEqual(len(run["attempts"]), 2)
+
+    def test_interrupted_attempt_is_retried_with_new_run_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], max_attempts=2)
+            state = {"attempts": 0}
+            original_start = client.start
+
+            def start_write_journal(parameters):
+                response = original_start(parameters)
+                state["attempts"] += 1
+                if state["attempts"] == 1:
+                    client.write_failed_journal(parameters["request_id"])
+                else:
+                    client.write_journal(parameters["request_id"], outcome="won", final_tick=2000)
+                return response
+
+            client.start = start_write_journal
+            runner.run()
+            run = runner.manifest["runs"][0]
+            self.assertEqual(run["status"], "complete")
+            self.assertEqual(run["outcome"], "won")
+            self.assertEqual(len(run["attempts"]), 2)
+            self.assertEqual(run["attempts"][0]["status"], "completed")
+            self.assertEqual(run["attempts"][0]["outcome"], "interrupted")
+            self.assertEqual(run["attempts"][1]["outcome"], "won")
+            self.assertNotEqual(run["attempts"][0]["run_id"], run["attempts"][1]["run_id"])
+
+    def test_interrupted_persists_when_retries_exhausted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], max_attempts=2)
+            original_start = client.start
+
+            def start_write_failed(parameters):
+                response = original_start(parameters)
+                client.write_failed_journal(parameters["request_id"])
+                return response
+
+            client.start = start_write_failed
+            runner.run()
+            run = runner.manifest["runs"][0]
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["outcome"], "interrupted")
+            self.assertEqual(len(run["attempts"]), 2)
+            self.assertTrue(all(a["outcome"] == "interrupted" for a in run["attempts"]))
 
     def test_foreign_run_is_waited_not_stopped(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -373,8 +373,17 @@ class SeriesRunner:
                 run["final_tick"] = analysis["result"]["final_tick"]
                 run["journal"] = adopted["journal"]
                 run["journal_sha256"] = adopted["journal_sha256"]
-                run["status"] = "complete"
                 self._check_frozen(run, attempt, analysis)
+                if analysis["outcome"] == "interrupted":
+                    # An engine interruption is kept for the record; the queue
+                    # resumes with a fresh run_id while attempts remain.  The
+                    # pair stays undecided until a retry decides it.
+                    run["status"] = "retry" if attempt_number < self.max_attempts else "failed"
+                    self.log(f"обрыв в {run['run_key']} (попытка {attempt_number}); "
+                             + ("повтор с новым run_id" if run["status"] == "retry"
+                                else "попытки исчерпаны"))
+                else:
+                    run["status"] = "complete"
             elif attempt["status"] == "timed_out":
                 # The watchdog already classified this attempt; keep a partial
                 # journal reference when one exists.
@@ -736,7 +745,8 @@ def main() -> int:
                           scenario=args.scenario, maps=args.maps, seeds=args.seeds,
                           modes=args.modes, max_attempts=args.max_attempts,
                           match_timeout_minutes=args.match_timeout_min,
-                          poll_seconds=args.poll_seconds, engine_repo=args.engine_repo)
+                          poll_seconds=args.poll_seconds, engine_repo=args.engine_repo,
+                          logger=lambda message: print(message, flush=True))
     runner.run(limit=args.limit)
     return 0
 
