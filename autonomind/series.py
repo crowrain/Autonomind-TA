@@ -205,6 +205,7 @@ class SeriesRunner:
             "scenario": self.scenario,
             "created_at": utc_now(),
             "updated_at": None,
+            "engine_code_version_at_start": self._engine_code_version,
             "protocol": {
                 "maps": self.maps, "seeds": self.seeds, "modes": self.modes,
                 "pair_order": "map-major, seed-minor; порядок режимов внутри пары чередуется",
@@ -319,6 +320,9 @@ class SeriesRunner:
                       "pace_ms": FROZEN_SETTINGS["pace_ms"],
                       "knowledge_mode": FROZEN_SETTINGS["knowledge_mode"]}
         started = time.monotonic()
+        # Recompute the engine version per attempt to detect mid-series drift.
+        self._engine_code_version = (git_version(self.engine_repo) if self.engine_repo
+                                     else self._code_version)
         try:
             self._wait_for_idle()
             self._wait_for_pause()
@@ -370,6 +374,7 @@ class SeriesRunner:
                 run["journal"] = adopted["journal"]
                 run["journal_sha256"] = adopted["journal_sha256"]
                 run["status"] = "complete"
+                self._check_frozen(run, attempt, analysis)
             elif attempt["status"] == "timed_out":
                 # The watchdog already classified this attempt; keep a partial
                 # journal reference when one exists.
@@ -399,6 +404,28 @@ class SeriesRunner:
                                   **{key: value for key, value in attempt.items()
                                      if key != "analysis"}})
         return attempt
+
+    def _check_frozen(self, run: dict[str, Any], attempt: dict[str, Any],
+                      analysis: dict[str, Any]) -> None:
+        """Flag drift from the frozen environment (protocol: freeze settings).
+
+        A drifted pair must be repeated; the flag records the drift instead of
+        silently mixing environments inside one series.
+        """
+        metadata = analysis.get("metadata") or {}
+        profile = metadata.get("llm_profile") or {}
+        frozen = ((self.manifest.get("availability") or {}).get("llm") or {}).get("profile") or {}
+        if run["mode"] == "llm" and frozen and profile.get("version") != frozen.get("version"):
+            attempt["profile_mismatch"] = {"expected_version": frozen.get("version"),
+                                           "actual_version": profile.get("version")}
+            self.log(f"внимание: профиль LLM изменился в {run['run_key']}: "
+                     f"{frozen.get('version')} -> {profile.get('version')}; пару нужно повторить")
+        start_version = self.manifest.get("engine_code_version_at_start")
+        if start_version and self._engine_code_version != start_version:
+            attempt["engine_drift"] = {"series_start": start_version,
+                                       "attempt": self._engine_code_version}
+            self.log(f"внимание: версия кода движка изменилась в {run['run_key']}: "
+                     f"{start_version} -> {self._engine_code_version}; пару нужно повторить")
 
     def _start_with_wait(self, parameters: dict[str, Any], run_id: str) -> dict[str, Any]:
         """POST the run; if a foreign match grabbed the center first, wait and retry."""

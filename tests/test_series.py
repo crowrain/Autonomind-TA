@@ -55,7 +55,7 @@ class FakeClient:
         if not self.llm_available:
             raise OSError("LLM server unreachable")
         return {"base_url": "http://10.0.0.1:9292/v1", "model": "test", "timeout": 60,
-                "interval_ticks": 1800, "valid_ticks": 3600, "version": 1}
+                "interval_ticks": 1800, "valid_ticks": 3600, "version": 22}
 
     def probe_llm(self):
         return self.llm_profile() and {"plan": {}, "metrics": {"latency_ms": 42}}
@@ -403,6 +403,54 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(run["status"], "complete")
             self.assertEqual(len(run["attempts"]), 2)
             self.assertNotEqual(run["attempts"][0]["run_id"], run["attempts"][1]["run_id"])
+
+
+class FreezeCheckTests(unittest.TestCase):
+    def test_profile_mismatch_is_flagged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["llm"])
+            runner._load()
+            runner.manifest["availability"]["llm"] = {
+                "available": True,
+                "profile": {"version": 22, "model": "test"},
+            }
+            original_start = client.start
+
+            def start_and_write(parameters):
+                response = original_start(parameters)
+                # The journal records a different profile version (drift).
+                path = client.write_journal(parameters["request_id"], outcome="won")
+                data = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+                data["data"]["llm"] = {"base_url": "http://192.168.1.10:8080/v1",
+                                       "model": "test", "timeout": 60,
+                                       "interval_ticks": 1800, "valid_ticks": 3600,
+                                       "version": 23}
+                lines = path.read_text(encoding="utf-8").splitlines()
+                lines[0] = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return response
+
+            client.start = start_and_write
+            runner.run()
+            run = runner.manifest["runs"][0]
+            self.assertEqual(run["status"], "complete")
+            self.assertEqual(run["attempts"][0].get("profile_mismatch", {}).get("expected_version"), 22)
+
+    def test_engine_drift_is_flagged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"])
+            runner._load()
+            runner.manifest["engine_code_version_at_start"] = "oldversion"
+            runner._engine_code_version = "newversion"
+            run = runner.manifest["runs"][0]
+            attempt = {}
+            runner._check_frozen(run, attempt, {"metadata": {"llm_profile": None}})
+            self.assertEqual(attempt.get("engine_drift", {}).get("series_start"), "oldversion")
+            self.assertEqual(attempt.get("engine_drift", {}).get("attempt"), "newversion")
 
 
 class SummaryTests(unittest.TestCase):
