@@ -208,8 +208,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # and ground defence in offensive survival.
         # Revision 14 tolerates only the observed short-step OA clock counter
         # discrepancy; older revisions retain the strict validator.
+        # Revision 15 adds bounded damage/loss site hazards, reactive-metal
+        # builder-capacity gating, and conservative damage-only base defence.
         # Each older revision keeps its own behaviour so replay stays exact.
-        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 14
+        siting_revision = recorded.get("siting_revision", 1) if recorded is not None else 15
         # Journals recorded before speech diagnostics have no speech records;
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None

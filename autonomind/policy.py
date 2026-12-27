@@ -134,6 +134,13 @@ _REACTIVE_DEFENSE_CAP = 2
 # configuration key or replay fingerprint field is needed.
 _SITE_BLOCK_TTL_FALLBACK = 9600
 
+# Revision 15 uses damage as evidence of danger, not as evidence of an
+# attacker's identity or position. The alert is deliberately short; site
+# hazards use the existing build_stall_ticks/contested_radius settings and
+# expire, so a single hit cannot disable construction for the rest of a match.
+_DAMAGE_ALERT_TICKS = 1200
+_SITE_HAZARD_LIMIT = 64
+
 
 class BaselineError(ValueError):
     """The loaded game cannot support the fixed baseline."""
@@ -292,6 +299,9 @@ class BaselinePolicy:
         # Revision 13 adds one-shot reclaim work, bounded site memory and
         # no-site waiting, observed-frame loss attribution, observed-threat
         # siting for every building, and catalog-driven air/AA defence.
+        # Revision 15 adds bounded damage/loss site hazards, builder-capacity
+        # gating for reactive metal, and a conservative damage-only defence
+        # response that never invents an attacker or target.
         self.siting_revision = siting_revision
         self.allow_risky_actions = True
         supplied = config or {}
@@ -401,6 +411,15 @@ class BaselinePolicy:
         # feature if the first order was explicitly refused or deferred.
         self._blocked_point_expiry: dict[Point, int] = {}
         self._reclaim_attempted: set[tuple[int, Point]] = set()
+        # Revision 15: health/type history detects damage without confusing
+        # OA's reused unit IDs with a newly damaged unit. Completed structures
+        # are tracked separately because a destroyed completed building is no
+        # longer an active BuildTask and would otherwise be forgotten.
+        self._prev_health_types: dict[int, str] = {}
+        self._last_damage_tick: int | None = None
+        self._commander_damage_tick: int | None = None
+        self._completed_structures: dict[tuple[int, str], Point] = {}
+        self._site_hazards: dict[Point, int] = {}
 
     def _ensure_roles(self, own: list[dict[str, Any]]) -> None:
         if self.commander_type is not None:
@@ -519,6 +538,132 @@ class BaselinePolicy:
             if expiry <= tick:
                 self.blocked_points.discard(point)
                 del self._blocked_point_expiry[point]
+
+    def _expire_site_hazards(self, tick: int) -> None:
+        if self.siting_revision < 15:
+            return
+        for point, expiry in list(self._site_hazards.items()):
+            if expiry <= tick:
+                del self._site_hazards[point]
+
+    def _near_site_hazard(self, point: Point, tick: int | None = None) -> bool:
+        """Whether recent own damage/loss makes this plot unwise to use.
+
+        This is a conservative construction heuristic, not a claim about an
+        invisible enemy. It is bounded and uses the existing contested radius
+        rather than adding a user-facing configuration key.
+        """
+        if self.siting_revision < 15:
+            return False
+        if tick is None:
+            tick = self.last_tick
+        radius = self.config["contested_radius"] ** 2
+        return any(self._distance(point, hazard) <= radius
+                   for hazard, expiry in self._site_hazards.items() if expiry > tick)
+
+    def _mark_site_hazard(self, point: Point, tick: int) -> None:
+        """Add a bounded, insertion-ordered hazard memory."""
+        self._site_hazards[point] = tick + self.config["build_stall_ticks"]
+        while len(self._site_hazards) > _SITE_HAZARD_LIMIT:
+            del self._site_hazards[next(iter(self._site_hazards))]
+
+    def _damage_alert_active(self, tick: int) -> bool:
+        return (self.siting_revision >= 15 and self._last_damage_tick is not None
+                and tick - self._last_damage_tick <= _DAMAGE_ALERT_TICKS)
+
+    def _damage_only_active(self, tick: int, own: list[dict[str, Any]],
+                            enemies: list[dict[str, Any]]) -> bool:
+        """Damage is present but no visible potential threat is near.
+
+        In this state the controller may guard/recall and build a bounded tower,
+        but must not turn a radar contact or unknown damage source into a
+        fabricated unit target.
+        """
+        return (self._damage_alert_active(tick)
+                and not self._visible_defense_threats(own, enemies))
+
+    def _is_base_asset(self, unit: dict[str, Any], own: list[dict[str, Any]]) -> bool:
+        """Limit damage alerts to the commander and known completed structures.
+
+        Mobile units and newly appearing frames are excluded: OA can reuse an
+        ID, and a health decrease alone cannot establish a new unit's history.
+        """
+        unit_type = str(unit.get("type", "")).upper()
+        if unit_type == self.commander_type:
+            return True
+        if (unit.get("build") != 100 or self.types.get(unit_type, {}).get("speed", 0) != 0
+                or (unit.get("id"), unit_type) not in self._completed_structures):
+            return False
+        position = self._position(unit)
+        if (self.base is not None
+                and self._distance(position, self.base) <= self.config["base_defense_radius"] ** 2):
+            return True
+        commanders = self._completed(own, self.commander_type) if self.commander_type else []
+        return any(self._distance(position, self._position(commander))
+                   <= self.config["commander_danger_radius"] ** 2 for commander in commanders)
+
+    def _note_damage(self, tick: int, own: list[dict[str, Any]], notes: list[str]) -> None:
+        """Record own health decreases without inferring the attacker.
+
+        OA can reuse an ID after destruction. Type changes and units that were
+        not previously observed as completed structures reset the comparison
+        instead of producing a false damage alert.
+        """
+        if self.siting_revision < 15:
+            return
+        was_active = self._damage_alert_active(tick)
+        current_types: dict[int, str] = {}
+        damaged = False
+        for unit in own:
+            unit_id, unit_type = unit.get("id"), str(unit.get("type", "")).upper()
+            if type(unit_id) is not int or not unit_type:
+                continue
+            current_types[unit_id] = unit_type
+            health, previous = unit.get("health"), self._prev_health.get(unit_id)
+            if (self._prev_health_types.get(unit_id) == unit_type
+                    and type(health) in (int, float) and type(previous) in (int, float)
+                    and health < previous and self._is_base_asset(unit, own)):
+                self._last_damage_tick = tick
+                if unit_type == self.commander_type:
+                    self._commander_damage_tick = tick
+                self._mark_site_hazard(self._position(unit), tick)
+                damaged = True
+        self._prev_health_types = current_types
+        if damaged and not was_active:
+            notes.append("damage alert: own base assets took damage; attacker not inferred")
+
+    def _track_structure_losses(self, tick: int, own: list[dict[str, Any]]) -> None:
+        """Remember completed own structures that disappear between observations.
+
+        Own units are present in player-view even without LOS. The empty
+        terminal snapshot is skipped just as in revision 8; otherwise a normal
+        loss creates a short-lived hazard and prevents an immediate rebuild on
+        the same plot. Incomplete frames remain the responsibility of the
+        existing BuildTask/structure_lost reconciliation.
+        """
+        if self.siting_revision < 15 or not own:
+            return
+        current: dict[tuple[int, str], Point] = {}
+        for unit in own:
+            unit_id = unit.get("id")
+            unit_type = str(unit.get("type", "")).upper()
+            if (type(unit_id) is not int or not unit_type or unit.get("build") != 100
+                    or self.types.get(unit_type, {}).get("speed", 0) != 0):
+                continue
+            current[(unit_id, unit_type)] = self._position(unit)
+        for (unit_id, unit_type), point in self._completed_structures.items():
+            if (unit_id, unit_type) not in current:
+                self._mark_site_hazard(point, tick)
+                self._block_site(point, tick, self.config["build_stall_ticks"])
+        self._completed_structures = current
+
+    def _reactive_builder_available(self, own: list[dict[str, Any]]) -> bool:
+        """Revision 15: do not add reactive work beyond completed builder capacity."""
+        if self.siting_revision < 15:
+            return True
+        builders = [unit for unit in own if unit.get("build") == 100
+                    and str(unit.get("type", "")).upper() in (self.commander_type, self.builder_type)]
+        return bool(builders) and self._build_slot_users(own) < len(builders)
 
     def _site_wait_active(self, task: BuildTask, tick: int, notes: list[str]) -> bool:
         """Keep a revision-13 pending task bounded while no builder/site exists."""
@@ -968,6 +1113,9 @@ class BaselinePolicy:
             return False
         if self.siting_revision >= 3 and not self._site_slope_ok(point):
             return False
+        if (self.siting_revision >= 15 and unit_type not in ("ARMLLT", "CORLLT")
+                and self._near_site_hazard(point)):
+            return False
         if avoid_water and self._near_water(point, self.config["factory_water_margin"]):
             return False
         if point in self.blocked_points:
@@ -1201,6 +1349,8 @@ class BaselinePolicy:
                 if max_distance_sq is not None and distance > max_distance_sq:
                     continue
                 if point in self.blocked_points:
+                    continue
+                if self._near_site_hazard(point):
                     continue
                 if any(self._distance(point, other) <= 160 ** 2 for other in reserved):
                     continue
@@ -1437,6 +1587,8 @@ class BaselinePolicy:
         for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
             if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
                 continue
+            if self._near_site_hazard(point):
+                continue
             # Revision 4: a remembered enemy structure holds the site even
             # while the structure is not visible -- builders march for
             # thousands of ticks and visibility flickers, and an enemy unit
@@ -1603,10 +1755,13 @@ class BaselinePolicy:
 
     def _reactive_defense(self, tick: int, own: list[dict[str, Any]],
                           enemies: list[dict[str, Any]]) -> None:
-        """Queue a bounded tower response to a currently visible threat."""
+        """Queue a bounded tower response to a visible threat or damage alert."""
         if not self._reactive_defense_enabled() or "defense" not in self.role_types:
             return
-        if not self._visible_defense_threats(own, enemies, ground_only=self.siting_revision >= 13):
+        ground_threats = self._visible_defense_threats(
+            own, enemies, ground_only=self.siting_revision >= 13)
+        damage_only = self._damage_only_active(tick, own, enemies)
+        if not ground_threats and not damage_only:
             return
         tower = self.role_types["defense"]
         active = sum(task.status in ("pending", "assigned") and task.role == "defense"
@@ -1696,6 +1851,8 @@ class BaselinePolicy:
             return
         factory_type = self.role_types.get("factory")
         if not factory_type or not self._completed(own, factory_type):
+            return
+        if not self._reactive_builder_available(own):
             return
         economy = observation.get("economy")
         if not isinstance(economy, dict):
@@ -2302,9 +2459,58 @@ class BaselinePolicy:
             used.add(commander["id"])
         return actions, used
 
+    def _damage_defense(self, own: list[dict[str, Any]],
+                        queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
+        """Conservative response when damage is known but the attacker is not.
+
+        Only idle combat units are told to guard the commander; active attacks,
+        movement, construction and repair queues are not overwritten. The
+        commander returns home only when idle and not assigned to a build task.
+        No target ID, radar contact, or off-screen position is fabricated.
+        """
+        actions: list[Action] = []
+        used: set[int] = set()
+        commanders = self._completed(own, self.commander_type)
+        commander = commanders[0] if commanders else None
+        if commander is None or self.base is None:
+            return actions, used
+        combat = [unit for unit in own if unit.get("build") == 100
+                  and str(unit.get("type", "")).upper() in self.combat_types]
+        idle = []
+        for unit in combat:
+            orders = self._queue(queues, unit["id"])
+            if any(str(order.get("kind", "")).lower() not in ("standby", "idle")
+                   for order in orders):
+                continue
+            if not self._has_target(orders, commander["id"], ("guard",)):
+                idle.append(unit)
+        ids = [unit["id"] for unit in idle]
+        for start in range(0, len(ids), 64):
+            batch = ids[start:start + 64]
+            if batch:
+                actions.append(Action({"units": batch, "kind": "guard", "target": commander["id"],
+                                       "append": False},
+                                      "damage alert: guard commander/base; attacker unknown"))
+                used.update(batch)
+        commander_busy = any(task.status == "assigned" and task.builder_id == commander["id"]
+                             for task in self.tasks.values())
+        if (self._commander_damage_tick is not None
+                and self.last_tick - self._commander_damage_tick <= _DAMAGE_ALERT_TICKS
+                and not commander_busy and not self._queue(queues, commander["id"])
+                and self._distance(self._position(commander), self.base) > 64 ** 2):
+            actions.append(Action({"units": [commander["id"]], "kind": "move", "point": list(self.base),
+                                   "append": False},
+                                  "damage alert: commander returns to base; attacker unknown"))
+            used.add(commander["id"])
+        return actions, used
+
     def _defense(self, own: list[dict[str, Any]], enemies: list[dict[str, Any]],
                  queues: dict[int, dict[str, Any]]) -> tuple[list[Action], set[int]]:
-        if not enemies or self.base is None or self.commander_type is None:
+        if self.base is None or self.commander_type is None:
+            return [], set()
+        if self._damage_only_active(self.last_tick, own, enemies):
+            return self._damage_defense(own, queues)
+        if not enemies:
             return [], set()
         commanders = self._completed(own, self.commander_type)
         commander = commanders[0] if commanders else None
@@ -2483,6 +2689,7 @@ class BaselinePolicy:
             raise BaselineError("Invalid player observation")
         self.last_tick = tick
         self._expire_blocked_sites(tick)
+        self._expire_site_hazards(tick)
         units = observation.get("units")
         if not isinstance(units, list):
             raise BaselineError("Observation has no units")
@@ -2497,6 +2704,8 @@ class BaselinePolicy:
         if self.siting_revision >= 4:
             self._remember_enemy_holds(tick, enemies)
         notes: list[str] = []
+        self._note_damage(tick, own, notes)
+        self._track_structure_losses(tick, own)
         self._reconcile(tick, own, notes)
         self._ensure_tasks(tick, own)
         self._reactive_economy(tick, own, observation, enemies)
@@ -2532,6 +2741,23 @@ class BaselinePolicy:
         for task in sorted(self.tasks.values(), key=lambda item: (
                 0 if defense_first and item.role == "defense" else 1,
                 item.created_tick, item.task_id)):
+            if (self.siting_revision >= 15 and task.status == "assigned"
+                    and task.builder_id is not None and task.point is not None
+                    and self._near_site_hazard(task.point, tick)):
+                matching = [unit for unit in own
+                            if str(unit.get("type", "")).upper() == task.unit_type
+                            and self._distance(self._position(unit), task.point) <= 96 ** 2]
+                if not matching:
+                    blocked_builder = task.builder_id
+                    task.point, task.builder_id = None, None
+                    task.structure_id = None
+                    task.no_site_since = None
+                    task.status = "pending"
+                    task.last_error = "site_contested"
+                    task.updated_tick = tick
+                    assigned_builders.discard(blocked_builder)
+                    notes.append(f"{task.task_id}: site hazard; retry another site")
+                    continue
             if (task.status == "assigned" and task.builder_id is not None
                     and self.siting_revision >= 4 and task.point is not None
                     and self._enemy_holds_site(task.point, enemies)):
@@ -2686,7 +2912,8 @@ class BaselinePolicy:
         actions.extend(self._shipyard_orders(own, queues))
         actions.extend(self._naval_orders(own, enemies, queues, used))
         radar = observation.get("radar_contacts") or []
-        if self.allow_risky_actions:
+        damage_only = self._damage_only_active(tick, own, enemies)
+        if self.allow_risky_actions and not damage_only:
             army_enemies = enemies
             if self.siting_revision >= 13 and self._reactive_defense_enabled():
                 army_enemies = [unit for unit in enemies if self._enemy_is_potential_threat(unit)]

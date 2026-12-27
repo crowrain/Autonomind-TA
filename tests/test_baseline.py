@@ -2926,6 +2926,133 @@ class StrategyRevisionTwelveTests(unittest.TestCase):
         self.assertEqual(decisions[0], decisions[1])
 
 
+class StrategyRevisionFifteenTests(unittest.TestCase):
+    """Damage-aware construction and conservative base defence (revision 15)."""
+
+    def policy(self, revision=15):
+        types = catalog()["types"]
+        for record in types:
+            if record["type"] == "ARMCOM":
+                record["builds"].append("ARMLLT")
+        types.extend([
+            {"type": "ARMLLT", "builds": [], "weapons": ["LASER"], "speed": 0},
+            {"type": "CORMEX", "builds": [], "weapons": [], "speed": 0},
+            {"type": "CORTHUD", "builds": [], "weapons": ["ROCKET"], "speed": 1},
+        ])
+        return SurvivalPolicy({"types": types}, map_info(), "offense", siting_revision=revision)
+
+    def test_completed_structure_loss_creates_bounded_hazard(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        extractor = unit(7, "ARMMEX", (416, 416))
+        policy.decide(observation([commander, extractor], 0), {})
+        self.assertIn((7, "ARMMEX"), policy._completed_structures)
+        policy.decide(observation([commander], 120), {})
+        self.assertIn((416, 416), policy._site_hazards)
+        self.assertIn((416, 416), policy.blocked_points)
+        self.assertTrue(policy._near_site_hazard((416, 416), 120))
+        expiry = 120 + policy.config["build_stall_ticks"]
+        policy.decide(observation([commander], expiry), {})
+        self.assertFalse(policy._near_site_hazard((416, 416), expiry))
+
+    def test_site_hazard_retries_without_missing_order_and_preserves_tower_siting(self):
+        for revision in (14, 15):
+            with self.subTest(revision=revision):
+                policy = self.policy(revision)
+                commander = unit(1, "ARMCOM", (100, 100))
+                policy._ensure_roles([commander])
+                site = policy.metal[0]
+                task = BuildTask("build-001", "metal", "ARMMEX", 0, point=site,
+                                 builder_id=1, status="assigned", attempts=1, updated_tick=1000,
+                                 order_tick=1000)
+                policy.tasks = {"build-001": task}
+                policy._site_hazards[site] = 2000
+                decision = policy.decide(observation([commander], 1000), {})
+                if revision == 15:
+                    self.assertEqual(task.status, "pending")
+                    self.assertEqual(task.last_error, "site_contested")
+                    self.assertNotEqual(task.last_error, "missing_build_order")
+                    self.assertTrue(any("site hazard" in note for note in decision.notes))
+                    self.assertFalse(policy._point_ok(site, commander, [commander], [],
+                                                      unit_type="ARMMEX"))
+                    self.assertTrue(policy._point_ok(site, commander, [commander], [],
+                                                     unit_type="ARMLLT"))
+                else:
+                    # The old revision does not consume the new hazard memory.
+                    self.assertEqual(task.last_error, "missing_build_order")
+
+    def test_reactive_metal_respects_completed_builder_capacity(self):
+        data = dict(map_info())
+        data["metal"] = [{"x": 6, "z": 6, "amount": 400},
+                         {"x": 6, "z": 12, "amount": 400},
+                         {"x": 12, "z": 6, "amount": 400},
+                         {"x": 20, "z": 20, "amount": 400}]
+        for revision in (14, 15):
+            with self.subTest(revision=revision):
+                policy = SurvivalPolicy({"types": catalog()["types"]}, data, "offense",
+                                        siting_revision=revision)
+                commander = unit(1, "ARMCOM", (100, 100))
+                lab = unit(2, "ARMLAB", (300, 300))
+                own = [commander, lab]
+                policy._ensure_roles(own)
+                policy.tasks = {"yard": BuildTask(
+                    "yard", "shipyard", "ARMSY", 0, point=(100, 260), builder_id=1,
+                    status="assigned", attempts=1, updated_tick=0)}
+                obs = observation(own, 1000)
+                obs["economy"] = {
+                    "metal": {"amount": 100, "storage": 1000, "income": 5, "expense": 5},
+                    "energy": {"amount": 1000, "storage": 1000, "income": 100, "expense": 50}}
+                policy._reactive_metal(1000, own, obs, [])
+                metals = [task for task in policy.tasks.values() if task.role == "metal"]
+                self.assertEqual(len(metals), 1 if revision == 14 else 0)
+                # A second completed builder makes the same reactive work legal.
+                if revision == 15:
+                    own.append(unit(3, "ARMCK", (120, 100)))
+                    policy._reactive_metal(1000, own, obs, [])
+                    self.assertEqual(len([task for task in policy.tasks.values()
+                                          if task.role == "metal"]), 1)
+
+    def test_damage_only_defence_guards_without_inventing_target(self):
+        decisions = {}
+        for revision in (14, 15):
+            policy = self.policy(revision)
+            commander = unit(1, "ARMCOM", (500, 500))
+            commander["health"] = 3000
+            lab = unit(2, "ARMLAB", (600, 500))
+            army = unit(3, "ARMPW", (520, 500))
+            army["health"] = 250
+            own = [commander, lab, army]
+            policy.decide(observation(own, 0), {})
+            commander["health"] = 2900
+            decision = policy.decide(observation(own, 120), {})
+            decisions[revision] = decision
+        damage_actions = [action for action in decisions[15].actions
+                          if action.reason.startswith("damage alert:")]
+        self.assertTrue(any(action.arguments.get("kind") == "guard"
+                            and action.arguments.get("units") == [3] for action in damage_actions))
+        self.assertFalse(any(action.arguments.get("kind") == "attack" for action in damage_actions))
+        self.assertTrue(any(task["role"] == "defense" for task in decisions[15].tasks))
+        self.assertTrue(any("attacker not inferred" in note for note in decisions[15].notes))
+        self.assertFalse(any(action.reason.startswith("damage alert:")
+                             for action in decisions[14].actions))
+        self.assertFalse(any(task["role"] == "defense" for task in decisions[14].tasks))
+
+    def test_reused_unit_id_does_not_create_false_damage_alert(self):
+        policy = self.policy()
+        commander = unit(1, "ARMCOM", (100, 100))
+        policy._ensure_roles([commander])
+        policy._prev_health = {7: 170}
+        policy._prev_health_types = {7: "ARMMEX"}
+        # Same numeric ID and type, but no previously observed completed
+        # structure: this is a new unit, not evidence of damage.
+        replacement = unit(7, "ARMMEX", (416, 416))
+        replacement["health"] = 10
+        notes = []
+        policy._note_damage(120, [commander, replacement], notes)
+        self.assertIsNone(policy._last_damage_tick)
+        self.assertEqual(notes, [])
+
+
 class StrategyRevisionThirteenTests(unittest.TestCase):
     """Regression tests for construction lifecycle and typed base defence."""
 
