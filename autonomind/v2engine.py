@@ -1,0 +1,652 @@
+"""Migration stage 6: the v2 engine — planner lifecycle, safe execution, observability.
+
+The engine wires the v2 layers into one loop without changing v1 behaviour:
+
+    world model (stage 2)  ->  context (stage 3)  ->  planner (fixed | LLM)
+    ->  plan validator (stage 5)  ->  arbiter (stage 5)  ->  executor adapter
+
+Safety properties (docs/migration-v2.md, stage 6; docs/architecture.md):
+
+- One in-flight LLM request at a time; the match step never waits for the
+  network, so a slow server cannot delay the commander rescue (the emergency
+  guard is computed locally from the world snapshot every step).
+- A response is rejected when it is expired, stale (a critical change —
+  commander damage or factory loss — happened after the request), from a
+  changed model profile, or violates the closed schema; the engine keeps the
+  compatible plan until its validity ends and then falls back to the fixed
+  plan of the scenario.
+- After game_over no new plans or orders are applied.
+- Every decision is journalled (request, applied plan, rejection with a
+  stable reason, fallback, emergency, preemption) and the applied-plan
+  sequence is reproducible offline from the journal without the model
+  (``replay_v2_decisions``).
+
+The executor adapter maps a validated plan onto the v1 executor knobs
+(``plan_to_v1_config``) and injects plan-directed construction tasks into the
+existing task system; the v1 rules themselves are untouched (stage-4 adapter
+boundary, reversible: engine=v1 remains the default).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
+
+from .llm import LLMError, request as llm_request, validate_profile
+from .policy import BuildTask
+from .v2context import AVAILABLE_ZONES, build_context, serialize_context
+from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, PlanError,
+                     arbitrate_construction, fixed_plan, plan_to_v1_config,
+                     validate_plan)
+from .worldmodel import WorldModel
+
+V2_JOURNAL_FORMAT = 5
+
+#: Critical changes that invalidate an in-flight (stale) response.
+STALE_TRIGGERS = frozenset({"commander_damaged", "factory_destroyed"})
+#: Replan triggers the engine always honours, whatever the plan lists.
+MANDATORY_TRIGGERS = frozenset({"commander_damaged", "factory_destroyed"})
+
+V2_INSTRUCTION = (
+    "You are an RTS strategic planner for Total Annihilation (ARM side). "
+    "Use only this player-visible JSON. Return ONLY a JSON object with exactly these fields: "
+    "version (integer 2), phase (one of development, expand, defense, emergency_defense, offense, retreat), "
+    "objective (one of preserve_base, destroy_enemy_base, map_control, economic_superiority), "
+    "priorities (object with economy, defense, army, recon; integers 0..100 summing to exactly 100), "
+    "commander (object: mode protected|mobile, allow_expansion true|false), "
+    "construction (list of at most 8 entries {type, zone, count 1..8}; type from the catalogue, "
+    "zone from the listed zones; count is the TARGET total including what is already built or started), "
+    "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
+    "army (object: stance defensive|aggressive, reserve_percent integer 0..95, allow_counterattack true|false), "
+    "replan_on (list of up to 6 of commander_damaged, factory_destroyed, enemy_withdrawal, plan_expired, "
+    "base_damaged, army_wiped, economy_crisis). "
+    "Respect the scenario objective and the supplied Core Prime mechanics, which are reference facts, "
+    "not observations. Never invent hidden enemies or unit types; radar contacts have no type. "
+    "Do not output coordinates, unit ids, target ids, orders, MCP commands or code. "
+    "A plan that is impossible or contradictory is rejected whole. /no_think"
+)
+
+
+class V2EngineError(ValueError):
+    pass
+
+
+def _default_request(profile: dict[str, Any], context: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Real LLM request for the v2 plan (same bounded client as v1)."""
+    import time
+    body = {"model": profile["model"],
+            "messages": [{"role": "system", "content": V2_INSTRUCTION},
+                         {"role": "user", "content": serialize_context(context)}],
+            "temperature": 0, "max_tokens": 1024,
+            "response_format": {"type": "json_object"}}
+    start = time.monotonic()
+    result = llm_request(profile, "/chat/completions", body)
+    try:
+        content = result["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or len(content) > 8192:
+            raise LLMError("Invalid v2 plan content")
+        parsed = json.loads(content)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
+        raise LLMError("LLM did not return a JSON v2 plan") from error
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    metrics = {"latency_ms": round((time.monotonic() - start) * 1000),
+               "prompt_tokens": usage.get("prompt_tokens"),
+               "completion_tokens": usage.get("completion_tokens")}
+    return parsed, metrics
+
+
+class V2Engine:
+    """Per-match v2 orchestration; the v1 executor keeps its rules."""
+
+    def __init__(self, *, run_id: str, style: str, profile: dict[str, Any] | None = None,
+                 planner: str = "fixed", catalog: dict[str, Any] | None = None,
+                 zones: tuple[str, ...] | None = None, executor: Any = None,
+                 request_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[Any, dict[str, Any]]] | None = None,
+                 logger: Callable[[str], None] | None = None):
+        if style not in ("defense", "offense"):
+            raise V2EngineError("Unknown survival style")
+        if planner not in ("fixed", "llm"):
+            raise V2EngineError("Planner must be fixed or llm")
+        if planner == "llm" and profile is None:
+            raise V2EngineError("The llm planner requires a profile")
+        self.run_id = run_id
+        self.style = style
+        self.profile = validate_profile(profile) if profile else None
+        self.planner = planner
+        self.catalog = catalog
+        self.zones = tuple(zones) if zones else AVAILABLE_ZONES
+        self.executor = executor
+        self.request_fn = request_fn or _default_request
+        self.logger = logger or (lambda message: None)
+        self.world = WorldModel(run_id)
+        self.arbiter = Arbiter()
+        self._plan_counter = 0
+        self._active_plan: dict[str, Any] | None = None
+        self._active_plan_id: str | None = None
+        self._plan_source: str = "fixed"
+        self._valid_until_tick = -1
+        self._last_snapshot: dict[str, Any] | None = None
+        self._critical_tick = -1
+        self._game_over = False
+        self._in_flight: Any = None
+        self._in_flight_meta: dict[str, Any] | None = None
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-plan")
+        self._plan_history: list[dict[str, Any]] = []
+        # Injection bookkeeping: plan_id -> {task_id: entry_key}.
+        self._injected: dict[str, dict[str, str]] = {}
+        self._production_claimed: dict[str, int] = {}
+        self._task_counter = 0
+        self._current_v1: dict[str, Any] | None = None
+        self.context_chars_last = 0
+        # Request throttling: at most one request per planning interval, even
+        # after rejections (v1 semantics: next_plan_tick = tick + interval).
+        self._next_request_tick = 0
+
+    # ------------------------------------------------------------------ public
+    def close(self) -> None:
+        self._pool.shutdown(wait=False)
+
+    def note_v1_state(self, config: dict[str, Any], allow_risky: bool) -> None:
+        """Record the live v1 output fields for the separate comparison."""
+        self._current_v1 = {"attack_group": config.get("attack_group"),
+                            "factory_queue": config.get("factory_queue"),
+                            "max_builders": config.get("max_builders"),
+                            "risk": allow_risky}
+
+    def step(self, observation: dict[str, Any],
+             events: list[dict[str, Any]] | None = None,
+             queues: dict[int, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+        """One engine step: world update, emergency, planning, arbitration, apply.
+
+        Returns the step result with journal records; never blocks on the LLM.
+        """
+        records: list[dict[str, Any]] = []
+        snapshot = self.world.update(observation, events, queues)
+        game_over = bool((snapshot.get("game") or {}).get("game_over"))
+        if game_over:
+            self._game_over = True
+        critical = self._detect_critical(snapshot)
+        if set(critical) & STALE_TRIGGERS:
+            self._critical_tick = snapshot["tick"]
+        emergency = self._emergency_guard(snapshot, critical)
+        if emergency is not None:
+            records.append({"kind": "v2_emergency",
+                            "data": {"tick": snapshot["tick"], **emergency}})
+            self.logger(f"v2: emergency {emergency['trigger']} @ tick {snapshot['tick']}")
+
+        plan, source, plan_id = self._plan_lifecycle(snapshot, critical, records)
+        arbitration = self._arbitrate(plan, plan_id, snapshot)
+
+        apply_result: dict[str, Any] = {"config": None, "risk": None, "tasks_created": [],
+                                        "tasks_cancelled": [], "production_targets": []}
+        if plan is not None and not self._game_over:
+            apply_result = self._apply(plan, plan_id, snapshot, arbitration, emergency)
+            records.extend(apply_result.pop("records", []))
+
+        self._last_snapshot = snapshot
+        step_record = {
+            "tick": snapshot["tick"], "seq": snapshot["seq"],
+            "plan_id": plan_id, "plan_source": source,
+            "phase": (plan or {}).get("phase"), "objective": (plan or {}).get("objective"),
+            "stance": ((plan or {}).get("army") or {}).get("stance"),
+            "emergency": emergency is not None,
+            "config": apply_result.get("config"), "risk": apply_result.get("risk"),
+            "tasks_created": apply_result.get("tasks_created"),
+            "tasks_cancelled": apply_result.get("tasks_cancelled"),
+            "arbitration": arbitration,
+            "snapshot": {"tick": snapshot["tick"], "active_tick": snapshot["active_tick"],
+                         "commander_health": (snapshot.get("commander") or {}).get("health"),
+                         "threats": len(snapshot.get("threats") or []),
+                         "enemies_visible": sum(1 for record in (snapshot.get("enemies") or {}).values()
+                                                if record.get("status") == "visible"),
+                         "metal": ((snapshot.get("economy") or {}).get("metal") or {}).get("amount"),
+                         "energy": ((snapshot.get("economy") or {}).get("energy") or {}).get("amount")},
+        }
+        records.insert(0, {"kind": "v2_step", "data": step_record})
+        return {"snapshot": snapshot, "plan": plan, "plan_source": source,
+                "plan_id": plan_id, "emergency": emergency, "apply": apply_result,
+                "arbitration": arbitration, "records": records}
+
+    # ------------------------------------------------------------------ critical
+    def _detect_critical(self, snapshot: dict[str, Any]) -> list[str]:
+        """Replan/critical triggers derived from the snapshot transition."""
+        critical: list[str] = []
+        previous = self._last_snapshot
+        commander = snapshot.get("commander") or {}
+        prev_commander = (previous or {}).get("commander") or {}
+        health = commander.get("health")
+        prev_health = prev_commander.get("health")
+        if type(health) in (int, float) and type(prev_health) in (int, float) and health < prev_health:
+            critical.append("commander_damaged")
+        if type(health) in (int, float) and health <= COMMANDER_CRITICAL_HEALTH:
+            critical.append("commander_damaged")
+        if previous is not None:
+            prev_complete = (previous.get("construction") or {}).get("complete") or {}
+            prev_factories = {name for name in prev_complete if name.endswith("LAB")}
+            now_complete = set((snapshot.get("construction") or {}).get("complete") or {})
+            if prev_factories and not (prev_factories & now_complete):
+                critical.append("factory_destroyed")
+            for record in (previous.get("enemies") or {}).values():
+                if record.get("status") != "visible":
+                    continue
+                current = (snapshot.get("enemies") or {}).get(str(record.get("id")))
+                if current is None or current.get("status") != "visible":
+                    critical.append("enemy_withdrawal")
+                    break
+        if self._valid_until_tick >= 0 and snapshot["tick"] >= self._valid_until_tick:
+            critical.append("plan_expired")
+        return sorted(set(critical))
+
+    def _emergency_guard(self, snapshot: dict[str, Any], critical: list[str]) -> dict[str, Any] | None:
+        """Local, always-available commander rescue; independent of the LLM."""
+        commander = snapshot.get("commander") or {}
+        health = commander.get("health")
+        if commander.get("status") not in (None, "active"):
+            return {"trigger": "commander_lost", "detail": {"status": commander.get("status")}}
+        if type(health) in (int, float) and health <= COMMANDER_CRITICAL_HEALTH:
+            return {"trigger": "commander_critical_health",
+                    "detail": {"health": health, "threshold": COMMANDER_CRITICAL_HEALTH}}
+        if "commander_damaged" in critical:
+            return {"trigger": "commander_damaged", "detail": {"health": health}}
+        return None
+
+    # ------------------------------------------------------------------ planning
+    def _plan_lifecycle(self, snapshot: dict[str, Any], critical: list[str],
+                        records: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str, str | None]:
+        tick = snapshot["tick"]
+        # 1. Collect a finished in-flight response (non-blocking).
+        if self._in_flight is not None and self._in_flight.done():
+            self._collect_response(snapshot, records)
+            self._in_flight = None
+            self._in_flight_meta = None
+        # 2. Replan need: no valid plan, expiry, or an honoured trigger.
+        needs_replan = (self._active_plan is None
+                        or self._valid_until_tick <= tick
+                        or bool(set(critical) & (MANDATORY_TRIGGERS
+                                                 | set((self._active_plan or {}).get("replan_on") or []))))
+        if (self.planner == "llm" and needs_replan and not self._game_over
+                and self._in_flight is None
+                and snapshot["tick"] >= self._next_request_tick):
+            self._start_request(snapshot, records)
+        # 3. Use the active plan while it is valid.
+        if self._active_plan is not None and self._valid_until_tick > tick:
+            return self._active_plan, self._plan_source, self._active_plan_id
+        # 4. Expire the old plan (recorded), then fall back to the fixed plan.
+        if self._active_plan is not None:
+            was_llm = self._plan_source == "llm"
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": self._active_plan_id,
+                                     "status": "expired" if was_llm else "renewed",
+                                     "reason": "plan_expired" if was_llm else "fixed_plan_renewed",
+                                     "valid_until": self._valid_until_tick}})
+            self._release_plan_claims()
+            self._cancel_injections_for(None)
+            self._active_plan = None
+            self._active_plan_id = None
+        valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
+        fallback = fixed_plan(self.style, snapshot, catalog=self.catalog, zones=self.zones,
+                              build_targets=self._build_targets())
+        source = "fallback_fixed" if self._plan_source == "llm" else "fixed"
+        self._register_plan(fallback, source, tick=tick,
+                            valid_until=tick + valid_ticks if self.profile else tick + 3600)
+        records.append({"kind": "v2_plan_decision",
+                        "data": {"tick": tick, "plan_id": self._active_plan_id,
+                                 "status": "fallback", "reason": source,
+                                 "plan": fallback, "valid_until": self._valid_until_tick}})
+        return fallback, source, self._active_plan_id
+
+    def _start_request(self, snapshot: dict[str, Any], records: list[dict[str, Any]]) -> None:
+        tick = snapshot["tick"]
+        self._next_request_tick = tick + (self.profile or {}).get("interval_ticks", 1800)
+        self._plan_counter += 1
+        plan_id = f"v2p-{self._plan_counter:04d}"
+        context = build_context(snapshot, style=self.style, plan_history=self._plan_history,
+                                zones=self.zones, catalog=self.catalog,
+                                current_v1=self._current_v1)
+        serialized = serialize_context(context)
+        self.context_chars_last = len(serialized)
+        context_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
+        records.append({"kind": "v2_context",
+                        "data": {"tick": tick, "plan_id": plan_id, "context": context,
+                                 "v1_projection": context.get("v1_projection"),
+                                 "context_hash": context_hash, "context_chars": len(serialized)}})
+        records.append({"kind": "v2_plan_request",
+                        "data": {"tick": tick, "plan_id": plan_id,
+                                 "profile_version": (self.profile or {}).get("version"),
+                                 "model": (self.profile or {}).get("model"),
+                                 "requested_at_tick": tick}})
+        profile = self.profile
+        assert profile is not None
+        self._in_flight_meta = {"plan_id": plan_id, "requested_at_tick": tick,
+                                "profile_version": profile.get("version"),
+                                "profile_model": profile.get("model")}
+        self._in_flight = self._pool.submit(self.request_fn, profile, context)
+        self.logger(f"v2: plan request {plan_id} @ tick {tick}")
+
+    def _collect_response(self, snapshot: dict[str, Any],
+                          records: list[dict[str, Any]]) -> None:
+        tick = snapshot["tick"]
+        meta = self._in_flight_meta or {}
+        plan_id = meta.get("plan_id")
+        try:
+            raw, metrics = self._in_flight.result()
+        except Exception as error:  # LLMError and transport failures: keep the match alive
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                     "reason": "llm_error", "error": f"{type(error).__name__}: {error}"[:300],
+                                     "metrics": None}})
+            self.logger(f"v2: plan {plan_id} rejected (llm_error): {error}")
+            return
+        # Profile change: the response no longer belongs to this match's profile.
+        current_version = (self.profile or {}).get("version")
+        if (meta.get("profile_version") != current_version
+                or meta.get("profile_model") != (self.profile or {}).get("model")):
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                     "reason": "profile_changed",
+                                     "expected": meta.get("profile_version"),
+                                     "actual": current_version, "metrics": metrics}})
+            self.logger(f"v2: plan {plan_id} rejected (profile_changed)")
+            return
+        # A critical change after the request invalidates the stale answer.
+        if meta.get("requested_at_tick", -1) < self._critical_tick:
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                     "reason": "stale_critical_change", "metrics": metrics}})
+            self.logger(f"v2: plan {plan_id} rejected (stale_critical_change)")
+            return
+        # Expired on arrival.
+        valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
+        if tick > meta.get("requested_at_tick", tick) + valid_ticks:
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                     "reason": "expired_on_arrival", "metrics": metrics}})
+            self.logger(f"v2: plan {plan_id} rejected (expired_on_arrival)")
+            return
+        try:
+            plan = validate_plan(raw, catalog=self.catalog, zones=self.zones,
+                                 builders_available=self.world.builders_available(),
+                                 ready_combat=self.world.ready_combat_units())
+        except PlanError as error:
+            records.append({"kind": "v2_plan_decision",
+                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                     "reason": error.reason, "error": str(error)[:300],
+                                     "metrics": metrics}})
+            self.logger(f"v2: plan {plan_id} rejected ({error.reason})")
+            return
+        self._register_plan(plan, "llm", plan_id=plan_id, tick=tick,
+                            valid_until=tick + valid_ticks)
+        records.append({"kind": "v2_plan_decision",
+                        "data": {"tick": tick, "plan_id": plan_id, "status": "accepted",
+                                 "plan": plan, "valid_until": self._valid_until_tick,
+                                 "metrics": metrics}})
+        self.logger(f"v2: plan {plan_id} accepted @ tick {tick}")
+
+    def _register_plan(self, plan: dict[str, Any], source: str, *, tick: int,
+                       valid_until: int, plan_id: str | None = None) -> None:
+        if plan_id is None:
+            self._plan_counter += 1
+            plan_id = f"v2p-{self._plan_counter:04d}"
+        previous_id = self._active_plan_id
+        if previous_id is not None and previous_id != plan_id:
+            # A replaced plan stops owning its reservations and its unstarted
+            # work; the preemption is observable (arbiter events, records).
+            self.arbiter.release(f"plan:{previous_id}")
+            self._cancel_injections_for(plan_id)
+        self._active_plan = plan
+        self._active_plan_id = plan_id
+        self._plan_source = source
+        self._valid_until_tick = valid_until
+        self._plan_history.insert(0, {"plan_id": plan_id, "tick": tick,
+                                      "phase": plan["phase"], "objective": plan["objective"],
+                                      "priorities": plan["priorities"], "source": source,
+                                      "valid_until": valid_until})
+        del self._plan_history[3:]
+
+    def _build_targets(self) -> dict[str, str] | None:
+        """Resolve v1 construction roles to concrete types via the executor."""
+        role_types = getattr(self.executor, "role_types", None)
+        if not isinstance(role_types, dict):
+            return None
+        return {role: str(typ) for role, typ in role_types.items() if isinstance(typ, str)}
+
+    # ------------------------------------------------------------------ arbitration
+    def _arbitrate(self, plan: dict[str, Any] | None, plan_id: str | None,
+                   snapshot: dict[str, Any]) -> dict[str, Any]:
+        del snapshot
+        if plan is None or plan_id is None:
+            return {"claims": {}, "preemptions": 0, "deferred": [], "accepted": []}
+        accepted, deferred = arbitrate_construction(
+            plan, self.arbiter, plan_id,
+            builders_available=self.world.builders_available() or None)
+        return {"claims": self.arbiter.summary()["claims"],
+                "preemptions": len(self.arbiter.events),
+                "deferred": deferred,
+                "accepted": [f"{entry['type']}@{entry['zone']}" for entry in accepted]}
+
+    def _release_plan_claims(self) -> None:
+        if self._active_plan_id is not None:
+            self.arbiter.release(f"plan:{self._active_plan_id}")
+
+    # ------------------------------------------------------------------ execution
+    def _apply(self, plan: dict[str, Any], plan_id: str, snapshot: dict[str, Any],
+               arbitration: dict[str, Any], emergency: dict[str, Any] | None) -> dict[str, Any]:
+        records: list[dict[str, Any]] = []
+        config = plan_to_v1_config(plan)
+        risk = config["risk"]
+        if emergency is not None or plan["phase"] in ("emergency_defense", "retreat"):
+            risk = False  # emergency and retreat never permit risky actions
+        accepted_keys = set(arbitration.get("accepted") or [])
+        tasks_created: list[str] = []
+        production_targets: list[str] = []
+        tasks_cancelled = self._cancel_injections_for(plan_id)
+        if self.executor is not None:
+            self.executor.config.update({"attack_group": config["attack_group"],
+                                         "factory_queue": config["factory_queue"],
+                                         "max_builders": config["max_builders"]})
+            self.executor.allow_risky_actions = risk
+            tasks_created, production_targets = self._apply_construction(
+                plan, snapshot, accepted_keys, plan_id)
+        apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,
+                        "tasks_cancelled": tasks_cancelled,
+                        "production_targets": production_targets, "records": records}
+        if tasks_created or tasks_cancelled or production_targets:
+            records.append({"kind": "v2_construction",
+                            "data": {"tick": snapshot["tick"], "plan_id": plan_id,
+                                     "created": tasks_created, "cancelled": tasks_cancelled,
+                                     "production_targets": production_targets}})
+        return apply_result
+
+    def _live_injected_tasks(self) -> list[tuple[str, str]]:
+        """(task_id, unit_type) of injected tasks still pending or assigned."""
+        tasks = getattr(self.executor, "tasks", None)
+        if not isinstance(tasks, dict):
+            return []
+        result = []
+        for bucket in self._injected.values():
+            for task_id in bucket:
+                task = tasks.get(task_id)
+                if task is not None and task.status in ("pending", "assigned"):
+                    result.append((task_id, task.unit_type))
+        return result
+
+    def _apply_construction(self, plan: dict[str, Any], snapshot: dict[str, Any],
+                            accepted_keys: set[str], plan_id: str) -> tuple[list[str], list[str]]:
+        """Inject plan-directed construction tasks into the v1 task system.
+
+        Only entries the arbiter accepted are injected.  The plan's ``count``
+        is the TARGET total including what is already built or started, and
+        the accounting is per unit type: the v1 executor sites structures by
+        its own rules, so a target is realised near the base regardless of
+        the zone label (zone fidelity is a stage-4 executor concern).  Live
+        injected tasks count towards the target, so a repeated plan never
+        duplicates an order; a lost task (builder gone, order wiped) is
+        replaced up to the target.
+        """
+        created: list[str] = []
+        production: list[str] = []
+        role_by_type: dict[str, str] = {}
+        role_types = getattr(self.executor, "role_types", None)
+        if isinstance(role_types, dict):
+            for role, typ in role_types.items():
+                if isinstance(typ, str):
+                    role_by_type[typ.upper()] = role
+        # Per-type target and current stock (structures anywhere + live tasks).
+        type_target: dict[str, int] = {}
+        for entry in plan.get("construction") or []:
+            type_target[entry["type"]] = type_target.get(entry["type"], 0) + entry["count"]
+        live_by_type: dict[str, int] = {}
+        for _task_id, typ in self._live_injected_tasks():
+            live_by_type[typ] = live_by_type.get(typ, 0) + 1
+        structures_by_type: dict[str, int] = {}
+        for record in (snapshot.get("own") or {}).values():
+            if record.get("status") != "active":
+                continue
+            build = record.get("build")
+            if build == 100 or (type(build) in (int, float) and build > 0):
+                typ = str(record.get("type", ""))
+                structures_by_type[typ] = structures_by_type.get(typ, 0) + 1
+        deficit: dict[str, int] = {}
+        for typ, target in type_target.items():
+            have = structures_by_type.get(typ, 0) + live_by_type.get(typ, 0)
+            deficit[typ] = max(0, target - have)
+        for entry in plan.get("construction") or []:
+            key = f"{entry['type']}@{entry['zone']}"
+            if key not in accepted_keys:
+                continue
+            typ = entry["type"]
+            role = role_by_type.get(typ)
+            if role is None:
+                # Not a structure role: record the production intent once.
+                already = self._production_claimed.get(typ, 0)
+                target = type_target.get(typ, entry["count"])
+                if target > already:
+                    production.extend([typ] * (target - already))
+                    self._production_claimed[typ] = target
+                continue
+            to_create = min(deficit.get(typ, 0), entry["count"], 4)  # bounded per step
+            if to_create <= 0:
+                continue
+            bucket = self._injected.setdefault(plan_id, {})
+            for _ in range(to_create):
+                self._task_counter += 1
+                task_id = f"v2build-{self._task_counter:04d}"
+                self.executor.tasks[task_id] = BuildTask(
+                    task_id, role, typ, snapshot["tick"],
+                    updated_tick=snapshot["tick"])
+                bucket[task_id] = key
+                created.append(task_id)
+            deficit[typ] = deficit.get(typ, 0) - to_create
+        return created, production
+
+    def _cancel_injections_for(self, keep_plan_id: str | None) -> list[str]:
+        """Free pending work of replaced plans; keep the current plan's tasks.
+
+        Assigned tasks keep their builder (the OA order already exists and
+        completes naturally) and stay tracked as live work; pending tasks of
+        a replaced plan are freed.  The cancellation is recorded for
+        observability (a preemption, not a silent drop).
+        """
+        cancelled: list[str] = []
+        tasks = getattr(self.executor, "tasks", None)
+        for plan_id, bucket in list(self._injected.items()):
+            if plan_id == keep_plan_id:
+                continue
+            for task_id in list(bucket):
+                task = tasks.get(task_id) if isinstance(tasks, dict) else None
+                if task is None:
+                    del bucket[task_id]  # already gone from the executor
+                elif task.status == "pending":
+                    del tasks[task_id]
+                    del bucket[task_id]
+                    cancelled.append(task_id)
+                # assigned tasks stay in the bucket: they remain live work
+            if not bucket:
+                del self._injected[plan_id]
+        return cancelled
+
+    # ------------------------------------------------------------------ observability
+    def state(self) -> dict[str, Any]:
+        return {"run_id": self.run_id, "planner": self.planner,
+                "plan_id": self._active_plan_id, "plan_source": self._plan_source,
+                "valid_until": self._valid_until_tick,
+                "in_flight": self._in_flight is not None,
+                "arbitration": self.arbiter.summary()}
+
+
+def replay_v2_decisions(path: Any) -> dict[str, Any]:
+    """Offline check: reproduce the applied-plan sequence from a v2 journal.
+
+    Reads one JSONL journal and returns the sequence of requested/applied/
+    rejected plans, fallbacks and emergencies without calling the model
+    (architecture: «Офлайн-проверка LLM воспроизводит решения по записи»).
+    Each applied plan is re-validated against the closed schema (structure
+    only; catalogue feasibility needs the stand's game data).
+    """
+    from .report import read_trace
+    records = read_trace(path)
+    applied: list[dict[str, Any]] = []
+    requested: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
+    fallbacks: list[dict[str, Any]] = []
+    emergencies: list[dict[str, Any]] = []
+    game_over_tick: int | None = None
+    orders_after_game_over: list[int] = []
+    schema_violations: list[dict[str, Any]] = []
+    for record in records:
+        kind, data = record.get("kind"), record.get("data") or {}
+        if kind == "v2_plan_request":
+            requested.append({"tick": data.get("tick"), "plan_id": data.get("plan_id"),
+                              "profile_version": data.get("profile_version")})
+        elif kind == "v2_plan_decision":
+            status = data.get("status")
+            entry = {"tick": data.get("tick"), "plan_id": data.get("plan_id"),
+                     "reason": data.get("reason"), "valid_until": data.get("valid_until")}
+            if status == "accepted":
+                plan = data.get("plan")
+                try:
+                    validate_plan(plan)  # schema-level re-check, no catalogue
+                except PlanError as error:
+                    schema_violations.append({"tick": entry["tick"], "plan_id": entry["plan_id"],
+                                              "reason": error.reason})
+                applied.append({**entry, "phase": (plan or {}).get("phase"),
+                                "objective": (plan or {}).get("objective"), "source": "llm"})
+            elif status == "fallback":
+                plan = data.get("plan")
+                try:
+                    validate_plan(plan)
+                except PlanError as error:
+                    schema_violations.append({"tick": entry["tick"], "plan_id": entry["plan_id"],
+                                              "reason": error.reason})
+                fallbacks.append({**entry, "phase": (plan or {}).get("phase"),
+                                  "source": data.get("reason")})
+            elif status == "expired":
+                # Normal lifecycle end of a plan's validity, not a rejection.
+                expired.append(entry)
+            elif status == "rejected":
+                rejected.append(entry)
+        elif kind == "v2_emergency":
+            emergencies.append({"tick": data.get("tick"), "trigger": data.get("trigger")})
+        elif kind == "v2_step":
+            tick = data.get("tick")
+            if (type(tick) is int and game_over_tick is not None
+                    and tick >= game_over_tick and data.get("config") is not None):
+                orders_after_game_over.append(tick)
+        elif kind == "run_finished":
+            if data.get("game_over"):
+                game_over_tick = data.get("tick")
+    return {
+        "requested": requested,
+        "applied_plans": applied,
+        "fallbacks": fallbacks,
+        "rejected": rejected,
+        "expired": expired,
+        "emergencies": emergencies,
+        "schema_violations": schema_violations,
+        "orders_after_game_over": orders_after_game_over,
+        "consistent": not schema_violations and not orders_after_game_over,
+        "records_total": len(records),
+    }
