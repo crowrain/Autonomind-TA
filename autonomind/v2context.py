@@ -29,7 +29,12 @@ from .knowledge import KNOWLEDGE_CHECKED, KNOWLEDGE_VERSION, relevant_rules
 from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
                          structure_types)
 
-CONTEXT_SCHEMA_VERSION = 1
+#: Context shape version.  2 adds the executor-capability facts
+#: (``construction_options.buildable_types``, ``situation.economy_saturated``)
+#: after the 2026-12-28 control series showed the model requesting structures
+#: the execution bridge can never place.  Additive and backwards compatible:
+#: readers of older contexts keep working (the fields simply are not there).
+CONTEXT_SCHEMA_VERSION = 2
 
 #: Hard serialization budget for the context (characters). The v1 LLM plan
 #: request serialises its state compactly; 12k chars is a comparable bound
@@ -97,11 +102,25 @@ def situation(snapshot: dict[str, Any], catalog: dict[str, Any] | None = None) -
         if low_reserve or (net is not None and net < 0):
             strained = True
     construction = snapshot.get("construction") or {}
+    # Storage saturation anchor: when both reserves are near their cap, extra
+    # economy structures add almost nothing (income is wasted) — the control
+    # series asked for 7-8 extractors at storage_fraction 1.0 and burned whole
+    # plans on the builder budget.  Deterministic player-view fact, not a
+    # judgement call.
+    economy_saturated = True
+    for name in ("metal", "energy"):
+        item = economy.get(name) or {}
+        amount, storage = item.get("amount"), item.get("storage")
+        if not (type(amount) in (int, float) and type(storage) in (int, float)
+                and storage > 0 and amount / storage >= 0.9):
+            economy_saturated = False
+            break
     return {
         "under_attack": bool(threats) or snapshot.get("damage_without_visible_source", 0) > 0,
         "air_threat": air_threat,
         "commander_critical": commander_critical,
         "economy_strained": strained,
+        "economy_saturated": economy_saturated,
         "base_under_construction": bool(construction.get("in_progress")),
         "enemies_visible": len(visible_enemies),
         "radar_contacts": len(snapshot.get("radar") or []),
@@ -153,13 +172,14 @@ def _zones_section(snapshot: dict[str, Any], zones: tuple[str, ...]) -> dict[str
 
 
 def build_context(snapshot: dict[str, Any], *, style: str,
-                  plan_history: list[dict[str, Any]] | None = None,
-                  zones: tuple[str, ...] | list[str] | None = None,
-                  catalog: dict[str, Any] | None = None,
-                  knowledge_enabled: bool = True,
-                  max_chars: int = DEFAULT_MAX_CHARS,
-                  current_v1: dict[str, Any] | None = None,
-                  side: str | None = None) -> dict[str, Any]:
+                   plan_history: list[dict[str, Any]] | None = None,
+                   zones: tuple[str, ...] | list[str] | None = None,
+                   catalog: dict[str, Any] | None = None,
+                   knowledge_enabled: bool = True,
+                   max_chars: int = DEFAULT_MAX_CHARS,
+                   current_v1: dict[str, Any] | None = None,
+                   side: str | None = None,
+                   build_targets: dict[str, str] | None = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
@@ -168,6 +188,12 @@ def build_context(snapshot: dict[str, Any], *, style: str,
     ``side`` (e.g. "ARM") filters the construction catalogue offered to the
     planner: the validator rejects the other side's types, so the context
     must not offer them either.
+    ``build_targets`` maps the executor's construction roles to concrete
+    types (``SurvivalPolicy.role_types`` via ``V2Engine._build_targets``).
+    It tells the planner which structures the execution bridge can actually
+    place — without it the context offered 61 catalogue types while only the
+    six role types ever became tasks (control series 2026-12-28: 76% of the
+    requested construction units were silently unrealisable).
     """
     if not isinstance(snapshot, dict) or "tick" not in snapshot:
         raise ContextError("Snapshot is required")
@@ -253,7 +279,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                 continue
             army_by_type[typ] = army_by_type.get(typ, 0) + 1
             ready_combat += 1
-    construction_options = _construction_options(catalog, side, builders)
+    construction_options = _construction_options(catalog, side, builders,
+                                                 build_targets=build_targets)
     construction = snapshot.get("construction") or {}
     base_section = {
         "complete": construction.get("complete") or {},
@@ -324,7 +351,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
 
 
 def _construction_options(catalog: dict[str, Any] | None,
-                          side: str | None, builders: int) -> dict[str, Any]:
+                          side: str | None, builders: int,
+                          build_targets: dict[str, str] | None = None) -> dict[str, Any]:
     """Construction feasibility facts the validator enforces (stage-5/6).
 
     The model cannot comply with rules it cannot see: the closed schema limits
@@ -332,11 +360,23 @@ def _construction_options(catalog: dict[str, Any] | None,
     capacity (``CONSTRUCTION_LOAD_PER_BUILDER`` per builder).  Both facts are
     part of the context so a plan is judged against rules the planner knew.
     Without a catalogue the type list stays unknown (None) — never a guess.
+
+    ``buildable_types`` (from the executor's resolved roles) narrows the list
+    to what the execution bridge can actually place: a structure outside it
+    is recorded as a production intent and never built, so the planner must
+    know which types carry real construction work.  ``None`` while the
+    executor's roles are unresolved (before its first decide()) — never a
+    guess.
     """
     from .v2plan import CONSTRUCTION_LOAD_PER_BUILDER  # local import: v2plan imports this module
     types = sorted(structure_types(catalog, side)) if catalog else None
+    buildable: list[str] | None = None
+    if isinstance(build_targets, dict) and build_targets:
+        buildable = sorted({str(typ).upper() for typ in build_targets.values()
+                            if isinstance(typ, str) and typ})
     options: dict[str, Any] = {
         "types": types,
+        "buildable_types": buildable,
         "builders": builders,
         "load_per_builder": CONSTRUCTION_LOAD_PER_BUILDER,
     }
@@ -345,8 +385,17 @@ def _construction_options(catalog: dict[str, Any] | None,
     options["rule"] = ("construction types must come from construction_options.types; "
                        "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
                        "-- any type outside the list rejects the whole plan; "
+                       "prefer construction_options.buildable_types for construction entries: "
+                       "those are the structures the executor can actually place, a type outside "
+                       "buildable_types is only recorded as a production intent and never built; "
                        "count is the target total including built and started structures; "
-                       "the sum of all construction counts must not exceed max_total_count")
+                       "the sum of all construction counts must not exceed max_total_count; "
+                       "when situation.economy_saturated is true the reserves are full: extra "
+                       "extractors/solar add almost nothing, prefer defense and military within "
+                       "the budget")
+    if buildable is None:
+        options["buildable_note"] = ("executor construction roles are not resolved yet; "
+                                     "construction entries are checked against types")
     if types is None:
         options["types_note"] = "catalogue unavailable: construction types unknown"
     return options

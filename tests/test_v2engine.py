@@ -683,6 +683,72 @@ class RejectionObservabilityTests(unittest.TestCase):
         self.assertIn("copied exactly as spelled", V2_INSTRUCTION)
 
 
+class CapabilityContextTests(unittest.TestCase):
+    """The request context must disclose the executor's real capability.
+
+    Control series 2026-12-28 (seeds 4242-4244): 76% of the construction
+    units requested by accepted plans were types the execution bridge can
+    never place (they became production intents silently); the model never
+    asked for the one defence structure the executor builds (ARMLLT).  The
+    context now carries ``construction_options.buildable_types`` (the
+    executor's resolved roles) and the instruction names the bounded
+    execution levers, so the planner calibrates what actually changes.
+    """
+
+    def test_request_context_offers_the_executor_role_types(self):
+        engine = make_engine()
+        result = engine.step(observation(0))
+        contexts = [record["data"] for record in result["records"]
+                    if record["kind"] == "v2_context"]
+        self.assertEqual(len(contexts), 1)
+        options = contexts[0]["context"]["construction_options"]
+        executor = engine.executor
+        expected = sorted({str(typ).upper() for typ in executor.role_types.values()})
+        self.assertEqual(options["buildable_types"], expected)
+        self.assertIn("ARMLLT", options["buildable_types"])  # the defence role
+        engine.close()
+
+    def test_buildable_types_null_while_executor_roles_unresolved(self):
+        executor = FakeExecutor()
+        executor.role_types = {}  # before the executor's first decide()
+        engine = make_engine(executor=executor)
+        result = engine.step(observation(0))
+        contexts = [record["data"] for record in result["records"]
+                    if record["kind"] == "v2_context"]
+        options = contexts[0]["context"]["construction_options"]
+        self.assertIsNone(options["buildable_types"])
+        self.assertIn("buildable_note", options)
+        engine.close()
+
+    def test_instruction_discloses_buildable_types_and_effect_surface(self):
+        from autonomind.v2engine import V2_INSTRUCTION
+        self.assertIn("buildable_types", V2_INSTRUCTION)
+        self.assertIn("never built", V2_INSTRUCTION)
+        # The bounded-lever disclosure: the model must know which fields
+        # reach the executor and which are recorded only.
+        self.assertIn("v1_projection", V2_INSTRUCTION)
+        self.assertIn("does not act on them yet", V2_INSTRUCTION)
+        # The economy-saturation guidance (control series: 7-8 extractors
+        # requested at storage_fraction 1.0, whole plans burned on budget).
+        self.assertIn("economy_saturated", V2_INSTRUCTION)
+
+    def test_saturated_economy_context_marks_the_anchor(self):
+        # Full reserves (the control series' endgame state) flip the anchor
+        # in the request context itself.
+        engine = make_engine()
+        units = observation(0)["units"]
+        full = observation(0, units=units)
+        full["economy"] = {"metal": {"amount": 1250.0, "storage": 1250.0,
+                                     "income": 4.0, "expense": 2.0},
+                           "energy": {"amount": 1350.0, "storage": 1350.0,
+                                      "income": 40.0, "expense": 20.0}}
+        result = engine.step(full)
+        contexts = [record["data"] for record in result["records"]
+                    if record["kind"] == "v2_context"]
+        self.assertTrue(contexts[0]["context"]["situation"]["economy_saturated"])
+        engine.close()
+
+
 class RealPolicyIntegrationTests(unittest.TestCase):
     """The v2 engine drives the real SurvivalPolicy executor (stage-4 boundary).
 

@@ -57,11 +57,17 @@ V2_INSTRUCTION = (
     "priorities (object with economy, defense, army, recon; integers 0..100 summing to exactly 100), "
     "commander (object: mode protected|mobile, allow_expansion true|false), "
     "construction (list of at most 8 entries {type, zone, count 1..8}; type must be one of "
-    "construction_options.types — the buildable structures of this side from the game catalogue, "
+    "construction_options.types — the structures of this side from the game catalogue, "
     "copied exactly as spelled in that list, never invented or extended; "
+    "for construction entries prefer construction_options.buildable_types — the structures "
+    "this executor can actually place; a type outside buildable_types is only recorded as a "
+    "production intent and never built (when buildable_types is null the executor roles are "
+    "not resolved yet); "
     "zone from the listed zones; count is the TARGET total including what is "
     "already built or started; the SUM of all construction counts must not exceed "
-    "construction_options.max_total_count, which is the capacity of the known builders), "
+    "construction_options.max_total_count, which is the capacity of the known builders; "
+    "when situation.economy_saturated is true the reserves are full: extra extractors/solar "
+    "add almost nothing, prefer defense and military within the budget), "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
     "army (object: stance defensive|aggressive, reserve_percent integer 0..95, allow_counterattack true|false), "
     "replan_on (list of up to 6 of commander_damaged, factory_destroyed, enemy_withdrawal, plan_expired, "
@@ -69,6 +75,11 @@ V2_INSTRUCTION = (
     "Respect the scenario objective and the supplied Core Prime mechanics, which are reference facts, "
     "not observations. Never invent hidden enemies or unit types; radar contacts have no type. "
     "Do not output coordinates, unit ids, target ids, orders, MCP commands or code. "
+    "Your plan is executed through bounded levers only: the v1 fields in v1_projection "
+    "(attack_group, factory_queue, max_builders, risk) and construction tasks for buildable_types; "
+    "army.stance feeds attack_group and risk, while production, army.reserve_percent, "
+    "army.allow_counterattack and the commander fields are recorded for planning continuity "
+    "and the current executor does not act on them yet — calibrate the levers that change execution. "
     "A plan that is impossible or contradictory is rejected whole. /no_think"
 )
 
@@ -341,7 +352,8 @@ class V2Engine:
         plan_id = f"v2p-{self._plan_counter:04d}"
         context = build_context(snapshot, style=self.style, plan_history=self._plan_history,
                                 zones=self.zones, catalog=self.catalog, side=self.side,
-                                current_v1=self._current_v1)
+                                current_v1=self._current_v1,
+                                build_targets=self._build_targets())
         serialized = serialize_context(context)
         self.context_chars_last = len(serialized)
         context_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
