@@ -2931,3 +2931,20 @@ class BaselinePolicy:
         return {"version": self.config["version"], "last_tick": self.last_tick,
                 "tasks": counts, "blocked_sites": len(self.blocked_points),
                 "production_rejections": len(self.rejected_production)}
+
+    def site_facts(self, limit: int = 256) -> dict[str, Any]:
+        """Read-only view of the executor's siting state for the v2 layer.
+
+        B.2 (zone availability and explicit unavailable-zone reporting): the
+        v2 engine maps these points to zones and tells the planner where the
+        executor can actually place.  The method changes nothing: no state is
+        mutated, no order is issued, no journal field is added -- v1 behaviour
+        and replays are untouched.  Points are bounded (``limit`` per
+        category, sorted for determinism).
+        """
+        return {
+            "blocked_points": [list(point) for point in sorted(self.blocked_points)[:limit]],
+            "hazard_points": [list(point) for point in sorted(self._site_hazards)[:limit]],
+            "enemy_holds": [list(point) for point in sorted(self._enemy_holds)[:limit]],
+            "metal_sites": [list(point) for point in sorted(self.metal)[:limit]],
+        }

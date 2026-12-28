@@ -94,6 +94,26 @@ V2_INSTRUCTION = (
 #: never recorded, and the excerpt stays bounded).
 REJECTED_PROPOSAL_MAX_CHARS = 1200
 
+#: Build-failure reasons that mark work unproductive at its site (B.2).  A
+#: task that hits one of these lost its order or its site -- the accounting
+#: of the fix2 control series (36 missing_build_order, 18 site_contested,
+#: 9 order_wiped_by_defense transitions across the three battles) showed the
+#: same types re-injected into the same contested areas while the executor
+#: kept burning attempts there.
+BUILD_FAILURE_REASONS = frozenset({"missing_build_order", "site_contested", "attempt_limit",
+                                   "structure_lost", "builder_lost", "site_blocked_by_enemy"})
+#: Failure memory window in ticks: a failure stops suppressing injection
+#: after this long (bounded, never a permanent block).
+FAILURE_MEMORY_TICKS = 7200
+#: A type with at least this many fresh failures has its re-injection
+#: suppressed (with the failure detail journalled and shown in the context).
+FAILURE_SUPPRESS_COUNT = 3
+#: Maximum failures kept per type in the memory.
+FAILURE_MEMORY_CAP = 8
+#: Radius (squared) inside which an enemy hold or a hazard makes a metal
+#: site contested -- the v1 executor's own contested radius.
+_CONTESTED_RADIUS_SQ = 192 ** 2
+
 
 class V2EngineError(ValueError):
     pass
@@ -191,10 +211,123 @@ class V2Engine:
         # Request throttling: at most one request per planning interval, even
         # after rejections (v1 semantics: next_plan_tick = tick + interval).
         self._next_request_tick = 0
+        # B.2 build-task observation: the last seen state of every executor
+        # task (failure transitions feed the failure memory; injected-task
+        # lifecycle events are journalled with their real coordinates).
+        self._task_states: dict[str, tuple] = {}
+        self._build_failures: dict[str, list[dict[str, Any]]] = {}
+        self._task_evicted: set[str] = set()
 
     # ------------------------------------------------------------------ public
     def close(self) -> None:
         self._pool.shutdown(wait=False)
+
+    # ------------------------------------------------------------------ B.2 observation
+    def _observe_build_tasks(self, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+        """Watch the executor's build tasks for failures and lifecycle events.
+
+        Runs once per step before the plan is applied: the executor state is
+        the one the previous step's orders produced (v1 reconciles tasks in
+        its own decide(), which the runner calls after the engine step), so
+        observations lag one step -- irrelevant for a failure memory measured
+        in thousands of ticks and for journalled lifecycle events.
+
+        Failure memory (all tasks, injected and executor-native): a task
+        entering a BUILD_FAILURE_REASONS state records {reason, zone, tick}
+        for its type -- the zone comes from the point the task held at the
+        previous observation, because the reset clears it in the same call.
+        This is how executor-native failures (build-012/013 of the fix2
+        series) stop the engine from re-injecting the same type into the same
+        contested area.
+
+        Lifecycle events (injected tasks only): sited / evicted / resited /
+        completed / failed, each with the task's real coordinates and zone --
+        the journal then shows where plan-directed work was actually placed
+        and whether an eviction recovered (B.2: «проверь реальные координаты
+        и восстановление после вытеснения»).
+        """
+        records: list[dict[str, Any]] = []
+        tick = snapshot["tick"]
+        tasks = getattr(self.executor, "tasks", None)
+        if not isinstance(tasks, dict):
+            self._task_states = {}
+            return records
+        injected_ids = {task_id for bucket in self._injected.values()
+                        for task_id in bucket}
+        seen: set[str] = set()
+        for task_id, task in tasks.items():
+            seen.add(task_id)
+            typ = str(getattr(task, "unit_type", "") or "").upper()
+            point = getattr(task, "point", None)
+            point_key = tuple(point) if isinstance(point, (list, tuple)) and len(point) >= 2 else None
+            status = getattr(task, "status", None)
+            last_error = getattr(task, "last_error", None)
+            previous = self._task_states.get(task_id)
+            if typ and last_error in BUILD_FAILURE_REASONS and (previous is None
+                                                                or previous[1] != last_error):
+                prev_point = previous[2] if previous else None
+                zone = self.world.zone_of(prev_point) if prev_point else None
+                failures = self._build_failures.setdefault(typ, [])
+                failures.append({"reason": last_error, "zone": zone, "tick": tick,
+                                 "task_id": task_id})
+                del failures[:-FAILURE_MEMORY_CAP]
+            if task_id in injected_ids:
+                zone = self.world.zone_of(point_key) if point_key else None
+                if point_key is not None and status == "assigned" and (previous is None
+                        or previous[2] != point_key):
+                    event = "resited" if task_id in self._task_evicted else "sited"
+                    self._task_evicted.discard(task_id)
+                    records.append({"kind": "v2_task_event",
+                                    "data": {"tick": tick, "task_id": task_id, "type": typ,
+                                             "event": event, "point": list(point_key),
+                                             "zone": zone, "attempts": getattr(task, "attempts", None)}})
+                if last_error in ("site_contested", "order_wiped_by_defense") and (previous is None
+                        or previous[1] != last_error):
+                    self._task_evicted.add(task_id)
+                    prev_point = previous[2] if previous else None
+                    records.append({"kind": "v2_task_event",
+                                    "data": {"tick": tick, "task_id": task_id, "type": typ,
+                                             "event": "evicted", "reason": last_error,
+                                             "point": list(prev_point) if prev_point else None,
+                                             "zone": self.world.zone_of(prev_point) if prev_point else None}})
+                if status == "done":
+                    records.append({"kind": "v2_task_event",
+                                    "data": {"tick": tick, "task_id": task_id, "type": typ,
+                                             "event": "completed",
+                                             "point": list(point_key) if point_key else None,
+                                             "zone": zone}})
+                    self._task_evicted.discard(task_id)
+                elif status == "failed":
+                    records.append({"kind": "v2_task_event",
+                                    "data": {"tick": tick, "task_id": task_id, "type": typ,
+                                             "event": "failed", "reason": last_error,
+                                             "point": list(point_key) if point_key else None,
+                                             "zone": zone,
+                                             "attempts": getattr(task, "attempts", None)}})
+                    self._task_evicted.discard(task_id)
+            self._task_states[task_id] = (status, last_error, point_key)
+        for task_id in list(self._task_states):
+            if task_id not in seen:
+                del self._task_states[task_id]
+                self._task_evicted.discard(task_id)
+        return records
+
+    def _fresh_failures(self, typ: str, tick: int) -> list[dict[str, Any]]:
+        return [item for item in self._build_failures.get(typ, [])
+                if tick - item.get("tick", -FAILURE_MEMORY_TICKS) <= FAILURE_MEMORY_TICKS]
+
+    def _failure_suppressed(self, typ: str, tick: int) -> bool:
+        return len(self._fresh_failures(typ, tick)) >= FAILURE_SUPPRESS_COUNT
+
+    def _failure_view(self, typ: str, tick: int) -> dict[str, Any]:
+        fresh = self._fresh_failures(typ, tick)
+        return {"failures": len(fresh),
+                "reasons": sorted({item["reason"] for item in fresh}),
+                "zones": sorted({item["zone"] for item in fresh if item.get("zone")}),
+                "last_tick": max((item.get("tick", 0) for item in fresh), default=None),
+                "suppresses_injection_until_tick":
+                    max((item.get("tick", 0) for item in fresh), default=tick) + FAILURE_MEMORY_TICKS
+                    if fresh else None}
 
     def note_v1_state(self, config: dict[str, Any], allow_risky: bool) -> None:
         """Record the live v1 output fields for the separate comparison."""
@@ -212,6 +345,10 @@ class V2Engine:
         """
         records: list[dict[str, Any]] = []
         snapshot = self.world.update(observation, events, queues)
+        # B.2: observe the executor's build tasks (failure memory + injected
+        # task lifecycle with real coordinates) before this step's plan is
+        # applied; the executor state is the one the previous orders produced.
+        records.extend(self._observe_build_tasks(snapshot))
         game_over = bool((snapshot.get("game") or {}).get("game_over"))
         if game_over:
             self._game_over = True
@@ -531,6 +668,93 @@ class V2Engine:
                                     zone_of=self.world.zone_of,
                                     is_structure=is_structure)
 
+    def _site_facts_by_zone(self, snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Per-zone placement facts for the context (B.2).
+
+        Reads the executor's own siting state (read-only ``site_facts``) and
+        maps every point to the context's zone space, then adds the realized
+        structures per zone from the snapshot.  The availability verdict is
+        evidence-based, never a guess:
+
+        - a zone with no metal deposits and no realized structure is
+          unavailable -- the frozen v1 executor sites most roles near the
+          base and metal roles at deposits, so there is nothing here to
+          build and nothing was ever built here (the fix2 series: the far
+          zones requested by the model received no structure in any battle);
+        - a zone whose every metal deposit is contested (an enemy hold or a
+          hazard within the executor's contested radius) with no realized
+          structure is unavailable -- sites there lose orders (the fix2
+          series' contested metal area);
+        - otherwise the zone is available.
+        """
+        facts = getattr(self.executor, "site_facts", None)
+        if not callable(facts):
+            return {}
+        try:
+            raw = facts()
+        except Exception:  # a read-only diagnostic must never break the step
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        zones: dict[str, dict[str, Any]] = {}
+
+        def zone_of_point(point) -> str | None:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                return None
+            try:
+                return self.world.zone_of((point[0], point[-1]))
+            except (TypeError, ValueError, IndexError):
+                return None
+
+        for zone in self.zones:
+            zones[zone] = {"metal_sites": 0, "blocked_sites": 0, "hazard_sites": 0,
+                           "contested_sites": 0, "realized": 0, "available": True,
+                           "note": None}
+        metal_points = [p for p in (raw.get("metal_sites") or []) if zone_of_point(p)]
+        risky_points = [p for p in (raw.get("enemy_holds") or []) + (raw.get("hazard_points") or [])
+                        if isinstance(p, (list, tuple)) and len(p) >= 2]
+        for point in metal_points:
+            zone = zone_of_point(point)
+            if zone is None:
+                continue
+            zones[zone]["metal_sites"] += 1
+            near_risk = any(
+                (float(point[0]) - float(risk[0])) ** 2
+                + (float(point[-1]) - float(risk[-1])) ** 2 <= _CONTESTED_RADIUS_SQ
+                for risk in risky_points)
+            if near_risk:
+                zones[zone]["contested_sites"] += 1
+        for key, field in (("blocked_points", "blocked_sites"),
+                           ("hazard_points", "hazard_sites")):
+            for point in raw.get(key) or []:
+                zone = zone_of_point(point)
+                if zone is not None:
+                    zones[zone][field] += 1
+        for record in (snapshot.get("own") or {}).values():
+            if record.get("status") != "active":
+                continue
+            build = record.get("build")
+            if not (type(build) in (int, float) and build > 0):
+                continue
+            zone = zone_of_point(record.get("position"))
+            if zone is not None and zone in zones:
+                zones[zone]["realized"] += 1
+        for zone, item in zones.items():
+            if item["realized"] > 0:
+                continue  # structures stand here: the zone takes construction
+            if item["metal_sites"] == 0:
+                item["available"] = False
+                item["note"] = ("no metal deposits observed and nothing built here; "
+                                "the executor sites most structures near the base and "
+                                "metal structures at deposits -- a target in this zone "
+                                "is not realised here")
+            elif item["contested_sites"] >= item["metal_sites"]:
+                item["available"] = False
+                item["note"] = ("every observed metal deposit is contested or hazardous "
+                                "and nothing was built here; sites lose orders -- prefer "
+                                "another zone")
+        return zones
+
     # ------------------------------------------------------------------ arbitration
     def _arbitrate(self, plan: dict[str, Any] | None, plan_id: str | None,
                    snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -575,25 +799,34 @@ class V2Engine:
         tasks_created: list[str] = []
         production_targets: list[str] = []
         deduped_existing: dict[str, int] = {}
-        tasks_cancelled = self._cancel_injections_for(plan_id)
+        zone_outcomes: list[dict[str, Any]] = []
+        suppressed_types: dict[str, Any] = {}
+        # Per-step cleanup of leftover buckets of older plans; the transfer of
+        # same-type work happens at plan replacement (_register_plan).
+        tasks_cancelled, _tasks_transferred = self._cancel_injections_for(plan_id)
         if self.executor is not None:
             self.executor.config.update({"attack_group": config["attack_group"],
                                          "factory_queue": config["factory_queue"],
                                          "max_builders": config["max_builders"]})
             self.executor.allow_risky_actions = risk
-            tasks_created, production_targets, deduped_existing = self._apply_construction(
+            (tasks_created, production_targets, deduped_existing,
+             zone_outcomes, suppressed_types) = self._apply_construction(
                 plan, snapshot, accepted_keys, plan_id, coverage=coverage)
         apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,
                         "tasks_cancelled": tasks_cancelled,
-                        "production_targets": production_targets, "records": records}
-        if (tasks_created or tasks_cancelled or production_targets or deduped_existing) \
+                        "production_targets": production_targets,
+                        "suppressed_construction": suppressed_types, "records": records}
+        if (tasks_created or tasks_cancelled or production_targets or deduped_existing
+                or zone_outcomes or suppressed_types) \
                 and self.executor is not None:
             records.append({"kind": "v2_construction",
                             "data": {"tick": snapshot["tick"], "plan_id": plan_id,
                                      "created": tasks_created, "cancelled": tasks_cancelled,
                                      "production_targets": production_targets,
                                      "deduped_existing": dict(sorted(deduped_existing.items())),
-                                     "coverage": coverage.view()}})
+                                      "zone_outcome": zone_outcomes,
+                                      "suppressed": dict(sorted(suppressed_types.items())),
+                                      "coverage": coverage.view()}})
         return apply_result
 
     def _live_injected_tasks(self) -> list[tuple[str, str]]:
@@ -611,7 +844,7 @@ class V2Engine:
 
     def _apply_construction(self, plan: dict[str, Any], snapshot: dict[str, Any],
                             accepted_keys: set[str], plan_id: str,
-                            coverage: ConstructionCoverage | None = None) -> tuple[list[str], list[str], dict[str, int]]:
+                            coverage: ConstructionCoverage | None = None) -> tuple[list[str], list[str], dict[str, int], list[dict[str, Any]], dict[str, Any]]:
         """Inject plan-directed construction tasks into the v1 task system.
 
         Only entries the arbiter accepted are injected.  The plan's ``count``
@@ -623,13 +856,27 @@ class V2Engine:
         duplicates an order; a lost task (builder gone, order wiped) is
         replaced up to the target.
 
-        Returns ``(created, production, deduped)``: the injected task ids, the
-        recorded production intents, and the per-type units already covered by
-        the executor's own active tasks (deduplicated, not injected again).
+        B.2 adds two observability/safety layers on top:
+
+        - a type whose construction recently failed (BUILD_FAILURE_REASONS,
+          FAILURE_SUPPRESS_COUNT fresh failures within FAILURE_MEMORY_TICKS)
+          is not re-injected -- the failure detail is journalled and shown in
+          the context, and the suppression expires with the memory (bounded,
+          never a permanent block; executor-native needs-driven tasks keep
+          running either way);
+        - every accepted entry carries a zone outcome: the target, what the
+          coverage already holds in the requested zone and elsewhere (the
+          real placement), the new work charged, how much was injected and
+          why an entry produced nothing -- «фактическое размещение» becomes
+          measurable per entry per battle.
+
+        Returns ``(created, production, deduped, zone_outcomes, suppressed)``.
         """
         created: list[str] = []
         production: list[str] = []
         deduped: dict[str, int] = {}
+        zone_outcomes: list[dict[str, Any]] = []
+        suppressed: dict[str, Any] = {}
         role_by_type: dict[str, str] = {}
         role_types = getattr(self.executor, "role_types", None)
         # The executor fills role_types on its first decide(); before that a
@@ -678,7 +925,7 @@ class V2Engine:
         # fully covered and injected nothing).
         if coverage is None:
             coverage = self._coverage(snapshot)
-        _per_entry, deficit = construction_new_work(plan.get("construction") or [], coverage)
+        per_entry_new, deficit = construction_new_work(plan.get("construction") or [], coverage)
         # The dedup record keeps its meaning -- how much of a target the
         # executor's OWN active tasks already cover (structures and injected
         # tasks subtracted first) -- so the journal shows why no task was
@@ -696,11 +943,22 @@ class V2Engine:
                           max(0, target - structures_by_type.get(typ, 0) - live_by_type.get(typ, 0)))
             if covered:
                 deduped[typ] = covered
-        for entry in plan.get("construction") or []:
+        for entry_index, entry in enumerate(plan.get("construction") or []):
             key = f"{entry['type']}@{entry['zone']}"
             if key not in accepted_keys:
                 continue
             typ = entry["type"]
+            entry_new_work = (per_entry_new[entry_index]
+                              if entry_index < len(per_entry_new) else entry["count"])
+            covered_total = coverage.by_type.get(typ, 0)
+            covered_in_zone = coverage.by_type_zone.get((typ, entry["zone"]), 0)
+            outcome: dict[str, Any] = {"type": typ, "zone": entry["zone"],
+                                       "target": entry["count"],
+                                       "covered_in_zone": covered_in_zone,
+                                       "covered_elsewhere": max(0, covered_total - covered_in_zone),
+                                       "new_work": entry_new_work, "injected": 0,
+                                       "suppressed": None}
+            zone_outcomes.append(outcome)
             role = role_by_type.get(typ)
             if role is None:
                 if not roles_known:
@@ -711,6 +969,12 @@ class V2Engine:
                 if target > already:
                     production.extend([typ] * (target - already))
                     self._production_claimed[typ] = target
+                continue
+            if self._failure_suppressed(typ, snapshot["tick"]):
+                # B.2: this type keeps losing orders/sites -- do not burn
+                # more builders on it while the failure memory is fresh.
+                outcome["suppressed"] = self._failure_view(typ, snapshot["tick"])
+                suppressed[typ] = outcome["suppressed"]
                 continue
             to_create = min(deficit.get(typ, 0), entry["count"], 4)  # bounded per step
             if to_create <= 0:
@@ -724,19 +988,32 @@ class V2Engine:
                     updated_tick=snapshot["tick"])
                 bucket[task_id] = key
                 created.append(task_id)
+            outcome["injected"] = to_create
             deficit[typ] = deficit.get(typ, 0) - to_create
-        return created, production, deduped
+        return created, production, deduped, zone_outcomes, suppressed
 
-    def _cancel_injections_for(self, keep_plan_id: str | None) -> list[str]:
+    def _cancel_injections_for(self, keep_plan_id: str | None,
+                               transfer_types: set[str] | None = None) -> tuple[list[str], list[str]]:
         """Free pending work of replaced plans; keep the current plan's tasks.
 
         Assigned tasks keep their builder (the OA order already exists and
         completes naturally) and stay tracked as live work; pending tasks of
         a replaced plan are freed.  The cancellation is recorded for
         observability (a preemption, not a silent drop).
+
+        B.2 removes the churn: a pending task whose type the replacing plan
+        asks for too is TRANSFERRED to the replacing plan's bucket instead of
+        being cancelled and re-injected a step later (the fix2 series
+        cancelled 24 pending tasks in one battle and re-created the same work
+        under new ids -- pointless repetition and duplicate task traffic).
+        The transferred task keeps its place in the executor queue and keeps
+        counting towards the target through the coverage accounting; only its
+        ownership changes.  Returns ``(cancelled, transferred)``.
         """
         cancelled: list[str] = []
+        transferred: list[str] = []
         tasks = getattr(self.executor, "tasks", None)
+        transfer_types = {str(typ).upper() for typ in (transfer_types or ())}
         for plan_id, bucket in list(self._injected.items()):
             if plan_id == keep_plan_id:
                 continue
@@ -744,6 +1021,11 @@ class V2Engine:
                 task = tasks.get(task_id) if isinstance(tasks, dict) else None
                 if task is None:
                     del bucket[task_id]  # already gone from the executor
+                elif (task.status == "pending"
+                      and str(getattr(task, "unit_type", "") or "").upper() in transfer_types
+                      and keep_plan_id is not None):
+                    self._injected.setdefault(keep_plan_id, {})[task_id] = bucket.pop(task_id)
+                    transferred.append(task_id)
                 elif task.status == "pending":
                     del tasks[task_id]
                     del bucket[task_id]
@@ -751,7 +1033,7 @@ class V2Engine:
                 # assigned tasks stay in the bucket: they remain live work
             if not bucket:
                 del self._injected[plan_id]
-        return cancelled
+        return cancelled, transferred
 
     # ------------------------------------------------------------------ observability
     def state(self) -> dict[str, Any]:
