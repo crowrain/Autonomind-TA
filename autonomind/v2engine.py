@@ -74,6 +74,12 @@ V2_INSTRUCTION = (
     "(construction_count_out_of_range) and a count of 0 rejects (construction_count_zero); "
     "when situation.economy_saturated is true the reserves are full: extra extractors/solar "
     "add almost nothing, prefer defense and military within the budget), "
+    "construction_options.zone_facts shows where the executor can actually place (metal deposits, "
+    "blocked/contested sites and realized structures per zone): a zone in construction_options."
+    "unavailable_zones has no buildable ground, so a target there is NOT realised there — prefer an "
+    "available zone; construction_options.recent_build_failures lists types whose construction keeps "
+    "losing orders/sites (the engine suppresses re-injecting them until the failures expire), so "
+    "prefer another type or wait for the suppression to lapse; "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
     "army (object: stance defensive|aggressive, reserve_percent integer 0..95, allow_counterattack true|false), "
     "replan_on (list of up to 6 of commander_damaged, factory_destroyed, enemy_withdrawal, plan_expired, "
@@ -329,6 +335,20 @@ class V2Engine:
                     max((item.get("tick", 0) for item in fresh), default=tick) + FAILURE_MEMORY_TICKS
                     if fresh else None}
 
+    def _recent_build_failures(self, tick: int) -> dict[str, Any]:
+        """Failure memory for the context: every type with a fresh failure.
+
+        B.2: the planner must see why a type produces no construction (its
+        work keeps losing orders/sites and the engine suppresses re-injection
+        until the memory expires) so it can choose another type or zone.
+        """
+        out: dict[str, Any] = {}
+        for typ in sorted(self._build_failures):
+            fresh = self._fresh_failures(typ, tick)
+            if fresh:
+                out[typ] = self._failure_view(typ, tick)
+        return out
+
     def note_v1_state(self, config: dict[str, Any], allow_risky: bool) -> None:
         """Record the live v1 output fields for the separate comparison."""
         self._current_v1 = {"attack_group": config.get("attack_group"),
@@ -459,6 +479,11 @@ class V2Engine:
         if self._active_plan is not None and self._valid_until_tick > tick:
             return self._active_plan, self._plan_source, self._active_plan_id
         # 4. Expire the old plan (recorded), then fall back to the fixed plan.
+        #    The old plan's unstarted work is freed or transferred by
+        #    _register_plan -- the replacing fallback plan's construction
+        #    types decide which pending tasks keep their queue place (B.2,
+        #    no cancel-then-reinject churn) -- so the old id must stay active
+        #    until the fallback is registered.
         if self._active_plan is not None:
             was_llm = self._plan_source == "llm"
             records.append({"kind": "v2_plan_decision",
@@ -467,14 +492,6 @@ class V2Engine:
                                      "reason": "plan_expired" if was_llm else "fixed_plan_renewed",
                                      "valid_until": self._valid_until_tick}})
             self._release_plan_claims()
-            cancelled = self._cancel_injections_for(None)
-            if cancelled:
-                records.append({"kind": "v2_construction",
-                                "data": {"tick": tick, "plan_id": self._active_plan_id,
-                                         "created": [], "cancelled": cancelled,
-                                         "production_targets": [], "deduped_existing": {}}})
-            self._active_plan = None
-            self._active_plan_id = None
         valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
         fallback = fixed_plan(self.style, snapshot, catalog=self.catalog, zones=self.zones,
                               build_targets=self._build_targets(),
@@ -498,7 +515,9 @@ class V2Engine:
                                 zones=self.zones, catalog=self.catalog, side=self.side,
                                 current_v1=self._current_v1,
                                 build_targets=self._build_targets(),
-                                coverage=self._coverage(snapshot))
+                                coverage=self._coverage(snapshot),
+                                site_facts=self._site_facts_by_zone(snapshot),
+                                build_failures=self._recent_build_failures(snapshot["tick"]))
         serialized = serialize_context(context)
         self.context_chars_last = len(serialized)
         context_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
@@ -615,12 +634,21 @@ class V2Engine:
             # The cancellation is journalled like the _apply path: an unstarted
             # task of a replaced plan must not disappear silently (the control
             # battle's v2build-0006/0008/0009 vanished here without records).
+            # B.2: pending work the replacing plan asks for too is transferred
+            # (ownership only -- the task keeps its queue place and keeps
+            # counting towards the target) instead of being cancelled and
+            # re-injected a step later under a new id (pointless repetition).
             self.arbiter.release(f"plan:{previous_id}")
-            cancelled = self._cancel_injections_for(plan_id)
-            if cancelled and records is not None:
+            transfer_types = {str(entry.get("type", "")).upper()
+                              for entry in plan.get("construction") or []
+                              if isinstance(entry, dict)}
+            cancelled, transferred = self._cancel_injections_for(plan_id,
+                                                                 transfer_types=transfer_types)
+            if (cancelled or transferred) and records is not None:
                 records.append({"kind": "v2_construction",
                                 "data": {"tick": tick, "plan_id": previous_id,
                                          "created": [], "cancelled": cancelled,
+                                         "transferred": transferred,
                                          "production_targets": [], "deduped_existing": {}}})
         self._active_plan = plan
         self._active_plan_id = plan_id

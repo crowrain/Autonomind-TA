@@ -192,7 +192,9 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                    current_v1: dict[str, Any] | None = None,
                    side: str | None = None,
                    build_targets: dict[str, str] | None = None,
-                   coverage: Any = None) -> dict[str, Any]:
+                   coverage: Any = None,
+                   site_facts: dict[str, Any] | None = None,
+                   build_failures: dict[str, Any] | None = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
@@ -213,6 +215,15 @@ def build_context(snapshot: dict[str, Any], *, style: str,
     The context exposes it so the planner budgets the NEW work the validator
     will charge, not the target sum (fix1 control series 2026-12-28: plans
     rejected for a target sum the deficit calculation would have fit).
+    ``site_facts`` (B.2) is the per-zone placement view the engine derives
+    from the executor's read-only siting state (``zone_facts``): metal
+    deposits, blocked/hazard/contested sites and realized structures per
+    zone, with an evidence-based availability verdict, so the planner is told
+    explicitly where construction cannot be realised.  ``build_failures`` (B.2)
+    is the engine's fresh failure memory per type: why a type produces no
+    construction right now (its re-injection is suppressed until the memory
+    expires).  Both are additive and optional: readers of older contexts keep
+    working (the fields simply are not there).
     """
     if not isinstance(snapshot, dict) or "tick" not in snapshot:
         raise ContextError("Snapshot is required")
@@ -300,7 +311,9 @@ def build_context(snapshot: dict[str, Any], *, style: str,
             ready_combat += 1
     construction_options = _construction_options(catalog, side, builders,
                                                  build_targets=build_targets,
-                                                 coverage=coverage)
+                                                 coverage=coverage,
+                                                 site_facts=site_facts,
+                                                 build_failures=build_failures)
     construction = snapshot.get("construction") or {}
     base_section = {
         "complete": construction.get("complete") or {},
@@ -373,7 +386,9 @@ def build_context(snapshot: dict[str, Any], *, style: str,
 def _construction_options(catalog: dict[str, Any] | None,
                           side: str | None, builders: int,
                           build_targets: dict[str, str] | None = None,
-                          coverage: Any = None) -> dict[str, Any]:
+                          coverage: Any = None,
+                          site_facts: dict[str, Any] | None = None,
+                          build_failures: dict[str, Any] | None = None) -> dict[str, Any]:
     """Construction feasibility facts the validator enforces (stage-5/6).
 
     The model cannot comply with rules it cannot see: the closed schema limits
@@ -396,6 +411,10 @@ def _construction_options(catalog: dict[str, Any] | None,
     same number the validator, the arbiter and the executor use.  ``None``
     when the coverage is not resolved: the budget fields stay, the rule text
     keeps the conservative target-sum reading.
+
+    ``site_facts`` (B.2) and ``build_failures`` (B.2) are the engine's
+    per-zone placement view and fresh failure memory; both are additive and
+    optional (``None`` keeps older readers working).  See :func:`build_context`.
     """
     from .v2plan import CONSTRUCTION_LOAD_PER_BUILDER  # local import: v2plan imports this module
     from .v2plan import MAX_CONSTRUCTION_TARGET
@@ -413,6 +432,12 @@ def _construction_options(catalog: dict[str, Any] | None,
     }
     if builders is not None:
         options["max_new_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
+    if isinstance(site_facts, dict) and site_facts:
+        options["zone_facts"] = site_facts
+        options["unavailable_zones"] = sorted(zone for zone, fact in site_facts.items()
+                                              if isinstance(fact, dict) and fact.get("available") is False)
+    if isinstance(build_failures, dict) and build_failures:
+        options["recent_build_failures"] = build_failures
     if coverage is not None:
         view = coverage.view()
         options["covered_by_type"] = view["by_type"]
@@ -435,6 +460,16 @@ def _construction_options(catalog: dict[str, Any] | None,
                            "when situation.economy_saturated is true the reserves are full: extra "
                            "extractors/solar add almost nothing, prefer defense and military within "
                            "the budget")
+        if options.get("unavailable_zones"):
+            options["rule"] += ("; construction_options.zone_facts shows where the executor can "
+                                "actually place (metal deposits, blocked/contested sites, realized "
+                                "structures per zone) -- a zone in construction_options.unavailable_zones "
+                                "has no buildable ground (no deposits and nothing built there, or every "
+                                "deposit contested), so a target there is NOT realised there: prefer an "
+                                "available zone; construction_options.recent_build_failures lists types "
+                                "whose construction keeps losing orders/sites -- the engine suppresses "
+                                "re-injecting them until the failures expire, so prefer another type or "
+                                "wait for the suppression to lapse")
     else:
         options["rule"] = ("construction types must come from construction_options.types; "
                            "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
@@ -450,6 +485,9 @@ def _construction_options(catalog: dict[str, Any] | None,
                            "when situation.economy_saturated is true the reserves are full: extra "
                            "extractors/solar add almost nothing, prefer defense and military within "
                            "the budget")
+        if options.get("unavailable_zones"):
+            options["rule"] += ("; a zone in construction_options.unavailable_zones has no buildable "
+                                "ground right now -- prefer an available zone")
     if buildable is None:
         options["buildable_note"] = ("executor construction roles are not resolved yet; "
                                      "construction entries are checked against types")
