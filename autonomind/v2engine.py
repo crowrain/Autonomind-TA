@@ -418,9 +418,11 @@ class V2Engine:
         del snapshot
         if plan is None or plan_id is None:
             return {"claims": {}, "preemptions": 0, "deferred": [], "accepted": []}
+        # A known builder count is passed as-is: zero builders mean zero
+        # construction budget (the plan's entries are deferred, not guessed).
         accepted, deferred = arbitrate_construction(
             plan, self.arbiter, plan_id,
-            builders_available=self.world.builders_available() or None)
+            builders_available=self.world.builders_available())
         return {"claims": self.arbiter.summary()["claims"],
                 "preemptions": len(self.arbiter.events),
                 "deferred": deferred,
