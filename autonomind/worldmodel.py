@@ -667,6 +667,22 @@ class WorldModel:
         return {"complete": dict(sorted(complete.items())), "in_progress": in_progress}
 
     # ------------------------------------------------------------------ helpers
+    def zone_of(self, position) -> str:
+        """Zone id of a world-space (x, z) position in the context's zone space.
+
+        Without a resolved extent (no sight grid yet) the position cannot be
+        attributed to a zone: "center" is the neutral answer, never a guess
+        about a distant zone.  The same mapping the sectors use, so coverage
+        accounting and the context's zone view agree.
+        """
+        if self._extent is None or position is None:
+            return "center"
+        try:
+            point = (float(position[0]), float(position[1]))
+        except (TypeError, ValueError, IndexError, KeyError):
+            return "center"
+        return zone_of_sector(sector_of(point, self._extent))
+
     def plan_progress(self, plan: dict[str, Any]) -> list[dict[str, Any]]:
         """Progress of a plan's construction entries against this snapshot.
 

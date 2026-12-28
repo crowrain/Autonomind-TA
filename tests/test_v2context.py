@@ -200,9 +200,36 @@ class ConstructionOptionsTests(unittest.TestCase):
         options = context["construction_options"]
         self.assertEqual(options["builders"], 2)  # ARMCOM + ARMCK
         self.assertEqual(options["load_per_builder"], 4)
-        self.assertEqual(options["max_total_count"],
+        # The budget the validator charges is the NEW work capacity, not the
+        # target sum: a count is the target total, covered_by_type shows what
+        # already counts toward it (the unified deficit calculation).
+        self.assertEqual(options["max_new_count"],
                          options["builders"] * options["load_per_builder"])
-        self.assertIn("max_total_count", options["rule"])
+        self.assertIn("max_new_count", options["rule"])
+        self.assertNotIn("max_total_count", options)
+
+    def test_coverage_is_exposed_by_type_and_zone(self):
+        # The fix1 control series charged the validator the full target sum
+        # while the executor built only the deficit; the context now carries
+        # the coverage the validator charges against, by type and zone.
+        from autonomind.v2plan import ConstructionCoverage
+        coverage = ConstructionCoverage(
+            [{"type": "ARMLLT", "status": "active", "build": 100, "position": [500, 500]},
+             {"type": "ARMLLT", "status": "active", "build": 40, "position": [560, 500]},
+             {"type": "ARMSOLAR", "status": "active", "build": 100, "position": [600, 500]},
+             {"type": "ARMCOM", "status": "active", "build": 100, "position": [500, 500]}],
+            [], zone_of=lambda pos: "center",
+            is_structure=lambda typ: typ in ("ARMLLT", "ARMSOLAR", "ARMEX"))
+        context = build_context(calm_snapshot(), style="offense", catalog=CATALOG,
+                                side="ARM", coverage=coverage)
+        options = context["construction_options"]
+        self.assertEqual(options["covered_by_type"], {"ARMLLT": 2, "ARMSOLAR": 1})
+        self.assertEqual(sum(options["covered_by_type_zone"].values()), 3)
+        self.assertIn("max_new_count", options["rule"])
+        self.assertIn("covered_by_type", options["rule"])
+        # Without coverage the conservative target-sum rule stays.
+        plain = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        self.assertNotIn("covered_by_type", plain["construction_options"])
 
     def test_construction_rule_demands_exact_type_spelling(self):
         # The control battle's unknown_unit_type rejections were near-miss
@@ -221,7 +248,7 @@ class ConstructionOptionsTests(unittest.TestCase):
         self.assertIn("types_note", options)
         # The legacy suffix count still feeds the capacity (ARMCOM + ARMCK).
         self.assertEqual(options["builders"], 2)
-        self.assertEqual(options["max_total_count"], 8)
+        self.assertEqual(options["max_new_count"], 8)
 
     def test_army_section_excludes_structures_and_constructors(self):
         model = WorldModel("ctx-army")

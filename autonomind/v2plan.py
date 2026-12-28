@@ -42,14 +42,166 @@ MAX_REPLAN_EVENTS = 6
 CONSTRUCTION_LOAD_PER_BUILDER = 4
 #: Emergency commander health threshold (fixed trigger, not model-chosen).
 COMMANDER_CRITICAL_HEALTH = 1500
+#: Radius (squared, world units) inside which an observed frame stands at a
+#: build task's site -- the same 96 px rule the v1 reconciliation uses to
+#: tie a task to its structure.
+_SITE_FRAME_RADIUS_SQ = 96 ** 2
 
 
 class PlanError(ValueError):
     """A plan violates the closed schema; ``reason`` is a stable code."""
 
-    def __init__(self, reason: str, message: str | None = None):
+    def __init__(self, reason: str, message: str | None = None,
+                 details: dict[str, Any] | None = None):
         self.reason = reason
+        #: Structured diagnostics for the journal (e.g. the deficit detail of
+        #: an insufficient_builders rejection: what was asked, what the world
+        #: already covered and what was charged).  Optional and additive.
+        self.details = details
         super().__init__(message or reason)
+
+
+def _site_has_frame(frames: list | None, point) -> bool:
+    """Whether an observed frame of the type stands at the task's site."""
+    if not frames or point is None:
+        return False
+    reach = _SITE_FRAME_RADIUS_SQ
+    for position in frames:
+        if not isinstance(position, (list, tuple)) or len(position) < 2:
+            continue
+        dx = float(position[0]) - float(point[0])
+        # Snapshot positions are (x, z) pairs; raw OA records carry (x, y, z).
+        # The last coordinate is z in both shapes.
+        dz = float(position[-1]) - float(point[1])
+        if dx * dx + dz * dz <= reach:
+            return True
+    return False
+
+
+class ConstructionCoverage:
+    """What the world already covers toward construction targets.
+
+    A plan's ``count`` is the TARGET total including built, started and
+    actively tasked structures (the contract since stage 5), so the budget
+    question is never the target sum but the NEW work it implies: the
+    deficit against what already covers the target.  This is the one
+    accounting shared by the context (what the planner sees), the validator
+    (feasibility), the arbiter (budget reservation) and the executor (task
+    injection) -- a plan cannot pass one layer and fail another (the control
+    series' ``insufficient_builders`` rejections charged the full target sum
+    while the executor only ever built the deficit; a 7/5/2 plan over 6/4/1
+    already covered needs 3 units of work, not 14).
+
+    Counting rules -- one owner per unit of work:
+
+    - a completed or in-progress structure counts once, attributed to the
+      zone of its position (observability; the budget itself is type-level
+      because the frozen v1 executor sites a target near the base regardless
+      of the zone label -- zone fidelity is a stage-4 executor concern);
+    - an active task counts only while its structure is not yet observed: a
+      task whose site already holds a matching frame (the foundation, the v1
+      96 px rule) is the same work as the structure, so a foundation and its
+      assigned task are never counted twice;
+    - a task without a site (unsited pending work) and a structure without a
+      position carry no zone and cover their type at the type level.
+
+    ``is_structure`` (catalogue-driven) keeps mobile units out of the
+    structure counts; without a catalogue every started frame counts (never
+    a guess about classification, just the observed fact).
+    """
+
+    def __init__(self, own_records=(), active_tasks=(), *, zone_of=None,
+                 is_structure=None):
+        self.by_type_zone: dict[tuple[str, str], int] = {}
+        self.unsited_by_type: dict[str, int] = {}
+        frames: dict[str, list] = {}
+        for record in own_records:
+            if not isinstance(record, dict) or record.get("status") != "active":
+                continue
+            build = record.get("build")
+            if not (type(build) in (int, float) and build > 0):
+                continue
+            typ = str(record.get("type", "")).upper()
+            if not typ:
+                continue
+            if is_structure is not None and not is_structure(typ):
+                continue
+            position = record.get("position")
+            zone = None
+            if zone_of is not None and isinstance(position, (list, tuple)) and len(position) >= 2:
+                try:
+                    zone = zone_of(position)
+                except (TypeError, ValueError, IndexError):
+                    zone = None
+            if zone is None:
+                self.unsited_by_type[typ] = self.unsited_by_type.get(typ, 0) + 1
+            else:
+                self.by_type_zone[(typ, zone)] = self.by_type_zone.get((typ, zone), 0) + 1
+                frames.setdefault(typ, []).append(position)
+        for task in active_tasks:
+            typ = str(getattr(task, "unit_type", "") or "").upper()
+            if not typ:
+                continue
+            point = getattr(task, "point", None)
+            if point is not None and _site_has_frame(frames.get(typ), point):
+                continue  # the foundation is counted; the task is the same work
+            zone = None
+            if zone_of is not None and isinstance(point, (list, tuple)) and len(point) >= 2:
+                try:
+                    zone = zone_of(point)
+                except (TypeError, ValueError, IndexError):
+                    zone = None
+            if zone is None:
+                self.unsited_by_type[typ] = self.unsited_by_type.get(typ, 0) + 1
+            else:
+                self.by_type_zone[(typ, zone)] = self.by_type_zone.get((typ, zone), 0) + 1
+
+    @property
+    def by_type(self) -> dict[str, int]:
+        """Per-type covered count -- the unit the builder budget constrains."""
+        totals: dict[str, int] = {}
+        for (typ, _zone), count in self.by_type_zone.items():
+            totals[typ] = totals.get(typ, 0) + count
+        for typ, count in self.unsited_by_type.items():
+            totals[typ] = totals.get(typ, 0) + count
+        return totals
+
+    def view(self) -> dict[str, Any]:
+        """Serializable view for the context and the journal."""
+        return {"by_type": dict(sorted(self.by_type.items())),
+                "by_type_zone": {f"{typ}:{zone}": count
+                                 for (typ, zone), count in sorted(self.by_type_zone.items())},
+                "unsited_by_type": dict(sorted(self.unsited_by_type.items()))}
+
+
+def construction_new_work(entries: list[dict[str, Any]],
+                          coverage: ConstructionCoverage | None) -> tuple[list[int], dict[str, int]]:
+    """New construction work a plan implies -- the one budget calculation.
+
+    ``entries`` are normalised construction entries {type, zone, count};
+    ``coverage`` is the world state the plan is judged against (the state at
+    response arrival).  Returns ``(per_entry, per_type)``: each entry's new
+    work -- its target minus the coverage that covers it, consumed in plan
+    order so a type spread over several entries is charged once -- and the
+    per-type totals.  The sum is what the builder budget constrains and what
+    the executor injects: validator, arbiter and executor all read it here.
+    Without coverage the target sum is the new work (conservative).
+    """
+    covered_left = dict(coverage.by_type) if coverage is not None else {}
+    per_entry: list[int] = []
+    for entry in entries:
+        typ = str(entry.get("type", "")).upper()
+        count = entry.get("count")
+        count = count if type(count) is int and count > 0 else 0
+        have = covered_left.get(typ, 0)
+        new = max(0, count - have)
+        covered_left[typ] = max(0, have - count)
+        per_entry.append(new)
+    per_type: dict[str, int] = {}
+    for entry, new in zip(entries, per_entry):
+        typ = str(entry.get("type", "")).upper()
+        per_type[typ] = per_type.get(typ, 0) + new
+    return per_entry, per_type
 
 
 def normalize_catalog(catalog: Any) -> dict[str, Any] | None:
@@ -96,7 +248,8 @@ def _percent_group(value: Any, keys: tuple[str, ...], what: str) -> dict[str, in
 def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
                   zones: Any = None, builders_available: int | None = None,
                   ready_combat: int | None = None,
-                  side: str | None = None) -> dict[str, Any]:
+                  side: str | None = None,
+                  coverage: ConstructionCoverage | None = None) -> dict[str, Any]:
     """Validate one raw plan against the closed schema and the world.
 
     ``side`` (e.g. "ARM") restricts construction types to the player's side
@@ -104,6 +257,15 @@ def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
     not buildable by this player, so such a plan is infeasible and is
     rejected whole (``wrong_side_type:<type>``).  Records without a ``side``
     field cannot be side-checked and pass this check.
+
+    ``coverage`` is the world state the plan is judged against (the state at
+    response arrival): ``count`` is the target total, so the builder budget
+    constrains the NEW work the targets imply -- the deficit against what is
+    already built, started and actively tasked -- not the target sum (the
+    unified ``construction_new_work`` calculation shared with the arbiter and
+    the executor).  Without coverage the target sum is charged (conservative).
+    Every strict check stays: catalogue membership, side, zones, count range,
+    duplicate entries, percentage sums and phase/objective consistency.
 
     Returns a normalised plan (canonical key order, upper-cased types).
     Raises :class:`PlanError` with a stable reason code on any violation.
@@ -163,11 +325,25 @@ def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
         seen_entries.add((typ, zone))
         total_construct += count
         normalised_construction.append({"type": typ, "zone": zone, "count": count})
-    if builders_available is not None and \
-            total_construct > builders_available * CONSTRUCTION_LOAD_PER_BUILDER:
-        raise PlanError("insufficient_builders",
-                        f"Construction load {total_construct} exceeds "
-                        f"{builders_available} builder(s) x {CONSTRUCTION_LOAD_PER_BUILDER}")
+    if builders_available is not None:
+        budget = builders_available * CONSTRUCTION_LOAD_PER_BUILDER
+        _new_work, new_work_by_type = construction_new_work(normalised_construction, coverage)
+        new_work_total = sum(new_work_by_type.values())
+        if new_work_total > budget:
+            details = {"new_work": dict(sorted(new_work_by_type.items())),
+                       "new_work_total": new_work_total,
+                       "target_total": total_construct,
+                       "budget": budget,
+                       "builders": builders_available}
+            if coverage is not None:
+                details["covered"] = coverage.view()
+            covered_part = total_construct - new_work_total if coverage is not None else 0
+            raise PlanError("insufficient_builders",
+                            f"New construction work {new_work_total} (target total "
+                            f"{total_construct}, covered {covered_part}) exceeds "
+                            f"{builders_available} builder(s) x "
+                            f"{CONSTRUCTION_LOAD_PER_BUILDER} = {budget}",
+                            details=details)
 
     production = _percent_group(plan["production"], PRODUCTION_KEYS, "production")
     if production["constructors"] > 0 and builders_available == 0:
@@ -231,13 +407,18 @@ def _check_consistency(plan: dict[str, Any]) -> None:
 
 def fixed_plan(style: str, snapshot: dict[str, Any] | None = None, *,
                catalog: dict[str, Any] | None = None, zones: Any = None,
-               build_targets: dict[str, str] | None = None) -> dict[str, Any]:
+               build_targets: dict[str, str] | None = None,
+               coverage: ConstructionCoverage | None = None) -> dict[str, Any]:
     """Deterministic feasible plan mirroring the v1 survival strategies.
 
     ``build_targets`` maps v1 construction roles (metal, energy, factory,
     defense) to concrete catalogue types resolved by the executor; entries
     are emitted only for roles the executor actually resolved, so the fixed
     plan stays feasible without guessing game data.
+
+    ``coverage`` is judged against the same world state as an LLM plan (the
+    unified deficit calculation), so a fixed plan can never violate the
+    builder budget the validator enforces.
     """
     if style not in ("defense", "offense"):
         raise PlanError("bad_style", "Fixed plans exist for defense and offense only")
@@ -294,7 +475,7 @@ def fixed_plan(style: str, snapshot: dict[str, Any] | None = None, *,
         "replan_on": ["commander_damaged", "factory_destroyed", "enemy_withdrawal", "plan_expired"],
     }
     return validate_plan(plan, catalog=catalog, zones=zones,
-                         builders_available=builders)
+                         builders_available=builders, coverage=coverage)
 
 
 def _snapshot_builders(snapshot: dict[str, Any],
@@ -416,7 +597,8 @@ class Arbiter:
 
 
 def arbitrate_construction(plan: dict[str, Any], arbiter: Arbiter, plan_id: str,
-                           builders_available: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                           builders_available: int | None = None,
+                           coverage: ConstructionCoverage | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Reserve construction work for one plan; returns (accepted, deferred).
 
     A plan never double-spends a builder: entries beyond the available
@@ -424,24 +606,34 @@ def arbitrate_construction(plan: dict[str, Any], arbiter: Arbiter, plan_id: str,
     dropped.  Each accepted entry claims a construction slot owned by the
     plan, so a repeated plan re-uses its own claims instead of duplicating
     orders.
+
+    The budget is charged with the NEW work each entry implies -- its target
+    minus the coverage that covers it, consumed in plan order (the unified
+    ``construction_new_work`` calculation, the same one the validator and the
+    executor use): a target already built, started or tasked costs the
+    arbiter nothing, and a 7/5/2 plan over 6/4/1 already covered reserves 3
+    builder slots, not 14.  Without coverage the target sum is charged
+    (conservative, the historical semantics).
     """
     accepted: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
     budget = (builders_available if builders_available is not None else 2) * CONSTRUCTION_LOAD_PER_BUILDER
+    entries = plan.get("construction") or []
+    per_entry_new_work, _per_type = construction_new_work(entries, coverage)
     used = 0
-    for entry in plan.get("construction") or []:
+    for entry, entry_new_work in zip(entries, per_entry_new_work):
         key = f"{entry['type']}:{entry['zone']}"
         owner = f"plan:{plan_id}"
         if arbiter.holder("construction", key) == owner:
             accepted.append(entry)  # our own earlier claim: repeat, not duplicate
             continue
-        if used + entry["count"] > budget:
+        if used + entry_new_work > budget:
             deferred.append({**entry, "deferred_reason": "insufficient_builder_budget"})
             continue
         if not arbiter.claim("construction", key, owner):
             holder = arbiter.holder("construction", key)
             deferred.append({**entry, "deferred_reason": f"claimed_by:{holder}"})
             continue
-        used += entry["count"]
+        used += entry_new_work
         accepted.append(entry)
     return accepted, deferred
