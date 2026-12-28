@@ -468,9 +468,26 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     decision = policy.decide(observation, queues)
                     journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
                                                 "tasks": decision.tasks})
+                    actions = decision.actions
+                    if engine_v2 is not None:
+                        # C.1/C.2: merge the plan-driven managers' orders with
+                        # the v1 executor's actions under one-owner-per-unit
+                        # arbitration (a defensive recall preempts an offensive
+                        # attack with a recorded reason; the production manager
+                        # owns the factory queues while it is active).
+                        manager_orders = v2_result.get("manager_orders") or []
+                        if manager_orders:
+                            actions, merge_records = engine_v2.merge_manager_orders(
+                                decision.actions, manager_orders,
+                                tick=observation["tick"])
+                            for record in merge_records:
+                                journal.append("v2_manager", {
+                                    "plan_id": v2_result.get("plan_id"),
+                                    "plan_source": v2_result.get("plan_source"),
+                                    **record})
                     step_error = None
                     try:
-                        step = await apply_actions(client, policy, journal, decision.actions,
+                        step = await apply_actions(client, policy, journal, actions,
                                                    observation["tick"], step_ticks)
                     except MCPToolError as error:
                         # OA refused the clock step (mcp/actions.cpp answers a

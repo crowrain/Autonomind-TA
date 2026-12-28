@@ -37,6 +37,7 @@ from typing import Any, Callable
 from .llm import LLMError, request as llm_request, validate_profile
 from .policy import BuildTask
 from .v2context import AVAILABLE_ZONES, build_context, serialize_context
+from .v2managers import ArmyManager, ProductionManager, merge_orders
 from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, ConstructionCoverage,
                      PlanError, arbitrate_construction, construction_new_work,
                      fixed_plan, normalize_catalog, plan_to_v1_config,
@@ -223,6 +224,12 @@ class V2Engine:
         self._task_states: dict[str, tuple] = {}
         self._build_failures: dict[str, list[dict[str, Any]]] = {}
         self._task_evicted: set[str] = set()
+        # C.1/C.2 plan-driven managers: production re-routes the real factory
+        # queues, army executes stance/reserve/counterattack with recall.  They
+        # propose orders (no side effects); the engine arbitrates and the
+        # runner merges them with the v1 executor's actions (one owner/unit).
+        self.production_manager = ProductionManager()
+        self.army_manager = ArmyManager()
 
     # ------------------------------------------------------------------ public
     def close(self) -> None:
@@ -384,10 +391,23 @@ class V2Engine:
         plan, source, plan_id = self._plan_lifecycle(snapshot, critical, records)
         arbitration = self._arbitrate(plan, plan_id, snapshot)
 
+        # C.1/C.2: the plan-driven managers propose orders from the validated
+        # plan (production re-routes the factory queues; army executes
+        # stance/reserve/counterattack with recall).  They never wait for the
+        # LLM and never order an attack at an invisible unit; the runner merges
+        # them with the v1 executor's actions (one owner per unit).
+        manager_orders: list = []
+        prod_active = False
+        if plan is not None and not self._game_over:
+            manager_orders, manager_records, prod_active = self._plan_manager_orders(
+                plan, plan_id, snapshot, emergency, critical, queues or {}, arbitration)
+            records.extend(manager_records)
+
         apply_result: dict[str, Any] = {"config": None, "risk": None, "tasks_created": [],
                                         "tasks_cancelled": [], "production_targets": []}
         if plan is not None and not self._game_over:
-            apply_result = self._apply(plan, plan_id, snapshot, arbitration, emergency)
+            apply_result = self._apply(plan, plan_id, snapshot, arbitration, emergency,
+                                       prod_active=prod_active)
             records.extend(apply_result.pop("records", []))
 
         self._last_snapshot = snapshot
@@ -412,7 +432,55 @@ class V2Engine:
         records.insert(0, {"kind": "v2_step", "data": step_record})
         return {"snapshot": snapshot, "plan": plan, "plan_source": source,
                 "plan_id": plan_id, "emergency": emergency, "apply": apply_result,
-                "arbitration": arbitration, "records": records}
+                "arbitration": arbitration, "records": records,
+                "manager_orders": manager_orders, "production_manager_active": prod_active}
+
+    # ------------------------------------------------------------------ C managers
+    def _plan_manager_orders(self, plan: dict[str, Any], plan_id: str | None,
+                             snapshot: dict[str, Any], emergency: dict[str, Any] | None,
+                             critical: list[str], queues: dict[int, Any],
+                             arbitration: dict[str, Any]) -> tuple[list, list[dict[str, Any]], bool]:
+        """Run the production and army managers; return (orders, records, prod_active).
+
+        ``prod_active`` is True when the production manager took the factory
+        queues: the engine then zeroes the ``factory_queue`` knob so the v1
+        executor issues no competing factory order (one owner per factory).
+        """
+        records: list[dict[str, Any]] = []
+        orders: list = []
+        if plan is None or plan_id is None:
+            return orders, records, False
+        config = plan_to_v1_config(plan)
+        prod_orders, prod_journal, prod_active = self.production_manager.plan_orders(
+            snapshot=snapshot, plan=plan, catalog=self.catalog, executor=self.executor,
+            queues=queues, arbiter=self.arbiter, plan_id=plan_id,
+            depth=config["factory_queue"], tick=snapshot["tick"])
+        for entry in prod_journal:
+            records.append({"kind": "v2_manager", "data": {"tick": snapshot["tick"],
+                                                           "plan_id": plan_id,
+                                                           "plan_source": self._plan_source,
+                                                           **entry}})
+        orders.extend(prod_orders)
+        base = getattr(self.executor, "base", None)
+        base_zone = self.world.zone_of(base) if base else None
+        army_orders, army_journal = self.army_manager.plan_orders(
+            snapshot=snapshot, plan=plan, executor=self.executor, queues=queues,
+            arbiter=self.arbiter, plan_id=plan_id, tick=snapshot["tick"],
+            catalog=self.catalog, base_zone=base_zone, emergency=emergency, critical=critical)
+        for entry in army_journal:
+            records.append({"kind": "v2_manager", "data": {"tick": snapshot["tick"],
+                                                           "plan_id": plan_id,
+                                                           "plan_source": self._plan_source,
+                                                           **entry}})
+        orders.extend(army_orders)
+        return orders, records, prod_active
+
+    def merge_manager_orders(self, v1_actions: list, manager_orders: list,
+                             tick: int | None = None) -> tuple[list, list[dict[str, Any]]]:
+        """Resolve v1/manager ownership for one step; return (actions, records)."""
+        records: list[dict[str, Any]] = []
+        merged = merge_orders(v1_actions, manager_orders, records, tick=tick)
+        return merged, records
 
     # ------------------------------------------------------------------ critical
     def _detect_critical(self, snapshot: dict[str, Any]) -> list[str]:
@@ -808,7 +876,8 @@ class V2Engine:
 
     # ------------------------------------------------------------------ execution
     def _apply(self, plan: dict[str, Any], plan_id: str, snapshot: dict[str, Any],
-               arbitration: dict[str, Any], emergency: dict[str, Any] | None) -> dict[str, Any]:
+               arbitration: dict[str, Any], emergency: dict[str, Any] | None,
+               prod_active: bool = False) -> dict[str, Any]:
         records: list[dict[str, Any]] = []
         # The coverage and the new-work total are computed once and shared:
         # the validator charged them, the arbiter reserved them, the executor
@@ -833,8 +902,14 @@ class V2Engine:
         # same-type work happens at plan replacement (_register_plan).
         tasks_cancelled, _tasks_transferred = self._cancel_injections_for(plan_id)
         if self.executor is not None:
+            # C.1: while the production manager owns the factory queues, the v1
+            # executor must not issue a competing factory order -- zeroing the
+            # factory_queue knob makes v1's _factory_orders skip every factory
+            # (one owner per factory).  The manager's own orders carry the plan
+            # shares; the knob value is preserved for the v1-fallback path.
+            factory_queue = 0 if prod_active else config["factory_queue"]
             self.executor.config.update({"attack_group": config["attack_group"],
-                                         "factory_queue": config["factory_queue"],
+                                         "factory_queue": factory_queue,
                                          "max_builders": config["max_builders"]})
             self.executor.allow_risky_actions = risk
             (tasks_created, production_targets, deduped_existing,
