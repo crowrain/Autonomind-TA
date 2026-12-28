@@ -595,8 +595,9 @@ def replay_v2_decisions(path: Any) -> dict[str, Any]:
     Each applied plan is re-validated against the closed schema (structure
     only; catalogue feasibility needs the stand's game data).
     """
+    from pathlib import Path
     from .report import read_trace
-    records = read_trace(path)
+    records = read_trace(Path(path))
     applied: list[dict[str, Any]] = []
     requested: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
