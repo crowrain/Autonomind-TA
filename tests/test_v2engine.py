@@ -381,6 +381,22 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(result["emergencies"][0]["trigger"], "commander_damaged")
             self.assertEqual(result["orders_after_game_over"], [])
 
+    def test_replay_accepts_a_string_path(self):
+        # Regression: read_trace needs a Path; the public helper must accept
+        # both str and Path (the stand invocation passes a string).
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "v2-str.jsonl"
+            records = [
+                ("run_started", {"format": 5}),
+                ("v2_plan_decision", {"tick": 0, "plan_id": "v2p-0001", "status": "fallback",
+                                      "reason": "fixed", "plan": llm_plan_raw()}),
+                ("run_finished", {"tick": 100, "game_over": False}),
+            ]
+            self._write_journal(path, records)
+            result = replay_v2_decisions(str(path))
+            self.assertTrue(result["consistent"])
+            self.assertEqual(len(result["fallbacks"]), 1)
+
     def test_replay_flags_orders_after_game_over(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "bad.jsonl"
