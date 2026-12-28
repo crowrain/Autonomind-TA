@@ -259,5 +259,98 @@ class ConstructionOptionsTests(unittest.TestCase):
         self.assertEqual(first["construction_options"], second["construction_options"])
 
 
+class BuildableTypesTests(unittest.TestCase):
+    """The context must disclose which structures the executor can place.
+
+    Control series 2026-12-28 (seeds 4242-4244): the context offered 61
+    catalogue types while the execution bridge only ever placed the six
+    executor role types.  76% of the construction units requested by accepted
+    plans (ARMFLAK, ARMVULC, ARMRAD, ARMROCK, ...) were silently recorded as
+    production intents and never built; the model never asked for ARMLLT, the
+    one defence structure the executor can place.  ``buildable_types`` makes
+    the real capability visible (the validator stays as strict as before).
+    """
+
+    def test_buildable_types_lists_the_executor_roles(self):
+        context = build_context(
+            calm_snapshot(), style="offense", catalog=CATALOG, side="ARM",
+            build_targets={"metal": "ARMEX", "energy": "ARMEX",
+                           "factory": "ARMEX", "defense": "armex"})
+        options = context["construction_options"]
+        # Upper-cased, deduplicated, sorted: deterministic and canonical.
+        self.assertEqual(options["buildable_types"], ["ARMEX"])
+        self.assertNotIn("buildable_note", options)
+        # The full catalogue list stays for reference, and the rule points
+        # the planner at the buildable subset.
+        self.assertIn("ARMEX", options["types"])
+        self.assertIn("buildable_types", options["rule"])
+        self.assertIn("never built", options["rule"])
+
+    def test_buildable_types_null_while_roles_unresolved(self):
+        # Before the executor's first decide() the roles are unknown: the
+        # field stays None with a note, never a guessed list.
+        context = build_context(calm_snapshot(), style="offense",
+                                catalog=CATALOG, side="ARM")
+        options = context["construction_options"]
+        self.assertIsNone(options["buildable_types"])
+        self.assertIn("buildable_note", options)
+        context = build_context(calm_snapshot(), style="offense",
+                                catalog=CATALOG, side="ARM", build_targets={})
+        self.assertIsNone(context["construction_options"]["buildable_types"])
+
+    def test_economy_saturation_anchor(self):
+        # Both reserves at their cap: the anchor is true (extra economy adds
+        # nothing).  A drained reserve is not saturation.
+        def snap(metal_fraction, energy_fraction):
+            return {"tick": 0, "player": 0,
+                    "commander": {"health": 3000, "status": "active"},
+                    "threats": [], "enemies": {}, "radar": [],
+                    "construction": {},
+                    "economy": {
+                        "metal": {"amount": 3000 * metal_fraction, "storage": 3000,
+                                  "income": 1.0, "expense": 1.0},
+                        "energy": {"amount": 3000 * energy_fraction, "storage": 3000,
+                                   "income": 10.0, "expense": 10.0}}}
+        self.assertTrue(situation(snap(1.0, 1.0))["economy_saturated"])
+        self.assertTrue(situation(snap(0.95, 0.9))["economy_saturated"])
+        self.assertFalse(situation(snap(1.0, 0.5))["economy_saturated"])
+        self.assertFalse(situation(snap(0.1, 0.1))["economy_saturated"])
+        # Unknown reserves never count as saturated.
+        unknown = snap(1.0, 1.0)
+        unknown["economy"]["metal"]["storage"] = 0
+        self.assertFalse(situation(unknown)["economy_saturated"])
+
+    def test_context_situation_carries_the_saturation_anchor(self):
+        model = WorldModel("ctx-saturated")
+        snapshot = model.update(observation(0, [
+            {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500],
+             "health": 3000, "build": 100},
+        ]))
+        # The fixture observation has 800/3000 metal and 900/3000 energy:
+        # not saturated.  A full-reserve observation flips the anchor.
+        self.assertFalse(build_context(
+            snapshot, style="offense", catalog=CATALOG,
+            side="ARM")["situation"]["economy_saturated"])
+        full = {"tick": 120, "player": 0,
+                "game": {"in_match": True, "paused": False, "speed": 10,
+                         "unit_limit": 250},
+                "economy": {"metal": {"amount": 1250.0, "storage": 1250.0,
+                                      "income": 4.0, "expense": 2.0},
+                            "energy": {"amount": 1350.0, "storage": 1350.0,
+                                       "income": 40.0, "expense": 20.0}},
+                "units": [{"id": 1, "type": "ARMCOM", "owner": 0,
+                           "position": [500, 0, 500], "health": 3000, "build": 100}],
+                "radar_contacts": [],
+                "sight": {"w": 64, "h": 64, "cell": 64, "player": 0,
+                          "layer": "sight", "rle": [[4096, 1]]}}
+        model2 = WorldModel("ctx-saturated-2")
+        saturated = model2.update(full)
+        context = build_context(saturated, style="offense", catalog=CATALOG,
+                                side="ARM",
+                                build_targets={"metal": "ARMEX"})
+        self.assertTrue(context["situation"]["economy_saturated"])
+        self.assertFalse(context["situation"]["economy_strained"])
+
+
 if __name__ == "__main__":
     unittest.main()
