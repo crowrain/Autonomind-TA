@@ -57,7 +57,7 @@ V2_INSTRUCTION = (
     "objective (one of preserve_base, destroy_enemy_base, map_control, economic_superiority), "
     "priorities (object with economy, defense, army, recon; integers 0..100 summing to exactly 100), "
     "commander (object: mode protected|mobile, allow_expansion true|false), "
-    "construction (list of at most 8 entries {type, zone, count 1..8}; type must be one of "
+    "construction (list of at most 8 entries {type, zone, count 1..32}; type must be one of "
     "construction_options.types — the structures of this side from the game catalogue, "
     "copied exactly as spelled in that list, never invented or extended; "
     "for construction entries prefer construction_options.buildable_types — the structures "
@@ -66,10 +66,12 @@ V2_INSTRUCTION = (
     "not resolved yet); "
     "zone from the listed zones; count is the TARGET total for the type including "
     "what is already built, started or tasked (construction_options.covered_by_type "
-    "shows what already counts toward each type); the SUM of new work (count minus "
-    "covered) across all construction entries must not exceed "
-    "construction_options.max_new_count, which is the capacity of the known builders -- "
-    "exceeding it rejects the plan (insufficient_builders); "
+    "shows what already counts toward each type); a target above 8 is legitimate when its "
+    "deficit fits the budget; the budget constrains the NEW work: the sum of (count minus "
+    "covered) across all construction entries in plan order must not exceed "
+    "construction_options.max_new_count, the capacity of the known builders -- exceeding it "
+    "rejects the plan (insufficient_builders); a count above 32 rejects "
+    "(construction_count_out_of_range) and a count of 0 rejects (construction_count_zero); "
     "when situation.economy_saturated is true the reserves are full: extra extractors/solar "
     "add almost nothing, prefer defense and military within the budget), "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
@@ -556,7 +558,16 @@ class V2Engine:
     def _apply(self, plan: dict[str, Any], plan_id: str, snapshot: dict[str, Any],
                arbitration: dict[str, Any], emergency: dict[str, Any] | None) -> dict[str, Any]:
         records: list[dict[str, Any]] = []
-        config = plan_to_v1_config(plan)
+        # The coverage and the new-work total are computed once and shared:
+        # the validator charged them, the arbiter reserved them, the executor
+        # injects them, and the max_builders knob now reads the same number
+        # instead of the target sum (a target of 11 over 7 covered is 4 units
+        # of work -- the fix2 report's residual limitation 6).
+        coverage = self._coverage(snapshot)
+        _per_entry, new_work_by_type = construction_new_work(plan.get("construction") or [],
+                                                             coverage)
+        config = plan_to_v1_config(plan,
+                                   new_work_total=sum(new_work_by_type.values()))
         risk = config["risk"]
         if emergency is not None or plan["phase"] in ("emergency_defense", "retreat"):
             risk = False  # emergency and retreat never permit risky actions
@@ -570,7 +581,6 @@ class V2Engine:
                                          "factory_queue": config["factory_queue"],
                                          "max_builders": config["max_builders"]})
             self.executor.allow_risky_actions = risk
-            coverage = self._coverage(snapshot)
             tasks_created, production_targets, deduped_existing = self._apply_construction(
                 plan, snapshot, accepted_keys, plan_id, coverage=coverage)
         apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,

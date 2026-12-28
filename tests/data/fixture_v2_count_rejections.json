@@ -1,0 +1,1595 @@
+{
+ "source": "fix2 control series journals (v2-fix2-control-*.jsonl, stand .92, 2026-12-28, code 05b5c0663ef9)",
+ "reconstruction_notes": [
+  "coverage_at_request is the construction_options of the last v2_context before the rejection; the validator judged at arrival, when the world may have changed (builders lost/gained, structures started).",
+  "entries are salvaged from the bounded proposal excerpt (1200 chars); all 41 rejection proposals parsed.",
+  "count values are the model's TARGET totals under the fix2 schema; the new semantics re-validates them against the same coverage."
+ ],
+ "cases": [
+  {
+   "seed": "4244",
+   "tick": 41760,
+   "plan_id": "v2p-0016",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 1,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 43560,
+   "plan_id": "v2p-0018",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 10
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 1,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 45720,
+   "plan_id": "v2p-0020",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 10
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 8
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 1,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 53880,
+   "plan_id": "v2p-0023",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 4,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 56040,
+   "plan_id": "v2p-0025",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 4,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 58920,
+   "plan_id": "v2p-0027",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 4
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 60840,
+   "plan_id": "v2p-0028",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 62640,
+   "plan_id": "v2p-0030",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 11
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 64560,
+   "plan_id": "v2p-0031",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 10
+    },
+    {
+     "type": "ARMSY",
+     "zone": "nw",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "ne",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "e",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 68160,
+   "plan_id": "v2p-0033",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 12
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 70200,
+   "plan_id": "v2p-0035",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 7
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 72120,
+   "plan_id": "v2p-0037",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 13
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 75240,
+   "plan_id": "v2p-0038",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 12
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 4
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 78120,
+   "plan_id": "v2p-0040",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "e",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 8,
+     "ARMSOLAR": 7,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4244",
+   "tick": 81840,
+   "plan_id": "v2p-0042",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "nw",
+     "count": 6
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "ne",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 2,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 5,
+     "ARMSOLAR": 6,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 36720,
+   "plan_id": "v2p-0013",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 4,
+     "ARMMEX": 6,
+     "ARMSOLAR": 8,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 45720,
+   "plan_id": "v2p-0017",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 12
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 7,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 48120,
+   "plan_id": "v2p-0019",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 5
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 7,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 52560,
+   "plan_id": "v2p-0021",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 12
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "e",
+     "count": 1
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 7,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 54600,
+   "plan_id": "v2p-0023",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 7,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 56760,
+   "plan_id": "v2p-0025",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 10
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 5
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 7,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 63600,
+   "plan_id": "v2p-0028",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 66960,
+   "plan_id": "v2p-0030",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 69360,
+   "plan_id": "v2p-0032",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 71520,
+   "plan_id": "v2p-0034",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 10
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 5
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 74040,
+   "plan_id": "v2p-0035",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "s",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 4
+    },
+    {
+     "type": "ARMSY",
+     "zone": "w",
+     "count": 2
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 76320,
+   "plan_id": "v2p-0037",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 10
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 7
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4242",
+   "tick": 78600,
+   "plan_id": "v2p-0039",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 10
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSY",
+     "zone": "w",
+     "count": 2
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "w",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMAKR": 2,
+     "ARMMEX": 6,
+     "ARMSOLAR": 6,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 27240,
+   "plan_id": "v2p-0010",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 4
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMSY",
+     "zone": "e",
+     "count": 2
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 2,
+     "ARMMAKR": 1,
+     "ARMMEX": 5,
+     "ARMSOLAR": 7,
+     "ARMSY": 1
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 34200,
+   "plan_id": "v2p-0014",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 36360,
+   "plan_id": "v2p-0016",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 5
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 38880,
+   "plan_id": "v2p-0017",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 41280,
+   "plan_id": "v2p-0019",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 43560,
+   "plan_id": "v2p-0020",
+   "entries": [
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 5
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 46560,
+   "plan_id": "v2p-0022",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 48840,
+   "plan_id": "v2p-0024",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 51480,
+   "plan_id": "v2p-0026",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "w",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 3,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 2
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 58560,
+   "plan_id": "v2p-0029",
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 9
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 4,
+     "ARMMAKR": 1,
+     "ARMMEX": 7,
+     "ARMSOLAR": 8,
+     "ARMSY": 3
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 73920,
+   "plan_id": "v2p-0037",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 11
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 6
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 4,
+     "ARMMAKR": 2,
+     "ARMMEX": 5,
+     "ARMSOLAR": 8,
+     "ARMSY": 3
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 75720,
+   "plan_id": "v2p-0038",
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 13
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "nw",
+     "count": 13
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "n",
+     "count": 6
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "ne",
+     "count": 6
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 4,
+     "ARMMAKR": 2,
+     "ARMMEX": 5,
+     "ARMSOLAR": 8,
+     "ARMSY": 3
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  },
+  {
+   "seed": "4243",
+   "tick": 79560,
+   "plan_id": "v2p-0040",
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMFLAK",
+     "zone": "center",
+     "count": 0
+    },
+    {
+     "type": "ARMTARG",
+     "zone": "center",
+     "count": 0
+    }
+   ],
+   "coverage_at_request": {
+    "covered_by_type": {
+     "ARMLAB": 1,
+     "ARMLLT": 4,
+     "ARMMAKR": 2,
+     "ARMMEX": 4,
+     "ARMSOLAR": 8,
+     "ARMSY": 3
+    },
+    "max_new_count": 8,
+    "builders": 2
+   }
+  }
+ ]
+}

@@ -7,9 +7,9 @@ withdrawal; the fixed v2 plan completes trial matches of both strategies.
 
 import unittest
 
-from autonomind.v2plan import (Arbiter, ConstructionCoverage, PlanError,
-                               arbitrate_construction, construction_new_work, fixed_plan,
-                               plan_to_v1_config, reserve_units, validate_plan)
+from autonomind.v2plan import (MAX_CONSTRUCTION_TARGET, Arbiter, ConstructionCoverage,
+                               PlanError, arbitrate_construction, construction_new_work,
+                               fixed_plan, plan_to_v1_config, reserve_units, validate_plan)
 
 CATALOG = {
     # Realistic OA catalogue semantics: structures have speed 0; a
@@ -134,7 +134,9 @@ class SchemaTests(unittest.TestCase):
         raw["construction"] = [{"type": "ARMLLT", "zone": "center", "count": 0}]
         with self.assertRaises(PlanError) as ctx:
             validate_plan(raw, catalog=CATALOG, zones=ZONES)
-        self.assertEqual(ctx.exception.reason, "construction_count_out_of_range")
+        # A zero target orders nothing: its own stable reason (B.1), still a
+        # whole-plan rejection.
+        self.assertEqual(ctx.exception.reason, "construction_count_zero")
         raw = valid_raw()
         raw["construction"] = [{"type": "ARMLLT", "zone": "center", "count": 2},
                                {"type": "ARMLLT", "zone": "center", "count": 1}]
@@ -269,6 +271,19 @@ class ReserveAndMappingTests(unittest.TestCase):
             self.assertTrue(2 <= config["attack_group"] <= 8)
             self.assertTrue(1 <= config["factory_queue"] <= 5)
             self.assertTrue(1 <= config["max_builders"] <= 3)
+
+    def test_max_builders_knob_reads_new_work_not_the_target_sum(self):
+        # The fix2 residual limitation 6: the knob read the target sum.  A
+        # target of 3 is 3 new work (load >= 3 -> max_builders 2); the same
+        # target fully covered is 0 new work (-> 1 with a low economy
+        # priority); the explicit total is what the engine now passes.
+        raw = valid_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 3}],
+                        priorities={"economy": 10, "defense": 15, "army": 40, "recon": 35})
+        plan = validate_plan(raw, catalog=CATALOG, zones=ZONES)
+        self.assertEqual(plan_to_v1_config(plan, new_work_total=3)["max_builders"], 2)
+        self.assertEqual(plan_to_v1_config(plan, new_work_total=0)["max_builders"], 1)
+        # Without the parameter the target sum stays the conservative fallback.
+        self.assertEqual(plan_to_v1_config(plan)["max_builders"], 2)
 
 
 class ArbiterTests(unittest.TestCase):
@@ -592,11 +607,54 @@ class DeficitValidationTests(unittest.TestCase):
                           coverage=coverage)
         self.assertEqual(ctx.exception.reason, "unknown_zone:middle_earth")
         raw = self._plan_7_5_2()
-        raw["construction"][1]["count"] = 9
+        raw["construction"][1]["count"] = MAX_CONSTRUCTION_TARGET + 1
         with self.assertRaises(PlanError) as ctx:
             validate_plan(raw, catalog=CATALOG, zones=ZONES, builders_available=2,
                           coverage=coverage)
         self.assertEqual(ctx.exception.reason, "construction_count_out_of_range")
+
+    def test_target_above_the_old_cap_passes_when_the_deficit_fits(self):
+        # B.1: count is the TARGET total.  8 ARMSOLAR already covered, target
+        # 9 needs exactly one new -- the fix2 series rejected this shape 40
+        # times because the schema read the cap as a new-work limit.
+        raw = valid_raw(construction=[{"type": "ARMSOLAR", "zone": "center", "count": 9}],
+                        production={"anti_air": 20, "ground_combat": 60, "constructors": 20})
+        coverage = ConstructionCoverage(
+            [_structure("ARMSOLAR", 100, 700 + i * 120, 500) for i in range(8)],
+            [], zone_of=lambda pos: "center", is_structure=lambda typ: typ != "ARMCOM")
+        plan = validate_plan(raw, catalog=CATALOG, zones=ZONES,
+                             builders_available=1, coverage=coverage)
+        self.assertEqual(plan["construction"][0]["count"], 9)
+
+    def test_target_above_the_cap_but_over_budget_is_insufficient_builders(self):
+        # The target limit and the budget are separate: a target of 12 over
+        # nothing covered is 12 new work -- over one builder's 4 -- so the
+        # honest rejection is the budget one, with the deficit detail.
+        raw = valid_raw(construction=[{"type": "ARMSOLAR", "zone": "center", "count": 12}],
+                        production={"anti_air": 20, "ground_combat": 60, "constructors": 20})
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(raw, catalog=CATALOG, zones=ZONES,
+                          builders_available=1, coverage=ConstructionCoverage([], []))
+        self.assertEqual(ctx.exception.reason, "insufficient_builders")
+        self.assertEqual(ctx.exception.details["new_work_total"], 12)
+
+    def test_coverage_rebuilt_from_a_type_level_view_charges_the_same(self):
+        # from_by_type backs the fixture/replay re-validation of recorded
+        # rejections: the budget check reads the type level only.
+        coverage = ConstructionCoverage.from_by_type({"ARMSOLAR": 8, "ARMLLT": 3})
+        raw = valid_raw(construction=[{"type": "ARMSOLAR", "zone": "center", "count": 9},
+                                      {"type": "ARMLLT", "zone": "w", "count": 5}],
+                        production={"anti_air": 20, "ground_combat": 60, "constructors": 20})
+        plan = validate_plan(raw, catalog=CATALOG, zones=ZONES,
+                             builders_available=1, coverage=coverage)
+        self.assertEqual(len(plan["construction"]), 2)
+        # 1 + 2 = 3 new work over one builder (4): fits.
+        with self.assertRaises(PlanError):
+            raw2 = valid_raw(construction=[{"type": "ARMSOLAR", "zone": "center", "count": 9},
+                                           {"type": "ARMLLT", "zone": "w", "count": 8}],
+                             production={"anti_air": 20, "ground_combat": 60, "constructors": 20})
+            validate_plan(raw2, catalog=CATALOG, zones=ZONES,
+                          builders_available=1, coverage=coverage)
 
 
 class DeficitArbitrationTests(unittest.TestCase):

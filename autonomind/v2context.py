@@ -40,7 +40,13 @@ from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
 #: arbiter charging the full target sum while the executor only ever built
 #: the deficit.  Additive and backwards compatible: readers of older contexts
 #: keep working (the fields simply are not there).
-CONTEXT_SCHEMA_VERSION = 3
+#: 4 separates the allowed TARGET total (``max_target_count``) from the new-
+#: work budget after the fix2 control series showed the model requesting
+#: legitimate targets of 9..13 (whose deficits fit the budget) and having 41
+#: plans rejected whole because the schema still read ``count`` as a per-entry
+#: new-work limit.  Additive and backwards compatible: readers of older
+#: contexts keep working (the fields simply are not there).
+CONTEXT_SCHEMA_VERSION = 4
 
 #: Hard serialization budget for the context (characters). The v1 LLM plan
 #: request serialises its state compactly; 12k chars is a comparable bound
@@ -392,6 +398,7 @@ def _construction_options(catalog: dict[str, Any] | None,
     keeps the conservative target-sum reading.
     """
     from .v2plan import CONSTRUCTION_LOAD_PER_BUILDER  # local import: v2plan imports this module
+    from .v2plan import MAX_CONSTRUCTION_TARGET
     types = sorted(structure_types(catalog, side)) if catalog else None
     buildable: list[str] | None = None
     if isinstance(build_targets, dict) and build_targets:
@@ -402,6 +409,7 @@ def _construction_options(catalog: dict[str, Any] | None,
         "buildable_types": buildable,
         "builders": builders,
         "load_per_builder": CONSTRUCTION_LOAD_PER_BUILDER,
+        "max_target_count": MAX_CONSTRUCTION_TARGET,
     }
     if builders is not None:
         options["max_new_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
@@ -416,10 +424,14 @@ def _construction_options(catalog: dict[str, Any] | None,
                            "those are the structures the executor can actually place, a type outside "
                            "buildable_types is only recorded as a production intent and never built; "
                            "count is the TARGET total for the type including what is already built, "
-                           "started or tasked -- covered_by_type shows what already counts toward "
-                           "each type; the SUM of new work (count minus covered) across all "
-                           "construction entries must not exceed max_new_count, the capacity of the "
-                           "known builders -- exceeding it rejects the plan (insufficient_builders); "
+                           "started or tasked (1..max_target_count); covered_by_type shows what "
+                           "already counts toward each type; the budget constrains the NEW work "
+                           "(count minus covered), summed across all construction entries in plan "
+                           "order, which must not exceed max_new_count, the capacity of the known "
+                           "builders -- exceeding it rejects the plan (insufficient_builders); a "
+                           "target above 8 is legitimate when its deficit fits the budget, but a "
+                           "target above max_target_count is rejected (construction_count_out_of_"
+                           "range) and a zero count is rejected (construction_count_zero); "
                            "when situation.economy_saturated is true the reserves are full: extra "
                            "extractors/solar add almost nothing, prefer defense and military within "
                            "the budget")
@@ -430,8 +442,11 @@ def _construction_options(catalog: dict[str, Any] | None,
                            "prefer construction_options.buildable_types for construction entries: "
                            "those are the structures the executor can actually place, a type outside "
                            "buildable_types is only recorded as a production intent and never built; "
-                           "count is the target total including built and started structures; "
-                           "the sum of all construction counts must not exceed max_new_count; "
+                           "count is the TARGET total for the type including built, started and "
+                           "tasked structures (1..max_target_count); the budget constrains the NEW "
+                           "work (count minus what is already covered), summed across all "
+                           "construction entries, which must not exceed max_new_count; a target "
+                           "above max_target_count is rejected and a zero count is rejected; "
                            "when situation.economy_saturated is true the reserves are full: extra "
                            "extractors/solar add almost nothing, prefer defense and military within "
                            "the budget")
