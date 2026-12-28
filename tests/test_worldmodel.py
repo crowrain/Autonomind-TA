@@ -224,5 +224,111 @@ class PurityTests(unittest.TestCase):
         self.assertEqual(progress[0]["remaining"], 1)  # 3 requested, 2 already exist/under way
 
 
+# ---------------------------------------------------------------------------
+# Catalogue-driven classification (constructor/structure identification)
+# ---------------------------------------------------------------------------
+
+CATALOGUE = {"types": [
+    {"type": "ARMCOM", "side": "ARM", "speed": 78643, "name": "Commander",
+     "builds": ["ARMSOLAR", "ARMMEX", "ARMLAB"]},
+    {"type": "ARMCK", "side": "ARM", "speed": 52428, "name": "Tech Level 1",
+     "builds": ["ARMSOLAR", "ARMMEX", "ARMLAB"]},
+    {"type": "ARMACK", "side": "ARM", "speed": 60000, "name": "Tech Level 2",
+     "builds": ["ARMSOLAR", "ARMALAB"]},
+    {"type": "ARMCA", "side": "ARM", "speed": 50000, "name": "Tech Level 1",
+     "builds": ["ARMSOLAR", "ARMALAB"]},
+    {"type": "ARMROCK", "side": "ARM", "speed": 78643, "name": "Rocket Kbot",
+     "builds": []},
+    {"type": "ARMPW", "side": "ARM", "speed": 117964, "name": "Infantry Kbot",
+     "builds": []},
+    {"type": "ARMSOLAR", "side": "ARM", "speed": 0, "name": "Produces Energy",
+     "builds": []},
+    {"type": "ARMMEX", "side": "ARM", "speed": 0, "name": "Extracts Metal",
+     "builds": []},
+    {"type": "ARMLAB", "side": "ARM", "speed": 0, "name": "Produces Kbots",
+     "builds": ["ARMCK", "ARMPW", "ARMROCK"]},
+    {"type": "CORCOM", "side": "CORE", "speed": 70123, "name": "Commander",
+     "builds": ["CORSOLAR"]},
+    {"type": "CORSOLAR", "side": "CORE", "speed": 0, "name": "Produces Energy",
+     "builds": []},
+]}
+
+
+class CatalogueClassificationTests(unittest.TestCase):
+    def test_constructor_types_come_from_builds_not_name_suffixes(self):
+        from autonomind.worldmodel import constructor_types
+        constructors = constructor_types(CATALOGUE)
+        # Commanders and construction K-bots build structures.
+        self.assertIn("ARMCOM", constructors)
+        self.assertIn("ARMCK", constructors)
+        # Advanced constructors the suffix heuristic misses are included.
+        self.assertIn("ARMACK", constructors)
+        self.assertIn("ARMCA", constructors)
+        self.assertIn("CORCOM", constructors)
+        # Combat K-bots with a "CK" suffix build nothing: not constructors.
+        self.assertNotIn("ARMROCK", constructors)
+        # Factories build units, not structures: not constructors.
+        self.assertNotIn("ARMLAB", constructors)
+        # Mobile combat units are not constructors.
+        self.assertNotIn("ARMPW", constructors)
+        self.assertNotIn("ARMROCK", constructors)
+
+    def test_structure_types_use_speed_and_optional_side_filter(self):
+        from autonomind.worldmodel import structure_types
+        all_structures = structure_types(CATALOGUE)
+        self.assertEqual(all_structures, {"ARMSOLAR", "ARMMEX", "ARMLAB", "CORSOLAR"})
+        arm_only = structure_types(CATALOGUE, "ARM")
+        self.assertEqual(arm_only, {"ARMSOLAR", "ARMMEX", "ARMLAB"})
+        self.assertNotIn("CORSOLAR", arm_only)
+        # An unusable catalogue yields the empty set, never a guess.
+        self.assertEqual(structure_types(None), set())
+        self.assertEqual(structure_types({}), set())
+
+    def test_builders_available_counts_catalogue_constructors(self):
+        model = WorldModel("run-cat", catalog=CATALOGUE)
+        model.update(observation(0, [
+            own(1, "ARMCOM"), own(2, "ARMCK"), own(3, "ARMROCK"),
+            {"id": 4, "type": "ARMSOLAR", "owner": 0, "position": [600, 0, 520],
+             "health": 200, "build": 100},
+        ]))
+        # ARMCOM + ARMCK are constructors; ARMROCK (combat, "CK" suffix) is
+        # not; the solar collector is a structure, not a builder.
+        self.assertEqual(model.builders_available(), 2)
+
+    def test_builders_available_falls_back_to_suffix_without_catalogue(self):
+        model = WorldModel("run-nocat")
+        model.update(observation(0, [own(1, "ARMCOM"), own(2, "ARMCK"), own(3, "ARMROCK")]))
+        # Legacy heuristic: every "CK"/"COM" suffix counts (the known flaw).
+        self.assertEqual(model.builders_available(), 3)
+
+    def test_ready_combat_excludes_structures_and_constructors_with_catalogue(self):
+        model = WorldModel("run-cat2", catalog=CATALOGUE)
+        model.update(observation(0, [
+            own(1, "ARMCOM"), own(2, "ARMCK"), own(3, "ARMROCK"), own(4, "ARMPW"),
+            {"id": 5, "type": "ARMSOLAR", "owner": 0, "position": [600, 0, 520],
+             "health": 200, "build": 100},
+        ]))
+        # Only the mobile non-constructor units are combat: ARMROCK + ARMPW.
+        self.assertEqual(model.ready_combat_units(), 2)
+
+    def test_ready_combat_without_catalogue_keeps_legacy_behaviour(self):
+        model = WorldModel("run-nocat2")
+        model.update(observation(0, [
+            own(1, "ARMCOM"), own(3, "ARMROCK"), own(4, "ARMPW"),
+            {"id": 5, "type": "ARMSOLAR", "owner": 0, "position": [600, 0, 520],
+             "health": 200, "build": 100},
+        ]))
+        # Legacy behaviour kept for catalogue-less callers, with both known
+        # miscounts: ARMROCK is excluded by the "CK" suffix (it is combat),
+        # and the ARMSOLAR structure is counted as combat.  ARMCOM does not.
+        self.assertEqual(model.ready_combat_units(), 2)  # ARMPW + ARMSOLAR
+
+    def test_zero_builders_is_a_known_zero_with_a_catalogue(self):
+        model = WorldModel("run-zero", catalog=CATALOGUE)
+        model.update(observation(0, [own(3, "ARMROCK"), own(4, "ARMPW")]))
+        # Combat units only: the builder count is a known zero, not unknown.
+        self.assertEqual(model.builders_available(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

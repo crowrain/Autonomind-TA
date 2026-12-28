@@ -11,14 +11,20 @@ from autonomind.v2plan import (Arbiter, PlanError, arbitrate_construction, fixed
                                plan_to_v1_config, reserve_units, validate_plan)
 
 CATALOG = {
-    "ARMCOM": {"name": "Arm Commander", "builds": ["ARMLLT", "ARMPW"], "speed": 0},
-    "ARMCK": {"name": "Arm Construction K-bot", "builds": [], "speed": 50},
-    "ARMEX": {"name": "Arm Metal Extractor", "builds": [], "speed": 0},
-    "ARMSOLAR": {"name": "Arm Solar Collector", "builds": [], "speed": 0},
-    "ARMLAB": {"name": "Arm Laboratory", "builds": ["ARMCK", "ARMPW"], "speed": 0},
-    "ARMPW": {"name": "Arm Plasma Bot", "builds": [], "speed": 40, "weapons": ["BLAH"]},
-    "ARMLLT": {"name": "Arm Light Laser Tower", "builds": [], "speed": 0},
-    "ARMJETH": {"name": "Anti-Air Kbot", "builds": [], "speed": 55},
+    # Realistic OA catalogue semantics: structures have speed 0; a
+    # constructor is a unit whose builds contain structures.
+    "ARMCOM": {"name": "Arm Commander", "side": "ARM", "speed": 78643,
+               "builds": ["ARMLLT", "ARMEX", "ARMSOLAR", "ARMLAB"]},
+    "ARMCK": {"name": "Arm Construction K-bot", "side": "ARM", "speed": 52428,
+              "builds": ["ARMLLT", "ARMEX"]},
+    "ARMEX": {"name": "Arm Metal Extractor", "side": "ARM", "speed": 0, "builds": []},
+    "ARMSOLAR": {"name": "Arm Solar Collector", "side": "ARM", "speed": 0, "builds": []},
+    "ARMLAB": {"name": "Arm Laboratory", "side": "ARM", "speed": 0,
+               "builds": ["ARMCK", "ARMPW"]},
+    "ARMPW": {"name": "Arm Plasma Bot", "side": "ARM", "speed": 40, "builds": [],
+              "weapons": ["BLAH"]},
+    "ARMLLT": {"name": "Arm Light Laser Tower", "side": "ARM", "speed": 0, "builds": []},
+    "ARMJETH": {"name": "Anti-Air Kbot", "side": "ARM", "speed": 55, "builds": []},
 }
 
 ZONES = ("nw", "n", "ne", "w", "center", "e", "sw", "s", "se")
@@ -329,6 +335,106 @@ class ConstructionArbitrationTests(unittest.TestCase):
         accepted, deferred = arbitrate_construction(plan, arbiter, "plan-2", builders_available=2)
         self.assertEqual(accepted, [])
         self.assertTrue(deferred[0]["deferred_reason"].startswith("claimed_by:plan:plan-1"))
+
+
+# ---------------------------------------------------------------------------
+# Builder counting, zero-builders feasibility and the side restriction
+# ---------------------------------------------------------------------------
+
+BUILDER_CATALOG = {
+    "ARMCOM": {"name": "Arm Commander", "side": "ARM", "speed": 78643,
+               "builds": ["ARMLLT", "ARMEX"]},
+    "ARMCK": {"name": "Arm Construction K-bot", "side": "ARM", "speed": 52428,
+              "builds": ["ARMEX"]},
+    "ARMACK": {"name": "Advanced Construction K-bot", "side": "ARM", "speed": 60000,
+               "builds": ["ARMEX"]},
+    # Combat K-bot: the "CK" suffix would miscount it as a builder.
+    "ARMROCK": {"name": "Rocket Kbot", "side": "ARM", "speed": 78643, "builds": []},
+    "ARMEX": {"name": "Arm Metal Extractor", "side": "ARM", "speed": 0, "builds": []},
+    "ARMLLT": {"name": "Arm Light Laser Tower", "side": "ARM", "speed": 0, "builds": []},
+    "ARMSOLAR": {"name": "Arm Solar Collector", "side": "ARM", "speed": 0, "builds": []},
+    "ARMLAB": {"name": "Arm Laboratory", "side": "ARM", "speed": 0, "builds": ["ARMCK"]},
+}
+
+
+def own_snapshot(types_build):
+    """Snapshot whose ``own`` map holds (id, type) pairs as completed units."""
+    return {"tick": 0, "threats": [], "commander": {"health": 3000, "status": "active"},
+            "own": {str(unit_id): {"type": typ, "status": "active", "build": 100,
+                                   "position": [500.0, 0.0, 500.0]}
+                    for unit_id, typ in types_build}}
+
+
+class BuilderCountTests(unittest.TestCase):
+    def test_zero_builders_is_a_known_zero(self):
+        from autonomind.v2plan import _snapshot_builders
+        snapshot = own_snapshot([(1, "ARMROCK"), (2, "ARMPW")])
+        # A non-empty own map without constructors yields a known zero (PR #77
+        # semantics), never conflated with unknown.
+        self.assertEqual(_snapshot_builders(snapshot, BUILDER_CATALOG), 0)
+
+    def test_empty_own_map_is_unknown_not_zero(self):
+        from autonomind.v2plan import _snapshot_builders
+        self.assertIsNone(_snapshot_builders({}, BUILDER_CATALOG))
+        self.assertIsNone(_snapshot_builders({"own": {}}, BUILDER_CATALOG))
+
+    def test_catalogue_counting_excludes_combat_and_includes_advanced(self):
+        from autonomind.v2plan import _snapshot_builders
+        snapshot = own_snapshot([(1, "ARMCOM"), (2, "ARMCK"), (3, "ARMROCK"), (4, "ARMACK")])
+        # ARMROCK builds nothing (combat); ARMACK is a real constructor.
+        # The catalogue count is 3, the suffix count would be 4.
+        self.assertEqual(_snapshot_builders(snapshot, BUILDER_CATALOG), 3)
+        # Without a catalogue the legacy suffix heuristic counts ARMROCK too.
+        self.assertEqual(_snapshot_builders(snapshot), 4)
+
+    def test_fixed_plan_with_zero_builders_is_feasible_without_construction(self):
+        snapshot = own_snapshot([(1, "ARMROCK")])
+        snapshot["commander"] = {"health": 0, "status": "dead"}
+        plan = fixed_plan("offense", snapshot, catalog=BUILDER_CATALOG, zones=ZONES,
+                          build_targets={"metal": "ARMEX", "energy": "ARMSOLAR",
+                                         "factory": "ARMLAB", "defense": "ARMLLT"})
+        # Zero builders: no construction entries (the arbiter would defer
+        # them anyway) and the plan re-validates cleanly.
+        self.assertEqual(plan["construction"], [])
+        validate_plan(plan, catalog=BUILDER_CATALOG, zones=ZONES, builders_available=0)
+        # No constructor share can be produced without builders.
+        self.assertEqual(plan["production"]["constructors"], 0)
+
+    def test_fixed_plan_with_builders_keeps_construction(self):
+        snapshot = own_snapshot([(1, "ARMCOM"), (2, "ARMCK")])
+        plan = fixed_plan("offense", snapshot, catalog=BUILDER_CATALOG, zones=ZONES,
+                          build_targets={"metal": "ARMEX", "energy": "ARMSOLAR",
+                                         "factory": "ARMLAB", "defense": "ARMLLT"})
+        self.assertEqual(len(plan["construction"]), 4)
+
+
+class SideRestrictionTests(unittest.TestCase):
+    SIDE_CATALOG = {
+        "ARMEX": {"name": "Arm Metal Extractor", "side": "ARM", "speed": 0, "builds": []},
+        "CORFUS": {"name": "Core Fusion Plant", "side": "CORE", "speed": 0, "builds": []},
+        "NOSIDE": {"name": "Record Without Side", "speed": 0, "builds": []},
+    }
+
+    def _raw(self, typ):
+        return valid_raw(construction=[{"type": typ, "zone": "center", "count": 1}],
+                         production={"anti_air": 0, "ground_combat": 100, "constructors": 0})
+
+    def test_wrong_side_type_rejected_whole(self):
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(self._raw("CORFUS"), catalog=self.SIDE_CATALOG, zones=ZONES, side="ARM")
+        self.assertEqual(ctx.exception.reason, "wrong_side_type:CORFUS")
+
+    def test_own_side_type_passes(self):
+        plan = validate_plan(self._raw("ARMEX"), catalog=self.SIDE_CATALOG, zones=ZONES, side="ARM")
+        self.assertEqual(plan["construction"][0]["type"], "ARMEX")
+
+    def test_record_without_side_field_cannot_be_side_checked(self):
+        plan = validate_plan(self._raw("NOSIDE"), catalog=self.SIDE_CATALOG, zones=ZONES, side="ARM")
+        self.assertEqual(plan["construction"][0]["type"], "NOSIDE")
+
+    def test_side_none_keeps_legacy_behaviour(self):
+        plan = validate_plan(self._raw("CORFUS"), catalog=self.SIDE_CATALOG, zones=ZONES)
+        self.assertEqual(plan["construction"][0]["type"], "CORFUS")
 
 
 if __name__ == "__main__":

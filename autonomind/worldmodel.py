@@ -66,6 +66,92 @@ class WorldModelError(ValueError):
     """The observation cannot be reduced to a world snapshot."""
 
 
+# --------------------------------------------------------------------- catalogue
+#
+# Type classification comes from the game catalogue, not from name suffixes.
+# The OA catalogue records carry ``speed`` (0 for structures) and ``builds``
+# (the types a unit can construct).  A constructor is a unit whose ``builds``
+# contain at least one structure: this identifies the commander and the
+# construction K-bots exactly, and excludes combat K-bots whose names merely
+# end in "CK" (ARMROCK "Rocket Kbot" has an empty ``builds`` list and cannot
+# build anything) as well as factories (they build units, not structures).
+# Suffix heuristics miss real constructors too (ARMACK, ARMCA, the T2
+# air constructors), so the catalogue is the only reliable source.
+
+def _catalogue_records(catalog: Any) -> dict[str, Any] | None:
+    """Flat {TYPE: record} view of a catalogue, or None when unusable.
+
+    Accepts both the flat mapping the v2 modules use and OA's raw
+    ``{"types": [records]}`` format (the engine normalises anyway; this keeps
+    the helpers safe against a raw catalogue).
+    """
+    if not isinstance(catalog, dict) or not catalog:
+        return None
+    types = catalog.get("types")
+    if isinstance(types, list):
+        flat: dict[str, Any] = {}
+        for record in types:
+            if isinstance(record, dict) and isinstance(record.get("type"), str):
+                flat[record["type"].upper()] = record
+        return flat or None
+    return catalog
+
+
+def is_structure_type(catalog: Any, typ: str) -> bool:
+    """True when the catalogue lists ``typ`` as a structure (speed 0)."""
+    records = _catalogue_records(catalog)
+    if records is None:
+        return False
+    record = records.get(str(typ).upper())
+    return isinstance(record, dict) and record.get("speed") == 0
+
+
+def is_constructor_type(catalog: Any, typ: str) -> bool:
+    """True when the catalogue lists ``typ`` as able to build structures."""
+    records = _catalogue_records(catalog)
+    if records is None:
+        return False
+    record = records.get(str(typ).upper())
+    if not isinstance(record, dict):
+        return False
+    builds = record.get("builds")
+    if not isinstance(builds, list) or not builds:
+        return False
+    return any(is_structure_type(records, built) for built in builds
+               if isinstance(built, str))
+
+
+def structure_types(catalog: Any, side: str | None = None) -> set[str]:
+    """Catalogue structure types (speed 0), optionally filtered by side.
+
+    A record without a ``side`` field cannot be side-checked and is included
+    (the catalogue of the installed game is the authority; an unusable
+    catalogue yields the empty set, never a guess).
+    """
+    records = _catalogue_records(catalog)
+    if records is None:
+        return set()
+    wanted = side.upper() if isinstance(side, str) and side else None
+    out: set[str] = set()
+    for typ, record in records.items():
+        if not isinstance(record, dict) or record.get("speed") != 0:
+            continue
+        if wanted is not None:
+            record_side = record.get("side")
+            if isinstance(record_side, str) and record_side.upper() != wanted:
+                continue
+        out.add(str(typ).upper())
+    return out
+
+
+def constructor_types(catalog: Any) -> set[str]:
+    """Catalogue types that can construct structures (commanders, K-bots)."""
+    records = _catalogue_records(catalog)
+    if records is None:
+        return set()
+    return {str(typ).upper() for typ in records if is_constructor_type(records, typ)}
+
+
 def _position(unit: dict[str, Any]) -> tuple[float, float] | None:
     pos = unit.get("position")
     if isinstance(pos, list) and len(pos) >= 3 and all(type(v) in (int, float) for v in pos[:3]):
@@ -122,7 +208,8 @@ class WorldModel:
                  event_window: int = 200, damage_window: int = 20,
                  threat_decay_ticks: int = THREAT_DECAY_TICKS,
                  enemy_stale_ticks: int = ENEMY_STALE_TICKS,
-                 commander_type: str = "ARMCOM"):
+                 commander_type: str = "ARMCOM",
+                 catalog: dict[str, Any] | None = None):
         if not isinstance(run_id, str) or not run_id:
             raise WorldModelError("run_id is required")
         self.run_id = run_id
@@ -132,6 +219,10 @@ class WorldModel:
         self.threat_decay_ticks = max(1, threat_decay_ticks)
         self.enemy_stale_ticks = max(1, enemy_stale_ticks)
         self.commander_type = commander_type.upper()
+        # Optional flat {TYPE: record} catalogue: when present, builder and
+        # combat counts are classified by the game data (builds/speed) instead
+        # of the name-suffix heuristic.
+        self._catalog = catalog if isinstance(catalog, dict) and catalog else None
         self._seq = 0
         self._active_tick = 0
         self._last_tick: int | None = None
@@ -609,20 +700,44 @@ class WorldModel:
         return result
 
     def builders_available(self) -> int:
-        """Completed constructor units currently known (commander + K-bots)."""
+        """Completed constructor units currently known (commander + K-bots).
+
+        With a catalogue, constructor status comes from the game data (a unit
+        that builds structures), so combat K-bots whose names end in "CK"
+        (ARMROCK) are not miscounted and advanced constructors (ARMACK, ARMCA,
+        T2 air constructors) are not missed.  Without a catalogue the legacy
+        name-suffix heuristic is the fallback.
+        """
         count = 0
         for record in self._own.values():
-            if record["status"] == "active" and record.get("build") == 100 \
-                    and record["type"].endswith(("COM", "CK")):
+            if record["status"] != "active" or record.get("build") != 100:
+                continue
+            typ = record["type"]
+            if self._catalog is not None:
+                if is_constructor_type(self._catalog, typ):
+                    count += 1
+            elif typ.endswith(("COM", "CK")):
                 count += 1
         return count
 
     def ready_combat_units(self) -> int:
-        """Completed non-constructor, non-structure combat units."""
+        """Completed non-constructor, non-structure combat units.
+
+        With a catalogue, structures (speed 0) and constructors are excluded
+        by game data; without one, only the constructor name suffix is
+        excluded (structures may then be miscounted — the catalogue is the
+        authority and the engine always passes it).
+        """
         count = 0
         for record in self._own.values():
-            if record["status"] == "active" and record.get("build") == 100 \
-                    and not record["type"].endswith(("COM", "CK")) \
-                    and record.get("position") is not None:
+            if record["status"] != "active" or record.get("build") != 100:
+                continue
+            typ = record["type"]
+            if self._catalog is not None:
+                if is_constructor_type(self._catalog, typ) or is_structure_type(self._catalog, typ):
+                    continue
+            elif typ.endswith(("COM", "CK")):
+                continue
+            if record.get("position") is not None:
                 count += 1
         return count

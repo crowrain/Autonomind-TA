@@ -18,14 +18,25 @@ from autonomind.v2engine import V2Engine, V2EngineError, replay_v2_decisions
 from autonomind.v2plan import normalize_catalog
 
 CATALOG = {
-    "ARMCOM": {"name": "Arm Commander", "builds": ["ARMLLT"], "speed": 0},
-    "ARMCK": {"name": "Arm Construction K-bot", "builds": [], "speed": 50},
-    "ARMEX": {"name": "Arm Metal Extractor", "builds": [], "speed": 0},
-    "ARMSOLAR": {"name": "Arm Solar Collector", "builds": [], "speed": 0},
-    "ARMLAB": {"name": "Arm Laboratory", "builds": ["ARMCK"], "speed": 0},
-    "ARMPW": {"name": "Arm Plasma Bot", "builds": [], "speed": 40, "weapons": ["BLAH"]},
-    "ARMLLT": {"name": "Arm Light Laser Tower", "builds": [], "speed": 0},
-    "ARMJETH": {"name": "Anti-Air Kbot", "builds": [], "speed": 55},
+    # Realistic OA catalogue semantics: structures have speed 0; a
+    # constructor is a unit whose builds contain structures; ARMROCK
+    # ("Rocket Kbot") is a combat unit despite the "CK" suffix and builds
+    # nothing; the CORE records exercise the side restriction.
+    "ARMCOM": {"name": "Arm Commander", "side": "ARM", "speed": 78643,
+               "builds": ["ARMLLT", "ARMEX", "ARMSOLAR", "ARMLAB"]},
+    "ARMCK": {"name": "Arm Construction K-bot", "side": "ARM", "speed": 52428,
+              "builds": ["ARMLLT", "ARMEX"]},
+    "ARMEX": {"name": "Arm Metal Extractor", "side": "ARM", "speed": 0, "builds": []},
+    "ARMSOLAR": {"name": "Arm Solar Collector", "side": "ARM", "speed": 0, "builds": []},
+    "ARMLAB": {"name": "Arm Laboratory", "side": "ARM", "speed": 0, "builds": ["ARMCK"]},
+    "ARMPW": {"name": "Arm Plasma Bot", "side": "ARM", "speed": 40, "builds": [],
+              "weapons": ["BLAH"]},
+    "ARMLLT": {"name": "Arm Light Laser Tower", "side": "ARM", "speed": 0, "builds": []},
+    "ARMJETH": {"name": "Anti-Air Kbot", "side": "ARM", "speed": 55, "builds": []},
+    "ARMROCK": {"name": "Rocket Kbot", "side": "ARM", "speed": 78643, "builds": []},
+    "CORCK": {"name": "Core Construction Bot", "side": "CORE", "speed": 58982,
+              "builds": ["CORLLT"]},
+    "CORLLT": {"name": "Core Light Laser Tower", "side": "CORE", "speed": 0, "builds": []},
 }
 
 PROFILE = {"base_url": "http://10.0.0.5:8080/v1", "model": "test-model", "timeout": 5,
@@ -437,6 +448,86 @@ class CatalogNormalizationTests(unittest.TestCase):
         self.assertIsNone(normalize_catalog(None))
         self.assertIsNone(normalize_catalog({"types": []}))
         self.assertIsNone(normalize_catalog("nonsense"))
+
+
+class RejectionObservabilityTests(unittest.TestCase):
+    """Rejections must say *why* and *what* — the smoke runs could not answer
+    what the model had proposed (rejections carried only reason codes)."""
+
+    def test_rejected_schema_plan_is_journaled_with_bounded_proposal(self):
+        # The smoke run's unknown_unit_type:ARMBATL — a type the model cannot
+        # know when the context offers no catalogue.  The proposal is now kept.
+        raw = llm_plan_raw(construction=[{"type": "ARMBATL", "zone": "center", "count": 1}])
+        engine = make_engine(request_fn=immediate_ok(raw))
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: any(d["status"] == "rejected" for d in decisions(recs)),
+                             engine, [observation(120)])
+        rejected = [d for d in decisions(records)
+                    if d["status"] == "rejected" and d["reason"] == "unknown_unit_type:ARMBATL"]
+        self.assertTrue(rejected, f"expected the schema rejection, got {decisions(records)}")
+        proposal = rejected[0].get("proposal")
+        self.assertIsInstance(proposal, str)
+        self.assertIn("ARMBATL", proposal)
+        self.assertLessEqual(len(proposal), 1200)
+        engine.close()
+
+    def test_rejected_proposal_excerpt_is_bounded(self):
+        from autonomind.v2engine import _proposal_excerpt
+        huge = {"construction": [{"type": "X" * 5000, "zone": "center", "count": 1}]}
+        self.assertLessEqual(len(_proposal_excerpt(huge)), 1200)
+        # Non-serialisable proposals fall back to str() and stay bounded.
+        obj = object()
+        self.assertLessEqual(len(_proposal_excerpt(obj)), 1200)
+        self.assertTrue(_proposal_excerpt(obj).startswith("<object"))
+
+    def test_expired_rejection_records_arrival_latency(self):
+        # Pace impact must be measurable from the journal: the response
+        # arrived 5000 ticks after the request, the window was 120 ticks.
+        profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 120}
+        gate = threading.Event()
+        engine = make_engine(request_fn=blocking_request(gate), profile=profile)
+        engine.step(observation(0))  # request at tick 0
+        gate.set()
+        wait_in_flight(engine)
+        result = engine.step(observation(5000))
+        rejected = [d for d in decisions(result["records"])
+                    if d["status"] == "rejected" and d["reason"] == "expired_on_arrival"]
+        self.assertTrue(rejected)
+        self.assertEqual(rejected[0]["arrival_latency_ticks"], 5000)
+        self.assertEqual(rejected[0]["valid_ticks"], 120)
+        engine.close()
+
+    def test_wrong_side_type_plan_is_rejected_by_the_engine(self):
+        # The context offers ARM structures only; a CORE type is not buildable
+        # by this player and is rejected whole with a stable code.
+        raw = llm_plan_raw(construction=[{"type": "CORLLT", "zone": "center", "count": 1}])
+        engine = make_engine(request_fn=immediate_ok(raw))
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: any(d["status"] == "rejected" for d in decisions(recs)),
+                             engine, [observation(120)])
+        rejected = [d for d in decisions(records)
+                    if d["status"] == "rejected" and d["reason"] == "wrong_side_type:CORLLT"]
+        self.assertTrue(rejected, f"expected the side rejection, got {decisions(records)}")
+        engine.close()
+
+    def test_zero_builders_fixed_plan_is_feasible_and_applied(self):
+        # Commander and K-bots gone: the fixed plan must stay feasible (no
+        # construction entries) instead of crashing the validator or ordering
+        # impossible work.
+        units = [{"id": 7, "type": "ARMPW", "owner": 0, "position": [500, 0, 500],
+                  "health": 300, "build": 100}]
+        engine = make_engine(planner="fixed")
+        result = engine.step(observation(0, units=units))
+        self.assertEqual(result["plan_source"], "fixed")
+        self.assertEqual(result["plan"]["construction"], [])
+        self.assertIsNotNone(result["apply"]["config"])
+        engine.close()
+
+    def test_instruction_names_the_catalogue_and_the_builder_budget(self):
+        from autonomind.v2engine import V2_INSTRUCTION
+        self.assertIn("construction_options.types", V2_INSTRUCTION)
+        self.assertIn("max_total_count", V2_INSTRUCTION)
+        self.assertIn("never invent a type", V2_INSTRUCTION)
 
 
 class RealPolicyIntegrationTests(unittest.TestCase):
