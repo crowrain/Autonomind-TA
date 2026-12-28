@@ -204,6 +204,16 @@ class ConstructionOptionsTests(unittest.TestCase):
                          options["builders"] * options["load_per_builder"])
         self.assertIn("max_total_count", options["rule"])
 
+    def test_construction_rule_demands_exact_type_spelling(self):
+        # The control battle's unknown_unit_type rejections were near-miss
+        # tokens (ARMRADAR for ARMRAD, ARMAMAAP for ARMAAP): the rule must
+        # tell the model to copy the listed strings exactly.  The validator
+        # stays strict either way — this only sharpens the entry.
+        context = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        rule = context["construction_options"]["rule"]
+        self.assertIn("exactly", rule)
+        self.assertIn("ARMRAD", rule)
+
     def test_without_catalogue_types_stay_unknown(self):
         context = build_context(calm_snapshot(), style="offense")
         options = context["construction_options"]

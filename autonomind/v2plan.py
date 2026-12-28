@@ -166,7 +166,8 @@ def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
     if builders_available is not None and \
             total_construct > builders_available * CONSTRUCTION_LOAD_PER_BUILDER:
         raise PlanError("insufficient_builders",
-                        "Construction load exceeds available builders")
+                        f"Construction load {total_construct} exceeds "
+                        f"{builders_available} builder(s) x {CONSTRUCTION_LOAD_PER_BUILDER}")
 
     production = _percent_group(plan["production"], PRODUCTION_KEYS, "production")
     if production["constructors"] > 0 and builders_available == 0:

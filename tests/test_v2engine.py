@@ -354,6 +354,56 @@ class ConstructionInjectionTests(unittest.TestCase):
         self.assertEqual([task for task in executor.tasks.values() if task.unit_type == "ARMPW"], [])
         engine.close()
 
+    def test_executor_own_tasks_deduplicate_plan_construction(self):
+        # Control battle 2026-12-28: the executor's needs-driven tasks and the
+        # plan's injected tasks duplicated the same type (lab rebuilds plus
+        # three LLM-plan injections) and fought over the few builders until
+        # tasks failed on attempt limits.  The plan's count is the TARGET
+        # total including started work, so the executor's own active tasks
+        # count towards it: only the deficit is injected, and the dedup is
+        # observable in the journal record.
+        from autonomind.policy import BuildTask
+        executor = FakeExecutor()
+        executor.tasks["build-001"] = BuildTask("build-001", "metal", "ARMEX", 0)
+        raw = llm_plan_raw(construction=[{"type": "ARMEX", "zone": "center", "count": 2},
+                                         {"type": "ARMLAB", "zone": "center", "count": 1}])
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor)
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: e._active_plan is not None and e._plan_source == "llm",
+                             engine, [observation(120)])
+        # ARMEX: target 2, executor already has 1 active task -> inject 1.
+        injected_metal = [task for task in executor.tasks.values()
+                          if task.unit_type == "ARMEX" and task.task_id.startswith("v2build")]
+        self.assertEqual(len(injected_metal), 1)
+        # ARMLAB: the executor has no such task -> the full count is injected.
+        injected_lab = [task for task in executor.tasks.values() if task.unit_type == "ARMLAB"]
+        self.assertEqual(len(injected_lab), 1)
+        construction_records = [record["data"] for record in records
+                                if record["kind"] == "v2_construction"]
+        self.assertTrue(any(record.get("deduped_existing", {}).get("ARMEX") == 1
+                            for record in construction_records),
+                        f"expected the dedup record, got {construction_records}")
+        engine.close()
+
+    def test_completed_executor_tasks_do_not_deduplicate(self):
+        # A finished task is not started work: the target is still open and
+        # the injection must cover it (the structure itself is counted via
+        # the snapshot, not the retired task).
+        from autonomind.policy import BuildTask
+        executor = FakeExecutor()
+        task = BuildTask("build-001", "metal", "ARMEX", 0)
+        task.status = "done"
+        executor.tasks["build-001"] = task
+        raw = llm_plan_raw(construction=[{"type": "ARMEX", "zone": "center", "count": 1}])
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor)
+        engine.step(observation(0))
+        poll_until(lambda recs, e: e._active_plan is not None and e._plan_source == "llm",
+                   engine, [observation(120)])
+        injected = [task for task in executor.tasks.values()
+                    if task.unit_type == "ARMEX" and task.task_id.startswith("v2build")]
+        self.assertEqual(len(injected), 1)
+        engine.close()
+
 
 class ReplayTests(unittest.TestCase):
     def _write_journal(self, path, records):
@@ -497,6 +547,50 @@ class RejectionObservabilityTests(unittest.TestCase):
         self.assertEqual(rejected[0]["valid_ticks"], 120)
         engine.close()
 
+    def test_insufficient_builders_rejection_records_builder_counts(self):
+        # Two builders (ARMCOM + ARMCK) carry a budget of 8; the model
+        # proposes 9.  The rejection carries both builder counts so the
+        # journal alone tells model over-budgeting apart from a world change.
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 5},
+                                         {"type": "ARMSOLAR", "zone": "center", "count": 4}])
+        engine = make_engine(request_fn=immediate_ok(raw))
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: any(d["status"] == "rejected" for d in decisions(recs)),
+                             engine, [observation(120)])
+        rejected = [d for d in decisions(records) if d.get("reason") == "insufficient_builders"]
+        self.assertTrue(rejected, f"expected the budget rejection, got {decisions(records)}")
+        self.assertEqual(rejected[0]["builders_at_request"], 2)
+        self.assertEqual(rejected[0]["builders_now"], 2)
+        self.assertIn("9", rejected[0]["error"])
+        engine.close()
+
+    def test_insufficient_builders_shows_world_change_since_request(self):
+        # A plan that fit the budget at request time (2 builders, sum 6 <= 8)
+        # but arrived after a builder was lost: the rejection shows both
+        # counts, so the temporal mismatch is visible without re-running.
+        # This is the control battle's v2p-0045 shape (sum 8 at request,
+        # rejected on arrival with one builder left).
+        gate = threading.Event()
+
+        def gated_request(profile, context):
+            gate.wait(timeout=10)
+            return llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 6}]), \
+                {"latency_ms": 5}
+
+        engine = make_engine(request_fn=gated_request)
+        engine.step(observation(0))  # request at tick 0, two builders in the world
+        gate.set()
+        wait_in_flight(engine)
+        lone_commander = [{"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500],
+                           "health": 3000, "build": 100}]
+        result = engine.step(observation(120, units=lone_commander))
+        rejected = [d for d in decisions(result["records"])
+                    if d.get("reason") == "insufficient_builders"]
+        self.assertTrue(rejected, f"got {decisions(result['records'])}")
+        self.assertEqual(rejected[0]["builders_at_request"], 2)
+        self.assertEqual(rejected[0]["builders_now"], 1)
+        engine.close()
+
     def test_wrong_side_type_plan_is_rejected_by_the_engine(self):
         # The context offers ARM structures only; a CORE type is not buildable
         # by this player and is rejected whole with a stable code.
@@ -527,7 +621,11 @@ class RejectionObservabilityTests(unittest.TestCase):
         from autonomind.v2engine import V2_INSTRUCTION
         self.assertIn("construction_options.types", V2_INSTRUCTION)
         self.assertIn("max_total_count", V2_INSTRUCTION)
-        self.assertIn("never invent a type", V2_INSTRUCTION)
+        # The type-spelling guidance: the control battle showed the model
+        # inventing near-miss tokens (ARMRADAR for ARMRAD); the instruction
+        # must demand exact copies, and the validator stays strict either way.
+        self.assertIn("never invented or extended", V2_INSTRUCTION)
+        self.assertIn("copied exactly as spelled", V2_INSTRUCTION)
 
 
 class RealPolicyIntegrationTests(unittest.TestCase):
@@ -580,24 +678,67 @@ class RealPolicyIntegrationTests(unittest.TestCase):
             # Mirror the baseline loop order: engine step, then executor decide.
             engine.step(self._observation(0, [commander]), [], {})
             policy.decide(self._observation(0, [commander]), {})
+            records: list = []
+            end = time.monotonic() + 3.0
+            while engine._plan_source != "llm" and time.monotonic() < end:
+                result = engine.step(self._observation(120, [commander]), [], {})
+                records.extend(result["records"])
+                policy.decide(self._observation(120, [commander]), {})
+                time.sleep(0.01)
+            self.assertEqual(engine._plan_source, "llm")
+            # The executor's needs logic already created its own ARMMEX task
+            # (metal role, build_sequence head).  The plan's count is the
+            # TARGET total including started work, so the injection must NOT
+            # duplicate it: two competing ARMMEX tasks over one builder is the
+            # thrashing the control battle (2026-12-28) paid for.
+            v2_tasks = [task for task in policy.tasks.values()
+                        if task.task_id.startswith("v2build")]
+            self.assertEqual(v2_tasks, [])
+            own_metal = [task for task in policy.tasks.values()
+                         if task.unit_type == "ARMMEX" and task.status in ("pending", "assigned")]
+            self.assertEqual(len(own_metal), 1)
+            # The dedup is observable in the journal record, not silent.
+            construction_records = [rec["data"] for rec in records
+                                    if rec["kind"] == "v2_construction"]
+            self.assertTrue(any(rec.get("deduped_existing", {}).get("ARMMEX") == 1
+                                for rec in construction_records),
+                            f"expected the dedup record, got {construction_records}")
+            # The plan's knobs reached the executor within v1 limits.
+            self.assertIn("attack_group", policy.config)
+            self.assertTrue(2 <= policy.config["attack_group"] <= 8)
+            self.assertTrue(1 <= policy.config["factory_queue"] <= 5)
+            self.assertTrue(1 <= policy.config["max_builders"] <= 3)
+            # The executor still decides with the plan applied.
+            decision = policy.decide(self._observation(240, [commander]), {})
+            self.assertIsInstance(decision.actions, list)
+        finally:
+            engine.close()
+
+    def test_plan_construction_is_injected_when_the_executor_has_no_such_task(self):
+        # A tower (defense role) is not in the executor's needs sequence: the
+        # plan's construction target must still become a real task, so the
+        # dedup never silences genuinely new work.
+        policy = self._policy()
+        commander = {"id": 1, "type": "ARMCOM", "owner": 0, "position": [100, 0, 100],
+                     "health": 3000, "build": 100, "order": None}
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 1}])
+        engine = V2Engine(run_id="real-tower", style="offense", profile=PROFILE,
+                          planner="llm", catalog=self.OA_CATALOG, executor=policy,
+                          request_fn=immediate_ok(raw))
+        try:
+            engine.step(self._observation(0, [commander]), [], {})
+            policy.decide(self._observation(0, [commander]), {})
             end = time.monotonic() + 3.0
             while engine._plan_source != "llm" and time.monotonic() < end:
                 engine.step(self._observation(120, [commander]), [], {})
                 policy.decide(self._observation(120, [commander]), {})
                 time.sleep(0.01)
             self.assertEqual(engine._plan_source, "llm")
-            # The plan's construction target became a task in the real policy.
             v2_tasks = [task for task in policy.tasks.values()
                         if task.task_id.startswith("v2build")]
             self.assertEqual(len(v2_tasks), 1)
-            self.assertEqual(v2_tasks[0].unit_type, "ARMMEX")
-            self.assertEqual(v2_tasks[0].role, "metal")
-            # The plan's knobs reached the executor within v1 limits.
-            self.assertIn("attack_group", policy.config)
-            self.assertTrue(2 <= policy.config["attack_group"] <= 8)
-            self.assertTrue(1 <= policy.config["factory_queue"] <= 5)
-            self.assertTrue(1 <= policy.config["max_builders"] <= 3)
-            # The executor still decides with the injected tasks present.
+            self.assertEqual(v2_tasks[0].unit_type, "ARMLLT")
+            self.assertEqual(v2_tasks[0].role, "defense")
             decision = policy.decide(self._observation(240, [commander]), {})
             self.assertTrue(any(item["task_id"].startswith("v2build")
                                 for item in decision.tasks))
