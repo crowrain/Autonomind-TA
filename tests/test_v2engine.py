@@ -404,6 +404,61 @@ class ConstructionInjectionTests(unittest.TestCase):
         self.assertEqual(len(injected), 1)
         engine.close()
 
+    def test_replaced_plan_cancel_is_journalled(self):
+        # An unstarted task of a replaced plan must not disappear silently
+        # (the control battle's v2build-0006/0008/0009 vanished on replacement
+        # without records): the cancellation is a journalled preemption.
+        executor = FakeExecutor()
+        plan1 = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 1}])
+        plan2 = llm_plan_raw(construction=[{"type": "ARMSOLAR", "zone": "center", "count": 1}],
+                             phase="defense", objective="preserve_base")
+        responses = iter([plan1, plan2])
+
+        def seq_request(profile, context):
+            return next(responses), {"latency_ms": 5}
+
+        profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 3600}
+        engine = make_engine(request_fn=seq_request, executor=executor, profile=profile)
+        engine.step(observation(0))  # request 1 at tick 0
+        wait_in_flight(engine)
+        engine.step(observation(120))  # plan 1 accepted and applied
+        injected = [task.task_id for task in executor.tasks.values()
+                    if task.task_id.startswith("v2build")]
+        self.assertEqual(len(injected), 1)
+        engine.step(observation(240, units=[commander_at(2500)]))  # critical -> request 2
+        wait_in_flight(engine)
+        result = engine.step(observation(360))  # plan 2 accepted -> replaces plan 1
+        cancelled = [record["data"] for record in result["records"]
+                     if record["kind"] == "v2_construction" and record["data"].get("cancelled")]
+        self.assertTrue(cancelled, f"expected a cancellation record, got {result['records']}")
+        self.assertEqual(cancelled[0]["cancelled"], injected)
+        self.assertNotIn(injected[0], executor.tasks)  # the task is really freed
+        self.assertTrue(any(d["status"] == "accepted" for d in decisions(result["records"])))
+        engine.close()
+
+    def test_expired_plan_cancel_is_journalled(self):
+        # Same guarantee on the expiry path: the falling-back engine frees the
+        # expired plan's unstarted work and says so in the journal.
+        executor = FakeExecutor()
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 1}])
+        profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 120}
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor, profile=profile)
+        engine.step(observation(0))  # request at tick 0
+        wait_in_flight(engine)
+        engine.step(observation(120))  # accepted, valid until 240
+        injected = [task.task_id for task in executor.tasks.values()
+                    if task.task_id.startswith("v2build")]
+        self.assertEqual(len(injected), 1)
+        result = engine.step(observation(240))  # validity ends -> expiry + fallback
+        expired = [d for d in decisions(result["records"]) if d["status"] == "expired"]
+        self.assertTrue(expired)
+        cancelled = [record["data"] for record in result["records"]
+                     if record["kind"] == "v2_construction" and record["data"].get("cancelled")]
+        self.assertTrue(cancelled, f"expected a cancellation record, got {result['records']}")
+        self.assertEqual(cancelled[0]["cancelled"], injected)
+        self.assertNotIn(injected[0], executor.tasks)
+        engine.close()
+
 
 class ReplayTests(unittest.TestCase):
     def _write_journal(self, path, records):

@@ -313,7 +313,12 @@ class V2Engine:
                                      "reason": "plan_expired" if was_llm else "fixed_plan_renewed",
                                      "valid_until": self._valid_until_tick}})
             self._release_plan_claims()
-            self._cancel_injections_for(None)
+            cancelled = self._cancel_injections_for(None)
+            if cancelled:
+                records.append({"kind": "v2_construction",
+                                "data": {"tick": tick, "plan_id": self._active_plan_id,
+                                         "created": [], "cancelled": cancelled,
+                                         "production_targets": [], "deduped_existing": {}}})
             self._active_plan = None
             self._active_plan_id = None
         valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
@@ -321,7 +326,8 @@ class V2Engine:
                               build_targets=self._build_targets())
         source = "fallback_fixed" if self._plan_source == "llm" else "fixed"
         self._register_plan(fallback, source, tick=tick,
-                            valid_until=tick + valid_ticks if self.profile else tick + 3600)
+                            valid_until=tick + valid_ticks if self.profile else tick + 3600,
+                            records=records)
         records.append({"kind": "v2_plan_decision",
                         "data": {"tick": tick, "plan_id": self._active_plan_id,
                                  "status": "fallback", "reason": source,
@@ -425,7 +431,7 @@ class V2Engine:
             self.logger(f"v2: plan {plan_id} rejected ({error.reason})")
             return
         self._register_plan(plan, "llm", plan_id=plan_id, tick=tick,
-                            valid_until=tick + valid_ticks)
+                            valid_until=tick + valid_ticks, records=records)
         records.append({"kind": "v2_plan_decision",
                         "data": {"tick": tick, "plan_id": plan_id, "status": "accepted",
                                  "plan": plan, "valid_until": self._valid_until_tick,
@@ -433,7 +439,8 @@ class V2Engine:
         self.logger(f"v2: plan {plan_id} accepted @ tick {tick}")
 
     def _register_plan(self, plan: dict[str, Any], source: str, *, tick: int,
-                       valid_until: int, plan_id: str | None = None) -> None:
+                       valid_until: int, plan_id: str | None = None,
+                       records: list[dict[str, Any]] | None = None) -> None:
         if plan_id is None:
             self._plan_counter += 1
             plan_id = f"v2p-{self._plan_counter:04d}"
@@ -441,8 +448,16 @@ class V2Engine:
         if previous_id is not None and previous_id != plan_id:
             # A replaced plan stops owning its reservations and its unstarted
             # work; the preemption is observable (arbiter events, records).
+            # The cancellation is journalled like the _apply path: an unstarted
+            # task of a replaced plan must not disappear silently (the control
+            # battle's v2build-0006/0008/0009 vanished here without records).
             self.arbiter.release(f"plan:{previous_id}")
-            self._cancel_injections_for(plan_id)
+            cancelled = self._cancel_injections_for(plan_id)
+            if cancelled and records is not None:
+                records.append({"kind": "v2_construction",
+                                "data": {"tick": tick, "plan_id": previous_id,
+                                         "created": [], "cancelled": cancelled,
+                                         "production_targets": [], "deduped_existing": {}}})
         self._active_plan = plan
         self._active_plan_id = plan_id
         self._plan_source = source
