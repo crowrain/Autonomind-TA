@@ -26,7 +26,8 @@ import json
 from typing import Any
 
 from .knowledge import KNOWLEDGE_CHECKED, KNOWLEDGE_VERSION, relevant_rules
-from .worldmodel import ZONE_NAMES
+from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
+                         structure_types)
 
 CONTEXT_SCHEMA_VERSION = 1
 
@@ -157,12 +158,16 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                   catalog: dict[str, Any] | None = None,
                   knowledge_enabled: bool = True,
                   max_chars: int = DEFAULT_MAX_CHARS,
-                  current_v1: dict[str, Any] | None = None) -> dict[str, Any]:
+                  current_v1: dict[str, Any] | None = None,
+                  side: str | None = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
     ``{plan_id, tick, phase, objective, priorities, source, valid_until}``.
     ``current_v1`` carries the live v1 output fields for separate comparison.
+    ``side`` (e.g. "ARM") filters the construction catalogue offered to the
+    planner: the validator rejects the other side's types, so the context
+    must not offer them either.
     """
     if not isinstance(snapshot, dict) or "tick" not in snapshot:
         raise ContextError("Snapshot is required")
@@ -218,13 +223,37 @@ def build_context(snapshot: dict[str, Any], *, style: str,
     own = snapshot.get("own") or {}
     army_by_type: dict[str, int] = {}
     ready_combat = 0
-    for record in own.values():
-        typ = str(record.get("type", ""))
-        if record.get("status") != "active" or record.get("build") != 100:
-            continue
-        army_by_type[typ] = army_by_type.get(typ, 0) + 1
-        if not typ.endswith(("COM", "CK")):
+    builders = 0
+    if not catalog:
+        # Legacy heuristic without a catalogue: by_type keeps every completed
+        # own unit (as before); builders are the COM/CK-suffixed entries and
+        # ready_combat everything else.
+        for record in own.values():
+            typ = str(record.get("type", ""))
+            if record.get("status") != "active" or record.get("build") != 100:
+                continue
+            army_by_type[typ] = army_by_type.get(typ, 0) + 1
+            if not typ.endswith(("COM", "CK")):
+                ready_combat += 1
+        builders = sum(count for typ, count in army_by_type.items()
+                       if typ.endswith(("COM", "CK")))
+    else:
+        # Catalogue classification (game data is authoritative): constructors
+        # are builders; structures belong to the base section; the army lists
+        # mobile non-constructor units only.  Combat K-bots whose names end
+        # in "CK" (ARMROCK) are not miscounted as builders.
+        for record in own.values():
+            typ = str(record.get("type", ""))
+            if record.get("status") != "active" or record.get("build") != 100:
+                continue
+            if is_constructor_type(catalog, typ):
+                builders += 1
+                continue
+            if is_structure_type(catalog, typ):
+                continue
+            army_by_type[typ] = army_by_type.get(typ, 0) + 1
             ready_combat += 1
+    construction_options = _construction_options(catalog, side, builders)
     construction = snapshot.get("construction") or {}
     base_section = {
         "complete": construction.get("complete") or {},
@@ -232,8 +261,7 @@ def build_context(snapshot: dict[str, Any], *, style: str,
         "production_queues": snapshot.get("production_queues") or {},
     }
     army_section = {"ready_combat": ready_combat, "by_type": dict(sorted(army_by_type.items())),
-                    "builders": sum(count for typ, count in army_by_type.items()
-                                    if typ.endswith(("COM", "CK")))}
+                    "builders": builders}
 
     context: dict[str, Any] = {
         "schema": {"version": CONTEXT_SCHEMA_VERSION,
@@ -249,6 +277,7 @@ def build_context(snapshot: dict[str, Any], *, style: str,
         "enemies": enemies_section,
         "economy": economy,
         "army": army_section,
+        "construction_options": construction_options,
         "base": base_section,
         "losses": {"by_type": snapshot.get("losses") or {},
                    "damage_without_visible_source": snapshot.get("damage_without_visible_source", 0)},
@@ -292,6 +321,33 @@ def build_context(snapshot: dict[str, Any], *, style: str,
         raise ContextError("Context exceeds its budget even after trimming")
     del trimmed_history, trimmed_threats
     return context
+
+
+def _construction_options(catalog: dict[str, Any] | None,
+                          side: str | None, builders: int) -> dict[str, Any]:
+    """Construction feasibility facts the validator enforces (stage-5/6).
+
+    The model cannot comply with rules it cannot see: the closed schema limits
+    construction types to the catalogue and the total count to the builder
+    capacity (``CONSTRUCTION_LOAD_PER_BUILDER`` per builder).  Both facts are
+    part of the context so a plan is judged against rules the planner knew.
+    Without a catalogue the type list stays unknown (None) — never a guess.
+    """
+    from .v2plan import CONSTRUCTION_LOAD_PER_BUILDER  # local import: v2plan imports this module
+    types = sorted(structure_types(catalog, side)) if catalog else None
+    options: dict[str, Any] = {
+        "types": types,
+        "builders": builders,
+        "load_per_builder": CONSTRUCTION_LOAD_PER_BUILDER,
+    }
+    if builders is not None:
+        options["max_total_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
+    options["rule"] = ("construction types must come from construction_options.types; "
+                       "count is the target total including built and started structures; "
+                       "the sum of all construction counts must not exceed max_total_count")
+    if types is None:
+        options["types_note"] = "catalogue unavailable: construction types unknown"
+    return options
 
 
 def serialize_context(context: dict[str, Any]) -> str:

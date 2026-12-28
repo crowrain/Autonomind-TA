@@ -56,8 +56,11 @@ V2_INSTRUCTION = (
     "objective (one of preserve_base, destroy_enemy_base, map_control, economic_superiority), "
     "priorities (object with economy, defense, army, recon; integers 0..100 summing to exactly 100), "
     "commander (object: mode protected|mobile, allow_expansion true|false), "
-    "construction (list of at most 8 entries {type, zone, count 1..8}; type from the catalogue, "
-    "zone from the listed zones; count is the TARGET total including what is already built or started), "
+    "construction (list of at most 8 entries {type, zone, count 1..8}; type must be one of "
+    "construction_options.types — the buildable structures of this side from the game catalogue, "
+    "never invent a type; zone from the listed zones; count is the TARGET total including what is "
+    "already built or started; the SUM of all construction counts must not exceed "
+    "construction_options.max_total_count, which is the capacity of the known builders), "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
     "army (object: stance defensive|aggressive, reserve_percent integer 0..95, allow_counterattack true|false), "
     "replan_on (list of up to 6 of commander_damaged, factory_destroyed, enemy_withdrawal, plan_expired, "
@@ -68,9 +71,30 @@ V2_INSTRUCTION = (
     "A plan that is impossible or contradictory is rejected whole. /no_think"
 )
 
+#: Maximum length of a rejected proposal excerpt kept in the journal for
+#: diagnostics (the model's plan output is not a secret; its reasoning is
+#: never recorded, and the excerpt stays bounded).
+REJECTED_PROPOSAL_MAX_CHARS = 1200
+
 
 class V2EngineError(ValueError):
     pass
+
+
+def _proposal_excerpt(raw: Any) -> str:
+    """Bounded serialisation of a rejected plan proposal for the journal.
+
+    Diagnostics need to know *what* the model proposed when a plan is
+    rejected (the smoke runs could not answer this: rejections carried only
+    reason codes).  The proposal is the model's plan output — not a secret
+    and not internal reasoning — but it stays bounded and is never treated
+    as a plan: only the journal reads it.
+    """
+    try:
+        text = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        text = str(raw)
+    return text[:REJECTED_PROPOSAL_MAX_CHARS]
 
 
 def _default_request(profile: dict[str, Any], context: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -104,7 +128,8 @@ class V2Engine:
                  planner: str = "fixed", catalog: dict[str, Any] | None = None,
                  zones: tuple[str, ...] | None = None, executor: Any = None,
                  request_fn: Callable[[dict[str, Any], dict[str, Any]], tuple[Any, dict[str, Any]]] | None = None,
-                 logger: Callable[[str], None] | None = None):
+                 logger: Callable[[str], None] | None = None,
+                 side: str = "ARM"):
         if style not in ("defense", "offense"):
             raise V2EngineError("Unknown survival style")
         if planner not in ("fixed", "llm"):
@@ -113,6 +138,10 @@ class V2Engine:
             raise V2EngineError("The llm planner requires a profile")
         self.run_id = run_id
         self.style = style
+        # The survival scenarios are ARM-only; the side restricts construction
+        # types to what this player can actually build (the validator rejects
+        # the other side's types, so the context must not offer them).
+        self.side = side
         self.profile = validate_profile(profile) if profile else None
         self.planner = planner
         # OA returns {"types": [records]}; the v2 modules use {TYPE: record}.
@@ -121,7 +150,7 @@ class V2Engine:
         self.executor = executor
         self.request_fn = request_fn or _default_request
         self.logger = logger or (lambda message: None)
-        self.world = WorldModel(run_id)
+        self.world = WorldModel(run_id, catalog=self.catalog)
         self.arbiter = Arbiter()
         self._plan_counter = 0
         self._active_plan: dict[str, Any] | None = None
@@ -304,7 +333,7 @@ class V2Engine:
         self._plan_counter += 1
         plan_id = f"v2p-{self._plan_counter:04d}"
         context = build_context(snapshot, style=self.style, plan_history=self._plan_history,
-                                zones=self.zones, catalog=self.catalog,
+                                zones=self.zones, catalog=self.catalog, side=self.side,
                                 current_v1=self._current_v1)
         serialized = serialize_context(context)
         self.context_chars_last = len(serialized)
@@ -361,19 +390,26 @@ class V2Engine:
         # Expired on arrival.
         valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
         if tick > meta.get("requested_at_tick", tick) + valid_ticks:
+            requested_at = meta.get("requested_at_tick")
             records.append({"kind": "v2_plan_decision",
                             "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": "expired_on_arrival", "metrics": metrics}})
+                                     "reason": "expired_on_arrival",
+                                     "arrival_latency_ticks": (tick - requested_at
+                                                               if type(requested_at) is int else None),
+                                     "valid_ticks": valid_ticks,
+                                     "metrics": metrics}})
             self.logger(f"v2: plan {plan_id} rejected (expired_on_arrival)")
             return
         try:
             plan = validate_plan(raw, catalog=self.catalog, zones=self.zones,
                                  builders_available=self.world.builders_available(),
+                                 side=self.side,
                                  ready_combat=self.world.ready_combat_units())
         except PlanError as error:
             records.append({"kind": "v2_plan_decision",
                             "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
                                      "reason": error.reason, "error": str(error)[:300],
+                                     "proposal": _proposal_excerpt(raw),
                                      "metrics": metrics}})
             self.logger(f"v2: plan {plan_id} rejected ({error.reason})")
             return

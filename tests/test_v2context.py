@@ -14,14 +14,24 @@ from autonomind.v2context import (AVAILABLE_ZONES, ContextError, build_context,
 from autonomind.worldmodel import WorldModel
 
 CATALOG = {
-    "ARMCOM": {"name": "Arm Commander", "builds": ["ARMLLT", "ARMPW"], "speed": 0},
-    "ARMCK": {"name": "Arm Construction K-bot", "builds": [], "speed": 50},
-    "ARMPW": {"name": "Arm Plasma Bot", "builds": [], "speed": 40, "weapons": ["BLAH"]},
-    "ARMJETH": {"name": "Anti-Air Kbot", "builds": [], "speed": 55},
-    "CORCK": {"name": "Core Construction Bot", "builds": [], "speed": 45},
-    "CORV": {"name": "Core Video Unit", "builds": [], "speed": 0},
-    "ARMAATA": {"name": "Arm Fighter", "builds": [], "speed": 200},
-    "CORBOMB": {"name": "Core Bomber", "builds": [], "speed": 180},
+    # Realistic OA catalogue semantics: structures have speed 0; a
+    # constructor is a unit whose builds contain structures; ARMROCK
+    # ("Rocket Kbot") is a combat unit despite the "CK" suffix and builds
+    # nothing (the name-suffix heuristic would miscount it as a builder).
+    "ARMCOM": {"name": "Arm Commander", "side": "ARM", "speed": 78643,
+               "builds": ["ARMPW", "ARMEX"]},
+    "ARMCK": {"name": "Arm Construction K-bot", "side": "ARM", "speed": 50,
+              "builds": ["ARMEX"]},
+    "ARMPW": {"name": "Arm Plasma Bot", "side": "ARM", "speed": 40, "builds": [],
+              "weapons": ["BLAH"]},
+    "ARMEX": {"name": "Arm Metal Extractor", "side": "ARM", "speed": 0, "builds": []},
+    "ARMJETH": {"name": "Anti-Air Kbot", "side": "ARM", "speed": 55, "builds": []},
+    "ARMROCK": {"name": "Rocket Kbot", "side": "ARM", "speed": 78643, "builds": []},
+    "CORCK": {"name": "Core Construction Bot", "side": "CORE", "speed": 45,
+              "builds": ["CORV"]},
+    "CORV": {"name": "Core Video Unit", "side": "CORE", "speed": 0, "builds": []},
+    "ARMAATA": {"name": "Arm Fighter", "side": "ARM", "speed": 200, "builds": []},
+    "CORBOMB": {"name": "Core Bomber", "side": "CORE", "speed": 180, "builds": []},
 }
 
 
@@ -164,6 +174,79 @@ class DistinguishabilityTests(unittest.TestCase):
         context = build_context(calm_snapshot(), style="defense", catalog=CATALOG)
         self.assertEqual(set(context["zones"]), set(AVAILABLE_ZONES))
         self.assertTrue(context["zones"]["center"]["known"])
+
+
+class ConstructionOptionsTests(unittest.TestCase):
+    """The context must offer the same feasibility facts the validator enforces.
+
+    The smoke runs rejected plans with ``unknown_unit_type`` (the model had
+    no catalogue to choose from) and ``insufficient_builders`` (the builder
+    capacity rule was nowhere visible).  Both facts now live in the context.
+    """
+
+    def test_construction_options_list_side_structures(self):
+        context = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        options = context["construction_options"]
+        # ARM structures of the fixture catalogue, sorted and deterministic.
+        self.assertEqual(options["types"], ["ARMEX"])
+        self.assertNotIn("CORV", options["types"])  # the other side is not offered
+
+    def test_side_filter_selects_the_other_side(self):
+        context = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="CORE")
+        self.assertEqual(context["construction_options"]["types"], ["CORV"])
+
+    def test_capacity_matches_the_validator_rule(self):
+        context = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        options = context["construction_options"]
+        self.assertEqual(options["builders"], 2)  # ARMCOM + ARMCK
+        self.assertEqual(options["load_per_builder"], 4)
+        self.assertEqual(options["max_total_count"],
+                         options["builders"] * options["load_per_builder"])
+        self.assertIn("max_total_count", options["rule"])
+
+    def test_without_catalogue_types_stay_unknown(self):
+        context = build_context(calm_snapshot(), style="offense")
+        options = context["construction_options"]
+        self.assertIsNone(options["types"])
+        self.assertIn("types_note", options)
+        # The legacy suffix count still feeds the capacity (ARMCOM + ARMCK).
+        self.assertEqual(options["builders"], 2)
+        self.assertEqual(options["max_total_count"], 8)
+
+    def test_army_section_excludes_structures_and_constructors(self):
+        model = WorldModel("ctx-army")
+        snapshot = model.update(observation(0, [
+            {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500], "health": 3000, "build": 100},
+            {"id": 2, "type": "ARMCK", "owner": 0, "position": [520, 0, 500], "health": 400, "build": 100},
+            {"id": 3, "type": "ARMROCK", "owner": 0, "position": [540, 0, 510], "health": 300, "build": 100},
+            {"id": 4, "type": "ARMPW", "owner": 0, "position": [560, 0, 510], "health": 300, "build": 100},
+            {"id": 5, "type": "ARMEX", "owner": 0, "position": [580, 0, 520], "health": 500, "build": 100},
+        ]))
+        context = build_context(snapshot, style="offense", catalog=CATALOG, side="ARM")
+        army = context["army"]
+        # ARMROCK is combat (not a builder); ARMPW is combat; the ARMEX
+        # structure belongs to the base section, not the army.
+        self.assertEqual(army["by_type"], {"ARMROCK": 1, "ARMPW": 1})
+        self.assertEqual(army["ready_combat"], 2)
+        self.assertEqual(army["builders"], 2)
+        self.assertEqual(context["construction_options"]["builders"], 2)
+        # Structures remain visible in the base section.
+        self.assertIn("ARMEX", context["base"]["complete"])
+
+    def test_army_section_legacy_behaviour_without_catalogue(self):
+        snapshot = calm_snapshot()  # ARMCOM + ARMCK + ARMPW, no catalogue
+        context = build_context(snapshot, style="offense")
+        army = context["army"]
+        # Legacy: by_type keeps every completed own unit; builders are the
+        # COM/CK-suffixed entries; ready_combat everything else.
+        self.assertEqual(army["by_type"], {"ARMCK": 1, "ARMCOM": 1, "ARMPW": 1})
+        self.assertEqual(army["ready_combat"], 1)
+        self.assertEqual(army["builders"], 2)
+
+    def test_construction_options_are_deterministic(self):
+        first = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        second = build_context(calm_snapshot(), style="offense", catalog=CATALOG, side="ARM")
+        self.assertEqual(first["construction_options"], second["construction_options"])
 
 
 if __name__ == "__main__":

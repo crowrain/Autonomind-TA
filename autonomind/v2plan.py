@@ -20,6 +20,7 @@ import math
 from typing import Any
 
 from .v2context import anti_air_types
+from .worldmodel import constructor_types
 
 PLAN_SCHEMA_VERSION = 2
 
@@ -94,8 +95,15 @@ def _percent_group(value: Any, keys: tuple[str, ...], what: str) -> dict[str, in
 
 def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
                   zones: Any = None, builders_available: int | None = None,
-                  ready_combat: int | None = None) -> dict[str, Any]:
+                  ready_combat: int | None = None,
+                  side: str | None = None) -> dict[str, Any]:
     """Validate one raw plan against the closed schema and the world.
+
+    ``side`` (e.g. "ARM") restricts construction types to the player's side
+    when catalogue records carry a ``side`` field: the other side's units are
+    not buildable by this player, so such a plan is infeasible and is
+    rejected whole (``wrong_side_type:<type>``).  Records without a ``side``
+    field cannot be side-checked and pass this check.
 
     Returns a normalised plan (canonical key order, upper-cased types).
     Raises :class:`PlanError` with a stable reason code on any violation.
@@ -143,6 +151,12 @@ def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
             raise PlanError(f"unknown_zone:{zone}", f"Zone {zone!r} is not available")
         if catalog is not None and typ not in catalog:
             raise PlanError(f"unknown_unit_type:{typ}", f"Type {typ} is not in the game catalogue")
+        if catalog is not None and side is not None:
+            record = catalog.get(typ)
+            record_side = record.get("side") if isinstance(record, dict) else None
+            if isinstance(record_side, str) and record_side.upper() != side.upper():
+                raise PlanError(f"wrong_side_type:{typ}",
+                                f"Type {typ} belongs to the {record_side} side, not {side}")
         if (typ, zone) in seen_entries:
             raise PlanError(f"duplicate_construction:{typ}:{zone}",
                             "A repeated plan must not duplicate an order")
@@ -241,8 +255,13 @@ def fixed_plan(style: str, snapshot: dict[str, Any] | None = None, *,
         priorities = {"economy": 30, "defense": 15, "army": 40, "recon": 15}
         stance, reserve = "aggressive", 30
         targets = ["metal", "energy", "factory", "defense"]
+    builders = _snapshot_builders(snapshot, catalog)
     construction = []
-    if build_targets:
+    # A plan with zero known builders cannot order any construction: the
+    # entries would be deferred by the arbiter anyway, and emitting them
+    # would make the fixed plan infeasible (or crash the validator).  The
+    # executor keeps its own construction logic either way.
+    if build_targets and builders != 0:
         for role in targets:
             typ = build_targets.get(role)
             if isinstance(typ, str) and typ:
@@ -252,7 +271,6 @@ def fixed_plan(style: str, snapshot: dict[str, Any] | None = None, *,
     # snapshot) gets zero and its share moves to ground combat.
     from .v2context import anti_air_types
     aa_available = catalog is None or bool(anti_air_types(catalog))
-    builders = _snapshot_builders(snapshot)
     constructors_possible = builders is None or builders > 0
     if style == "defense":
         production = {"anti_air": 20 if aa_available else 0,
@@ -275,15 +293,33 @@ def fixed_plan(style: str, snapshot: dict[str, Any] | None = None, *,
         "replan_on": ["commander_damaged", "factory_destroyed", "enemy_withdrawal", "plan_expired"],
     }
     return validate_plan(plan, catalog=catalog, zones=zones,
-                         builders_available=_snapshot_builders(snapshot))
+                         builders_available=builders)
 
 
-def _snapshot_builders(snapshot: dict[str, Any]) -> int | None:
+def _snapshot_builders(snapshot: dict[str, Any],
+                       catalog: dict[str, Any] | None = None) -> int | None:
+    """Completed constructors in the snapshot, or None when unknown.
+
+    With a catalogue, constructor status comes from the game data (a unit
+    that builds structures), so combat K-bots whose names end in "CK"
+    (ARMROCK) are not miscounted.  Without one, the legacy name-suffix
+    heuristic applies.  An empty ``own`` map means the snapshot carries no
+    own-unit data at all: the count is unknown (None), not zero.  A non-empty
+    ``own`` without constructors yields a known zero — zero is a real value
+    (zero construction budget), never conflated with unknown (PR #77
+    semantics, extended to the fixed-plan generator).
+    """
     own = snapshot.get("own") or {}
-    count = sum(1 for record in own.values()
-                if record.get("status") == "active" and record.get("build") == 100
-                and str(record.get("type", "")).endswith(("COM", "CK")))
-    return count or None
+    if not own:
+        return None
+    if catalog:
+        constructors = constructor_types(catalog)
+        return sum(1 for record in own.values()
+                   if record.get("status") == "active" and record.get("build") == 100
+                   and str(record.get("type", "")).upper() in constructors)
+    return sum(1 for record in own.values()
+               if record.get("status") == "active" and record.get("build") == 100
+               and str(record.get("type", "")).endswith(("COM", "CK")))
 
 
 def reserve_units(ready_combat: int, reserve_percent: int) -> int:
