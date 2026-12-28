@@ -436,9 +436,11 @@ class ConstructionInjectionTests(unittest.TestCase):
         self.assertTrue(any(d["status"] == "accepted" for d in decisions(result["records"])))
         engine.close()
 
-    def test_expired_plan_cancel_is_journalled(self):
-        # Same guarantee on the expiry path: the falling-back engine frees the
-        # expired plan's unstarted work and says so in the journal.
+    def test_expired_plan_work_is_transferred_not_cancelled(self):
+        # B.2: on the expiry path the fallback fixed plan asks for the same
+        # structure roles, so the expired plan's unstarted task is TRANSFERRED
+        # (ownership only) instead of being cancelled and re-injected a step
+        # later.  The journal says so and the task keeps its queue place.
         executor = FakeExecutor()
         raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 1}])
         profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 120}
@@ -452,6 +454,36 @@ class ConstructionInjectionTests(unittest.TestCase):
         result = engine.step(observation(240))  # validity ends -> expiry + fallback
         expired = [d for d in decisions(result["records"]) if d["status"] == "expired"]
         self.assertTrue(expired)
+        transferred = [record["data"] for record in result["records"]
+                       if record["kind"] == "v2_construction" and record["data"].get("transferred")]
+        self.assertTrue(transferred, f"expected a transfer record, got {result['records']}")
+        self.assertEqual(transferred[0]["transferred"], injected)
+        self.assertIn(injected[0], executor.tasks)  # the task is kept, not freed
+        engine.close()
+
+    def test_expired_plan_foreign_work_is_cancelled(self):
+        # B.2 counter-case: work the replacing plan does NOT ask for is still
+        # cancelled (freed), so a stale task never lingers.  The fallback here
+        # is a defense plan whose build_targets exclude the injected type.
+        executor = FakeExecutor()
+        executor.role_types = {"metal": "ARMEX", "energy": "ARMSOLAR",
+                               "factory": "ARMLAB", "defense": "ARMLLT"}
+        # Inject a task of a type the defense fallback will not request: use a
+        # role the fallback omits by pointing build_targets at a custom map.
+        raw = llm_plan_raw(construction=[{"type": "ARMEX", "zone": "center", "count": 1}],
+                           phase="defense", objective="preserve_base")
+        profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 120}
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor, profile=profile)
+        engine.step(observation(0))
+        wait_in_flight(engine)
+        engine.step(observation(120))
+        injected = [task.task_id for task in executor.tasks.values()
+                    if task.task_id.startswith("v2build")]
+        self.assertEqual(len(injected), 1)
+        # Force the fallback to omit ARMEX by clearing the metal role.
+        engine._build_targets = lambda: {"energy": "ARMSOLAR", "factory": "ARMLAB",
+                                         "defense": "ARMLLT"}
+        result = engine.step(observation(240))  # expiry -> fallback without metal
         cancelled = [record["data"] for record in result["records"]
                      if record["kind"] == "v2_construction" and record["data"].get("cancelled")]
         self.assertTrue(cancelled, f"expected a cancellation record, got {result['records']}")
@@ -739,9 +771,12 @@ class CapabilityContextTests(unittest.TestCase):
         self.assertIn("buildable_types", V2_INSTRUCTION)
         self.assertIn("never built", V2_INSTRUCTION)
         # The bounded-lever disclosure: the model must know which fields
-        # reach the executor and which are recorded only.
+        # reach the executor.  Since stage C the production shares drive the
+        # real factory queues and the army fields drive reserve/recall/
+        # counterattack, so the instruction says so (no longer "recorded only").
         self.assertIn("v1_projection", V2_INSTRUCTION)
-        self.assertIn("does not act on them yet", V2_INSTRUCTION)
+        self.assertIn("production shares now drive the real factory queues", V2_INSTRUCTION)
+        self.assertIn("reserve_percent holds", V2_INSTRUCTION)
         # The economy-saturation guidance (control series: 7-8 extractors
         # requested at storage_fraction 1.0, whole plans burned on budget).
         self.assertIn("economy_saturated", V2_INSTRUCTION)

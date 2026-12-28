@@ -36,7 +36,17 @@ PLAN_KEYS = frozenset({"version", "phase", "objective", "priorities", "commander
                        "construction", "production", "army", "replan_on"})
 
 MAX_CONSTRUCTION_ENTRIES = 8
-MAX_CONSTRUCTION_COUNT = 8
+#: Upper bound of one construction entry's ``count``.  Since the unified
+#: deficit semantics (PR #84) ``count`` is the TARGET total for the type --
+#: built + started + tasked + new -- so this limit bounds the target, not
+#: the new work.  The new work a target implies is what the builder budget
+#: constrains (``construction_new_work``); a target above the old per-entry
+#: cap of 8 is legitimate when its deficit fits the budget (the fix2 control
+#: series rejected 40 such plans -- targets 9..13 whose deficits fit -- only
+#: because the schema still read the cap as a new-work limit).  32 is a
+#: generous representation bound: the budget check, not this constant, is
+#: what keeps plans feasible.
+MAX_CONSTRUCTION_TARGET = 32
 MAX_REPLAN_EVENTS = 6
 #: Concurrent construction tasks one builder can carry in a plan window.
 CONSTRUCTION_LOAD_PER_BUILDER = 4
@@ -173,6 +183,22 @@ class ConstructionCoverage:
                                  for (typ, zone), count in sorted(self.by_type_zone.items())},
                 "unsited_by_type": dict(sorted(self.unsited_by_type.items()))}
 
+    @classmethod
+    def from_by_type(cls, by_type: dict[str, int]) -> "ConstructionCoverage":
+        """Rebuild a coverage object from a type-level view (fixtures, replay).
+
+        The zone attribution is not recoverable from a ``by_type`` view, so
+        the coverage carries no zone: exactly what ``construction_new_work``
+        and the budget check read (they consume the type level only).  Used
+        to re-validate recorded rejections against the coverage the context
+        offered at request time.
+        """
+        obj = cls()
+        for typ, count in (by_type or {}).items():
+            if type(count) is int and count > 0 and typ:
+                obj.unsited_by_type[str(typ).upper()] = count
+        return obj
+
 
 def construction_new_work(entries: list[dict[str, Any]],
                           coverage: ConstructionCoverage | None) -> tuple[list[int], dict[str, int]]:
@@ -306,9 +332,19 @@ def validate_plan(raw: Any, *, catalog: dict[str, Any] | None = None,
         if not isinstance(zone, str) or not zone:
             raise PlanError("bad_construction_zone", "construction zone must be a string")
         count = item["count"]
-        if type(count) is not int or not 1 <= count <= MAX_CONSTRUCTION_COUNT:
+        # ``count`` is the TARGET total for the type (built + started +
+        # tasked + new), so the range bounds the target, not the new work;
+        # the builder budget constrains the deficit the target implies
+        # (construction_new_work below).  Zero is rejected with its own
+        # reason: a zero target orders nothing and, for a type already
+        # covered, would read as a demand to demolish -- which the contract
+        # does not offer.  Both rejections stay whole-plan (strictness kept).
+        if count == 0:
+            raise PlanError("construction_count_zero",
+                            "construction count must be at least 1; a zero target orders nothing")
+        if type(count) is not int or count < 0 or count > MAX_CONSTRUCTION_TARGET:
             raise PlanError("construction_count_out_of_range",
-                            f"construction count must be 1..{MAX_CONSTRUCTION_COUNT}")
+                            f"construction count must be an integer 1..{MAX_CONSTRUCTION_TARGET}")
         if zone_list is not None and zone not in zone_list:
             raise PlanError(f"unknown_zone:{zone}", f"Zone {zone!r} is not available")
         if catalog is not None and typ not in catalog:
@@ -511,7 +547,8 @@ def reserve_units(ready_combat: int, reserve_percent: int) -> int:
     return math.ceil(ready_combat * reserve_percent / 100)
 
 
-def plan_to_v1_config(plan: dict[str, Any]) -> dict[str, Any]:
+def plan_to_v1_config(plan: dict[str, Any],
+                      new_work_total: int | None = None) -> dict[str, Any]:
     """Deterministic mapping of a validated plan onto the v1 executor knobs.
 
     This is the compatibility bridge: the v1 executor (SurvivalPolicy) keeps
@@ -519,6 +556,12 @@ def plan_to_v1_config(plan: dict[str, Any]) -> dict[str, Any]:
     already consumes (attack_group, factory_queue, max_builders, risk).  The
     mapping is closed and tested so a plan change produces a predictable
     executor change (stage-4 adapter boundary).
+
+    ``new_work_total`` is the deficit calculation the validator/arbiter/
+    executor already share (``construction_new_work``): the max_builders knob
+    reads the NEW work the plan implies, not the target sum (a target of 11
+    over 7 covered is 4 units of work, not 11).  Without it the target sum is
+    the conservative fallback (the historical reading).
     """
     priorities = plan["priorities"]
     stance = plan["army"]["stance"]
@@ -529,7 +572,8 @@ def plan_to_v1_config(plan: dict[str, Any]) -> dict[str, Any]:
         attack_group -= 1
     attack_group = max(2, min(8, attack_group))
     factory_queue = 3 if priorities["defense"] >= 35 else 5
-    construction_load = sum(entry["count"] for entry in plan["construction"])
+    construction_load = (new_work_total if new_work_total is not None
+                         else sum(entry["count"] for entry in plan["construction"]))
     max_builders = 2 if (priorities["economy"] >= 25 or construction_load >= 3) else 1
     risky = (plan["phase"] in ("offense", "expand", "development")
              and stance == "aggressive"

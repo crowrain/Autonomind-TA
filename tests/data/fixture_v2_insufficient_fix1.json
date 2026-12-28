@@ -1,0 +1,2430 @@
+{
+ "source": "fix1 control series journals (v2-fix1-control-*.jsonl, stand .92, 2026-12-28)",
+ "reconstruction_notes": [
+  "coverage reconstructed at the response moment: last observation at/before the rejection tick (own units with build>0) plus the last decision's pending/assigned tasks, foundation and task deduplicated by the 96 px rule (ConstructionCoverage).",
+  "entries salvaged from the bounded proposal excerpt; unparseable proposals are reported and skipped.",
+  "the deficit rule is unchanged by B.1; this fixture verifies the 53 fix1 rejections still fit builders_now x 4 under the current code."
+ ],
+ "cases": [
+  {
+   "seed": "4242",
+   "tick": 20880,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 1,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMWAR": 1,
+    "ARMMAKR": 1,
+    "ARMROY": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 24240,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 1,
+    "ARMSY": 1,
+    "ARMHAM": 1,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMWAR": 1,
+    "ARMMAKR": 1,
+    "ARMROY": 1,
+    "ARMLLT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 36240,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMJETH": 4,
+    "ARMSY": 1,
+    "ARMROY": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMPW": 1,
+    "ARMMAKR": 1,
+    "ARMLLT": 2,
+    "ARMPT": 1,
+    "ARMWAR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 10,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 60960,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "n",
+     "count": 1
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 5
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 5
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 5,
+    "ARMSOLAR": 5,
+    "ARMLAB": 3,
+    "ARMJETH": 11,
+    "ARMFLEA": 3,
+    "ARMSY": 1,
+    "ARMROY": 2,
+    "ARMSUB": 2,
+    "ARMMAKR": 1,
+    "ARMLLT": 2,
+    "ARMPT": 2,
+    "ARMWAR": 3,
+    "ARMCK": 1,
+    "ARMHAM": 2,
+    "ARMPW": 2,
+    "ARMROCK": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 21000,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMSY": 1,
+    "ARMHAM": 1,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMLLT": 2,
+    "ARMWAR": 1,
+    "ARMROY": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 24720,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 1,
+    "ARMFLEA": 2,
+    "ARMJETH": 1,
+    "ARMLLT": 1,
+    "ARMWAR": 1,
+    "ARMROY": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 27960,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMPW": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMLLT": 1,
+    "ARMWAR": 2,
+    "ARMROY": 1,
+    "ARMPT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 30840,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "nw",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "n",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 3,
+    "ARMSY": 1,
+    "ARMHAM": 3,
+    "ARMSUB": 2,
+    "ARMFLEA": 1,
+    "ARMJETH": 2,
+    "ARMLLT": 1,
+    "ARMWAR": 2,
+    "ARMROY": 1,
+    "ARMPT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 10,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 45720,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "nw",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "w",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 3,
+    "ARMROCK": 4,
+    "ARMSY": 1,
+    "ARMMAKR": 1,
+    "ARMHAM": 5,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMLLT": 2,
+    "ARMROY": 2,
+    "ARMJETH": 3,
+    "ARMPT": 2,
+    "ARMWAR": 3
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 69240,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "e",
+     "count": 4
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 3,
+    "ARMSOLAR": 6,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMPW": 7,
+    "ARMWAR": 10,
+    "ARMSY": 1,
+    "ARMMAKR": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 6,
+    "ARMROCK": 9,
+    "ARMHAM": 9,
+    "ARMLLT": 2,
+    "ARMROY": 2,
+    "ARMJETH": 8,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 77400,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 3,
+    "ARMSOLAR": 6,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMPW": 10,
+    "ARMWAR": 12,
+    "ARMSY": 1,
+    "ARMMAKR": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 6,
+    "ARMROCK": 11,
+    "ARMJETH": 11,
+    "ARMHAM": 12,
+    "ARMLLT": 2,
+    "ARMROY": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 10,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 98400,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "s",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "e",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "s",
+     "count": 1
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "e",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 3,
+    "ARMSOLAR": 6,
+    "ARMLAB": 2,
+    "ARMWAR": 13,
+    "ARMSY": 2,
+    "ARMMAKR": 2,
+    "ARMJETH": 23,
+    "ARMSUB": 2,
+    "ARMFLEA": 7,
+    "ARMROCK": 11,
+    "ARMPW": 8,
+    "ARMHAM": 12,
+    "ARMLLT": 3,
+    "ARMROY": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 1,
+   "new_work_total": 0,
+   "budget": 4,
+   "target_total": 8,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 27000,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMWAR": 2,
+    "ARMROY": 1,
+    "ARMLLT": 2,
+    "ARMPT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 30840,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 3,
+    "ARMROCK": 3,
+    "ARMSY": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMWAR": 2,
+    "ARMROY": 1,
+    "ARMLLT": 1,
+    "ARMPT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 11,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 50040,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMLLT": 4,
+    "ARMSY": 1,
+    "ARMJETH": 13,
+    "ARMSUB": 2,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMHAM": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 5,
+   "budget": 8,
+   "target_total": 17,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 51720,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMLLT": 4,
+    "ARMSY": 1,
+    "ARMJETH": 15,
+    "ARMSUB": 2,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMHAM": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 10,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 53520,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMLLT": 4,
+    "ARMSY": 1,
+    "ARMJETH": 16,
+    "ARMSUB": 2,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMHAM": 2,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 9,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 67920,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMTARG",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMFLAK",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMLLT": 5,
+    "ARMSY": 1,
+    "ARMJETH": 14,
+    "ARMPW": 2,
+    "ARMSUB": 2,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMROCK": 1,
+    "ARMMAKR": 1,
+    "ARMFLEA": 2,
+    "ARMHAM": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 6,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4242",
+   "tick": 93240,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 3,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMJETH": 17,
+    "ARMLLT": 5,
+    "ARMSY": 1,
+    "ARMROCK": 1,
+    "ARMSUB": 2,
+    "ARMCK": 1,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMMAKR": 1,
+    "ARMHAM": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 5,
+   "budget": 8,
+   "target_total": 18,
+   "fits": true
+  },
+  {
+   "seed": "4243",
+   "tick": 46560,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "s",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 2,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 4,
+    "ARMJETH": 4,
+    "ARMWAR": 3,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 20,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 21120,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 7,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMSY": 1,
+    "ARMROY": 1,
+    "ARMHAM": 1,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMWAR": 1,
+    "ARMLLT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 24360,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 7,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMROY": 1,
+    "ARMHAM": 1,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMWAR": 1,
+    "ARMLLT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 27720,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMROY": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 1,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMWAR": 1,
+    "ARMLLT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 41880,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMFLEA": 3,
+    "ARMROY": 2,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMWAR": 1,
+    "ARMJETH": 5,
+    "ARMROCK": 2,
+    "ARMLLT": 2,
+    "ARMPT": 1,
+    "ARMHAM": 2,
+    "ARMPW": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 45000,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMFLEA": 3,
+    "ARMROY": 2,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMWAR": 1,
+    "ARMJETH": 9,
+    "ARMROCK": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2,
+    "ARMHAM": 2,
+    "ARMPW": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 11,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 47400,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 7
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 6
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "nw",
+     "count": 2
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "nw",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMFLEA": 2,
+    "ARMROY": 2,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMWAR": 1,
+    "ARMJETH": 11,
+    "ARMROCK": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2,
+    "ARMHAM": 2,
+    "ARMPW": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 17,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 49440,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 5,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMFLEA": 3,
+    "ARMROY": 2,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMWAR": 1,
+    "ARMJETH": 13,
+    "ARMROCK": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2,
+    "ARMHAM": 2,
+    "ARMPW": 1,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 66360,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 28,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMFLEA": 2,
+    "ARMROY": 3,
+    "ARMSY": 1,
+    "ARMSUB": 3,
+    "ARMMEX": 3,
+    "ARMWAR": 2,
+    "ARMROCK": 2,
+    "ARMLLT": 2,
+    "ARMPW": 1,
+    "ARMHAM": 2,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 9,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 96960,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "e",
+     "count": 5
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "n",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 24,
+    "ARMSOLAR": 6,
+    "ARMROY": 3,
+    "ARMSY": 1,
+    "ARMSUB": 3,
+    "ARMWAR": 4,
+    "ARMMEX": 2,
+    "ARMROCK": 3,
+    "ARMLLT": 4,
+    "ARMHAM": 3,
+    "ARMMAKR": 1,
+    "ARMFLEA": 3,
+    "ARMPW": 1,
+    "ARMLAB": 1
+   },
+   "builders_now": 1,
+   "new_work_total": 2,
+   "budget": 4,
+   "target_total": 7,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 98760,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "n",
+     "count": 3
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "s",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 23,
+    "ARMSOLAR": 5,
+    "ARMROY": 3,
+    "ARMSY": 1,
+    "ARMSUB": 3,
+    "ARMMEX": 2,
+    "ARMROCK": 2,
+    "ARMLLT": 4,
+    "ARMHAM": 3,
+    "ARMMAKR": 1,
+    "ARMFLEA": 1,
+    "ARMWAR": 3,
+    "ARMPW": 1,
+    "ARMLAB": 1
+   },
+   "builders_now": 1,
+   "new_work_total": 1,
+   "budget": 4,
+   "target_total": 6,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 24720,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMLLT": 2,
+    "ARMHAM": 2,
+    "ARMSUB": 1,
+    "ARMFLEA": 1,
+    "ARMJETH": 1,
+    "ARMWAR": 1,
+    "ARMROY": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 27600,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 1,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMWAR": 2,
+    "ARMROY": 1,
+    "ARMPT": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 29880,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 5
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMJETH": 2,
+    "ARMROY": 1,
+    "ARMPT": 1,
+    "ARMWAR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 43800,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 4,
+    "ARMJETH": 5,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 18,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 46200,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "nw",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "n",
+     "count": 1
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "nw",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMJETH": 8,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 48000,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 7
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 6
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "n",
+     "count": 2
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMJETH": 10,
+    "ARMROY": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 16,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 49800,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "w",
+     "count": 8
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "sw",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMSY": 1,
+    "ARMLLT": 1,
+    "ARMJETH": 11,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMROY": 2,
+    "ARMROCK": 3,
+    "ARMHAM": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 9,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 56640,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMJETH": 22,
+    "ARMSY": 1,
+    "ARMLLT": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMPW": 2,
+    "ARMROY": 2,
+    "ARMHAM": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMROCK": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 107040,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "w",
+     "count": 3
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 25,
+    "ARMMEX": 3,
+    "ARMCK": 1,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMMAKR": 2,
+    "ARMSOLAR": 6,
+    "ARMROY": 2,
+    "ARMLAB": 1,
+    "ARMHAM": 1,
+    "ARMPT": 2,
+    "ARMFLEA": 1,
+    "ARMROCK": 1,
+    "ARMLLT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 112200,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 29,
+    "ARMMEX": 3,
+    "ARMCK": 1,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMMAKR": 2,
+    "ARMSOLAR": 6,
+    "ARMROY": 2,
+    "ARMLAB": 1,
+    "ARMHAM": 1,
+    "ARMPT": 2,
+    "ARMFLEA": 1,
+    "ARMROCK": 1,
+    "ARMLLT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 13,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 125040,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 30,
+    "ARMMEX": 3,
+    "ARMCK": 1,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMMAKR": 2,
+    "ARMSOLAR": 6,
+    "ARMROY": 2,
+    "ARMLAB": 1,
+    "ARMHAM": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMFLEA": 1,
+    "ARMLLT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 7,
+   "budget": 8,
+   "target_total": 22,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 126720,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "s",
+     "count": 8
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "nw",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 30,
+    "ARMMEX": 3,
+    "ARMCK": 1,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMMAKR": 2,
+    "ARMSOLAR": 6,
+    "ARMROY": 2,
+    "ARMLAB": 1,
+    "ARMHAM": 2,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMPW": 1,
+    "ARMROCK": 1,
+    "ARMFLEA": 1,
+    "ARMLLT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 9,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 130920,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "n",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "nw",
+     "count": 4
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 32,
+    "ARMMEX": 3,
+    "ARMCK": 1,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMMAKR": 2,
+    "ARMSOLAR": 6,
+    "ARMROY": 2,
+    "ARMLAB": 1,
+    "ARMHAM": 3,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMLLT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 146760,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "e",
+     "count": 5
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "n",
+     "count": 3
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMJETH": 44,
+    "ARMSY": 1,
+    "ARMSUB": 2,
+    "ARMCK": 1,
+    "ARMSOLAR": 4,
+    "ARMROY": 2,
+    "ARMMEX": 3,
+    "ARMLAB": 1,
+    "ARMHAM": 3,
+    "ARMPT": 2,
+    "ARMWAR": 2,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMLLT": 2
+   },
+   "builders_now": 1,
+   "new_work_total": 2,
+   "budget": 4,
+   "target_total": 8,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 39720,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 8
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 7,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 1,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 4,
+    "ARMJETH": 4,
+    "ARMROY": 2,
+    "ARMLLT": 1,
+    "ARMWAR": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 48480,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 7,
+    "ARMSOLAR": 3,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 2,
+    "ARMROCK": 3,
+    "ARMSY": 2,
+    "ARMHAM": 2,
+    "ARMLLT": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 2,
+    "ARMJETH": 4,
+    "ARMROY": 2,
+    "ARMWAR": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 1,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 85800,
+   "entries": [
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 3
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 8,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMPW": 5,
+    "ARMWAR": 7,
+    "ARMSY": 2,
+    "ARMFLEA": 8,
+    "ARMLLT": 3,
+    "ARMSUB": 2,
+    "ARMJETH": 8,
+    "ARMROCK": 9,
+    "ARMROY": 2,
+    "ARMHAM": 7,
+    "ARMPT": 2,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 9,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 45240,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "n",
+     "count": 2
+    },
+    {
+     "type": "ARMSOLAR",
+     "zone": "nw",
+     "count": 5
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 3,
+    "ARMSY": 2,
+    "ARMHAM": 3,
+    "ARMSUB": 2,
+    "ARMFLEA": 3,
+    "ARMJETH": 4,
+    "ARMWAR": 4,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 14,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 49200,
+   "entries": [
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMSY",
+     "zone": "n",
+     "count": 3
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "nw",
+     "count": 2
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMPW": 5,
+    "ARMROCK": 4,
+    "ARMSY": 2,
+    "ARMHAM": 4,
+    "ARMSUB": 2,
+    "ARMFLEA": 4,
+    "ARMJETH": 4,
+    "ARMWAR": 4,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMPT": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 4,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 51840,
+   "entries": [
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 6
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 1,
+    "ARMCK": 1,
+    "ARMSY": 2,
+    "ARMSUB": 2,
+    "ARMFLEA": 4,
+    "ARMWAR": 3,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMJETH": 3,
+    "ARMPT": 2,
+    "ARMPW": 2,
+    "ARMROCK": 2,
+    "ARMHAM": 2
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 12,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 58920,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 6
+    },
+    {
+     "type": "ARMSY",
+     "zone": "center",
+     "count": 3
+    },
+    {
+     "type": "ARMLAB",
+     "zone": "center",
+     "count": 2
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "n",
+     "count": 6
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 4,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMSY": 2,
+    "ARMHAM": 3,
+    "ARMFLEA": 5,
+    "ARMSUB": 2,
+    "ARMWAR": 5,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMJETH": 4,
+    "ARMPT": 2,
+    "ARMMAKR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 17,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 61680,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    },
+    {
+     "type": "ARMMAKR",
+     "zone": "center",
+     "count": 1
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 6,
+    "ARMLAB": 2,
+    "ARMCK": 1,
+    "ARMROCK": 5,
+    "ARMSY": 2,
+    "ARMHAM": 4,
+    "ARMFLEA": 2,
+    "ARMSUB": 2,
+    "ARMWAR": 5,
+    "ARMROY": 2,
+    "ARMLLT": 2,
+    "ARMJETH": 5,
+    "ARMPT": 2,
+    "ARMMAKR": 1,
+    "ARMPW": 4
+   },
+   "builders_now": 2,
+   "new_work_total": 2,
+   "budget": 8,
+   "target_total": 15,
+   "fits": true
+  },
+  {
+   "seed": "4244",
+   "tick": 99840,
+   "entries": [
+    {
+     "type": "ARMSOLAR",
+     "zone": "center",
+     "count": 8
+    },
+    {
+     "type": "ARMLLT",
+     "zone": "center",
+     "count": 4
+    },
+    {
+     "type": "ARMMEX",
+     "zone": "center",
+     "count": 7
+    }
+   ],
+   "covered_by_type": {
+    "ARMCOM": 1,
+    "ARMMEX": 6,
+    "ARMSOLAR": 7,
+    "ARMLAB": 3,
+    "ARMCK": 1,
+    "ARMFLEA": 6,
+    "ARMJETH": 73,
+    "ARMSY": 2,
+    "ARMSUB": 2,
+    "ARMROY": 2,
+    "ARMLLT": 3,
+    "ARMPT": 2,
+    "ARMMAKR": 2,
+    "ARMHAM": 2,
+    "ARMPW": 4,
+    "ARMROCK": 4,
+    "ARMWAR": 1
+   },
+   "builders_now": 2,
+   "new_work_total": 3,
+   "budget": 8,
+   "target_total": 19,
+   "fits": true
+  }
+ ]
+}
