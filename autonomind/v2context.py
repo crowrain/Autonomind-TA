@@ -1,0 +1,298 @@
+"""Migration stage 3: strategic context assembly from the world snapshot.
+
+The context is the only input an LLM planner sees. It is built exclusively
+from the world snapshot (which itself is built from the player-view filtered
+observation), so no hidden data can leak: radar contacts stay position-only,
+stale enemies carry the type they had while visible, and nothing is invented
+(architecture: «Видеопоток и обзор зрителя исключены из входов агента»,
+«Радиоконтакт не раскрывает тип юнита»).
+
+Stage-3 acceptance criteria (docs/migration-v2.md):
+
+- Token/character limit: the serialized context never exceeds ``max_chars``;
+  oversized contexts shrink through a deterministic ladder and are marked
+  ``truncated``.
+- No hidden data: only player-view fields appear (tested against a snapshot
+  reduced from a filtered observation).
+- A calm base and an under-attack base produce visibly different contexts.
+- The four v1 output fields (attack_group, factory_queue, max_builders, risk)
+  are carried in a separate ``v1_projection`` section so the old and the new
+  input can be compared separately without mixing them.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .knowledge import KNOWLEDGE_CHECKED, KNOWLEDGE_VERSION, relevant_rules
+from .worldmodel import ZONE_NAMES
+
+CONTEXT_SCHEMA_VERSION = 1
+
+#: Hard serialization budget for the context (characters). The v1 LLM plan
+#: request serialises its state compactly; 12k chars is a comparable bound
+#: with headroom for the richer v2 sections.
+DEFAULT_MAX_CHARS = 12000
+
+#: Zones issued to the planner (the context layer owns zone ids).
+AVAILABLE_ZONES = tuple(sorted(ZONE_NAMES.values(), key=lambda name: (name != "center", name)))
+
+_V1_FIELDS = ("attack_group", "factory_queue", "max_builders", "risk")
+
+# Deterministic shrink ladder: each step drops detail until the context fits.
+_SHRINK_STEPS = ("trim_history_and_threats", "knowledge_ids_only", "drop_knowledge",
+                 "drop_enemies_stale", "drop_zones", "drop_history", "drop_v1_projection")
+
+
+class ContextError(ValueError):
+    """The context cannot be built within its budget (fail closed)."""
+
+
+def air_threat_types(catalog: dict[str, Any] | None) -> set[str]:
+    """Catalog-driven air-raider types (fighters, bombers, gunships)."""
+    if not isinstance(catalog, dict):
+        return set()
+    return {name for name, record in catalog.items()
+            if isinstance(record, dict) and any(
+                word in (str(record.get("name", "")) + " " + str(record.get("description", ""))).lower()
+                for word in ("fighter", "bomber", "gunship"))}
+
+
+def anti_air_types(catalog: dict[str, Any] | None) -> set[str]:
+    """Catalog-driven mobile anti-air types (named 'Anti-Air', mobile)."""
+    if not isinstance(catalog, dict):
+        return set()
+    return {name for name, record in catalog.items()
+            if isinstance(record, dict) and "anti-air" in (
+                str(record.get("name", "")) + " " + str(record.get("description", ""))).lower()
+            and record.get("speed", 0) > 0}
+
+
+def situation(snapshot: dict[str, Any], catalog: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Deterministic decision anchors derived from the snapshot.
+
+    These booleans give the planner unambiguous anchors (an under-attack base
+    is not a judgement call) without revealing anything beyond the player view.
+    """
+    commander = snapshot.get("commander") or {}
+    health = commander.get("health")
+    commander_critical = (type(health) in (int, float) and health <= 1500) or commander.get("status") != "active"
+    threats = snapshot.get("threats") or []
+    air_types = air_threat_types(catalog)
+    visible_enemies = [record for record in (snapshot.get("enemies") or {}).values()
+                       if record.get("status") == "visible"]
+    air_threat = any(str(record.get("type", "")).upper() in air_types for record in visible_enemies)
+    economy = snapshot.get("economy") or {}
+    strained = False
+    for name in ("metal", "energy"):
+        item = economy.get(name) or {}
+        amount, storage = item.get("amount"), item.get("storage")
+        net = None
+        if type(item.get("income")) in (int, float) and type(item.get("expense")) in (int, float):
+            net = item["income"] - item["expense"]
+        low_reserve = type(amount) in (int, float) and type(storage) in (int, float) \
+            and storage > 0 and amount / storage <= 0.15
+        if low_reserve or (net is not None and net < 0):
+            strained = True
+    construction = snapshot.get("construction") or {}
+    return {
+        "under_attack": bool(threats) or snapshot.get("damage_without_visible_source", 0) > 0,
+        "air_threat": air_threat,
+        "commander_critical": commander_critical,
+        "economy_strained": strained,
+        "base_under_construction": bool(construction.get("in_progress")),
+        "enemies_visible": len(visible_enemies),
+        "radar_contacts": len(snapshot.get("radar") or []),
+        "max_threat": max((item.get("threat", 0) for item in threats), default=0),
+    }
+
+
+class _SnapshotPolicyAdapter:
+    """Minimal policy-like surface for the shared knowledge selector."""
+
+    def __init__(self, style: str, phase: str):
+        self.style = style
+        self.phase = phase
+        self.tasks: dict[str, Any] = {}
+        self.extra_solar_pending = None
+
+
+def _knowledge_section(snapshot: dict[str, Any], style: str, phase: str,
+                       catalog: dict[str, Any] | None, enabled: bool,
+                       ids_only: bool = False) -> dict[str, Any]:
+    if not enabled:
+        return {"enabled": False, "version": KNOWLEDGE_VERSION,
+                "source_checked": KNOWLEDGE_CHECKED, "rules": []}
+    units = []
+    for record in (snapshot.get("own") or {}).values():
+        units.append({"owner": snapshot.get("player"), "type": record.get("type"),
+                      "build": record.get("build"), "position": record.get("position")})
+    for record in (snapshot.get("enemies") or {}).values():
+        units.append({"owner": (snapshot.get("player", 0) + 1) % 2, "type": record.get("type"),
+                      "build": record.get("build"), "position": record.get("position")})
+    pseudo_observation = {"tick": snapshot.get("tick"),
+                          "economy": snapshot.get("economy") or {},
+                          "units": units}
+    selected = relevant_rules(pseudo_observation, _SnapshotPolicyAdapter(style, phase))
+    rules = selected.get("rules") or []
+    if ids_only:
+        rules = [{"id": rule.get("id")} for rule in rules]
+    return {"enabled": True, "version": KNOWLEDGE_VERSION,
+            "source_checked": KNOWLEDGE_CHECKED, "rules": rules}
+
+
+def _zones_section(snapshot: dict[str, Any], zones: tuple[str, ...]) -> dict[str, Any]:
+    by_zone: dict[str, float] = {}
+    for sector, record in (snapshot.get("sectors") or {}).items():
+        zone = record.get("zone")
+        by_zone[zone] = max(by_zone.get(zone, 0.0), float(record.get("threat", 0.0)))
+    return {zone: {"threat": round(by_zone.get(zone, 0.0), 2),
+                   "known": zone in zones} for zone in AVAILABLE_ZONES}
+
+
+def build_context(snapshot: dict[str, Any], *, style: str,
+                  plan_history: list[dict[str, Any]] | None = None,
+                  zones: tuple[str, ...] | list[str] | None = None,
+                  catalog: dict[str, Any] | None = None,
+                  knowledge_enabled: bool = True,
+                  max_chars: int = DEFAULT_MAX_CHARS,
+                  current_v1: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Assemble the bounded strategic context for one snapshot.
+
+    ``plan_history`` carries previously applied plans (newest first):
+    ``{plan_id, tick, phase, objective, priorities, source, valid_until}``.
+    ``current_v1`` carries the live v1 output fields for separate comparison.
+    """
+    if not isinstance(snapshot, dict) or "tick" not in snapshot:
+        raise ContextError("Snapshot is required")
+    if style not in ("defense", "offense"):
+        raise ContextError("Unknown survival style")
+    if max_chars < 2000:
+        raise ContextError("Context budget is implausibly small")
+    zone_list = tuple(zones) if zones else AVAILABLE_ZONES
+    plan_history = list(plan_history or [])
+    phase = str((plan_history[0] or {}).get("phase", "")) if plan_history else ""
+
+    commander = snapshot.get("commander") or {}
+    health = commander.get("health")
+    damage_window = commander.get("damage_window") or []
+    commander_section = {
+        "health": health if type(health) in (int, float) else None,
+        "status": commander.get("status"),
+        "position": commander.get("position"),
+        "damage_recent": damage_window[-5:],
+    }
+
+    threats = (snapshot.get("threats") or [])[:5]
+    # Visible enemy composition: types were seen while visible, so they are
+    # player-view facts. Stale enemies keep the type they had at last sight
+    # (never a guess about what they are now).
+    visible_by_type: dict[str, int] = {}
+    stale_enemies: list[dict[str, Any]] = []
+    for record in (snapshot.get("enemies") or {}).values():
+        typ = str(record.get("type", "unknown"))
+        if record.get("status") == "visible":
+            visible_by_type[typ] = visible_by_type.get(typ, 0) + 1
+        else:
+            stale_enemies.append({"type": typ,
+                                  "last_seen_tick": record.get("last_seen_tick")})
+    stale_enemies.sort(key=lambda item: (-(item["last_seen_tick"] or 0), item["type"]))
+    enemies_section = {"visible_by_type": dict(sorted(visible_by_type.items())),
+                       "stale": stale_enemies[:8]}
+    economy_in = snapshot.get("economy") or {}
+    economy: dict[str, Any] = {}
+    for name in ("metal", "energy"):
+        item = economy_in.get(name)
+        if not isinstance(item, dict):
+            continue
+        out = dict(item)
+        income, expense = item.get("income"), item.get("expense")
+        if type(income) in (int, float) and type(expense) in (int, float):
+            out["net_per_second"] = round(income - expense, 3)
+        amount, storage = item.get("amount"), item.get("storage")
+        if type(amount) in (int, float) and type(storage) in (int, float) and storage > 0:
+            out["storage_fraction"] = round(amount / storage, 3)
+        economy[name] = out
+
+    own = snapshot.get("own") or {}
+    army_by_type: dict[str, int] = {}
+    ready_combat = 0
+    for record in own.values():
+        typ = str(record.get("type", ""))
+        if record.get("status") != "active" or record.get("build") != 100:
+            continue
+        army_by_type[typ] = army_by_type.get(typ, 0) + 1
+        if not typ.endswith(("COM", "CK")):
+            ready_combat += 1
+    construction = snapshot.get("construction") or {}
+    base_section = {
+        "complete": construction.get("complete") or {},
+        "in_progress": construction.get("in_progress") or [],
+        "production_queues": snapshot.get("production_queues") or {},
+    }
+    army_section = {"ready_combat": ready_combat, "by_type": dict(sorted(army_by_type.items())),
+                    "builders": sum(count for typ, count in army_by_type.items()
+                                    if typ.endswith(("COM", "CK")))}
+
+    context: dict[str, Any] = {
+        "schema": {"version": CONTEXT_SCHEMA_VERSION,
+                   "model_version": snapshot.get("model_version"),
+                   "tick": snapshot.get("tick"), "run_id": snapshot.get("run_id")},
+        "scenario": {"style": style,
+                     "objective": ("keep the ARM commander alive and defend the base"
+                                   if style == "defense" else
+                                   "keep the ARM commander alive while scouting and attacking visible enemies")},
+        "situation": situation(snapshot, catalog),
+        "commander": commander_section,
+        "threats": threats,
+        "enemies": enemies_section,
+        "economy": economy,
+        "army": army_section,
+        "base": base_section,
+        "losses": {"by_type": snapshot.get("losses") or {},
+                   "damage_without_visible_source": snapshot.get("damage_without_visible_source", 0)},
+        "zones": _zones_section(snapshot, zone_list),
+        "v1_projection": ({key: current_v1.get(key) for key in _V1_FIELDS}
+                          if isinstance(current_v1, dict) else None),
+        "plan_history": plan_history[:3],
+        "knowledge": _knowledge_section(snapshot, style, phase, catalog, knowledge_enabled),
+        "limits": {"max_chars": max_chars, "truncated": False},
+    }
+
+    # Deterministic shrink ladder (stage 3: the token limit is checked on
+    # identical snapshots and the result stays deterministic).
+    trimmed_history = trimmed_threats = False
+    for step in _SHRINK_STEPS:
+        if len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))) <= max_chars:
+            break
+        context["limits"]["truncated"] = True
+        if step == "trim_history_and_threats":
+            context["plan_history"] = context["plan_history"][:1]
+            context["threats"] = context["threats"][:3]
+            trimmed_history = trimmed_threats = True
+        elif step == "knowledge_ids_only":
+            context["knowledge"] = _knowledge_section(snapshot, style, phase, catalog,
+                                                      knowledge_enabled, ids_only=True)
+        elif step == "drop_knowledge":
+            context["knowledge"] = {"enabled": False, "version": KNOWLEDGE_VERSION,
+                                    "source_checked": KNOWLEDGE_CHECKED, "rules": [],
+                                    "dropped": "context_budget"}
+        elif step == "drop_enemies_stale":
+            enemies = context.get("enemies")
+            if isinstance(enemies, dict):
+                enemies["stale"] = []
+        elif step == "drop_zones":
+            context.pop("zones", None)
+        elif step == "drop_history":
+            context.pop("plan_history", None)
+        elif step == "drop_v1_projection":
+            context.pop("v1_projection", None)
+    if len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+        raise ContextError("Context exceeds its budget even after trimming")
+    del trimmed_history, trimmed_threats
+    return context
+
+
+def serialize_context(context: dict[str, Any]) -> str:
+    return json.dumps(context, ensure_ascii=False, separators=(",", ":"))

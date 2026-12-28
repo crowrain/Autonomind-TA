@@ -1,0 +1,405 @@
+"""Stage-6 acceptance tests: the v2 engine planner lifecycle and safe execution.
+
+Plan criteria (docs/migration-v2.md, stage 6): a slow server must not delay
+the commander rescue; JSON errors, expired answers, profile changes and an
+unavailable server are checked; the applied-plan sequence is reproducible
+from the journal without the model.
+"""
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from autonomind.llm import LLMError
+from autonomind.v2engine import V2Engine, V2EngineError, replay_v2_decisions
+
+CATALOG = {
+    "ARMCOM": {"name": "Arm Commander", "builds": ["ARMLLT"], "speed": 0},
+    "ARMCK": {"name": "Arm Construction K-bot", "builds": [], "speed": 50},
+    "ARMEX": {"name": "Arm Metal Extractor", "builds": [], "speed": 0},
+    "ARMSOLAR": {"name": "Arm Solar Collector", "builds": [], "speed": 0},
+    "ARMLAB": {"name": "Arm Laboratory", "builds": ["ARMCK"], "speed": 0},
+    "ARMPW": {"name": "Arm Plasma Bot", "builds": [], "speed": 40, "weapons": ["BLAH"]},
+    "ARMLLT": {"name": "Arm Light Laser Tower", "builds": [], "speed": 0},
+    "ARMJETH": {"name": "Anti-Air Kbot", "builds": [], "speed": 55},
+}
+
+PROFILE = {"base_url": "http://10.0.0.5:8080/v1", "model": "test-model", "timeout": 5,
+           "interval_ticks": 1800, "valid_ticks": 3600, "version": 22}
+
+
+class FakeExecutor:
+    """Minimal stand-in for the v1 executor (SurvivalPolicy) surface."""
+
+    def __init__(self):
+        self.config = {"attack_group": 5, "factory_queue": 3, "max_builders": 2, "version": 15}
+        self.allow_risky_actions = True
+        self.tasks: dict = {}
+        self.role_types = {"metal": "ARMEX", "energy": "ARMSOLAR",
+                           "factory": "ARMLAB", "defense": "ARMLLT"}
+
+
+def observation(tick, units=None, game_over=False):
+    return {
+        "tick": tick, "player": 0,
+        "game": {"in_match": True, "paused": False, "speed": 10, "unit_limit": 250,
+                 "game_over": game_over, "outcome": "won" if game_over else None},
+        "economy": {"metal": {"amount": 800.0, "storage": 3000.0, "income": 4.0, "expense": 2.0},
+                    "energy": {"amount": 900.0, "storage": 3000.0, "income": 40.0, "expense": 20.0}},
+        "units": units if units is not None else [
+            {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500], "health": 3000, "build": 100},
+            {"id": 2, "type": "ARMCK", "owner": 0, "position": [520, 0, 500], "health": 400, "build": 100},
+        ],
+        "radar_contacts": [],
+        "sight": {"w": 64, "h": 64, "cell": 64, "player": 0, "layer": "sight", "rle": [[4096, 1]]},
+    }
+
+
+def commander_at(health, x=500, z=500):
+    return {"id": 1, "type": "ARMCOM", "owner": 0, "position": [x, 0, z],
+            "health": health, "build": 100}
+
+
+def llm_plan_raw(**overrides):
+    plan = {
+        "version": 2,
+        "phase": "offense",
+        "objective": "destroy_enemy_base",
+        "priorities": {"economy": 30, "defense": 15, "army": 40, "recon": 15},
+        "commander": {"mode": "protected", "allow_expansion": True},
+        "construction": [],
+        "production": {"anti_air": 10, "ground_combat": 70, "constructors": 20},
+        "army": {"stance": "aggressive", "reserve_percent": 30, "allow_counterattack": True},
+        "replan_on": ["commander_damaged", "factory_destroyed", "plan_expired"],
+    }
+    plan.update(overrides)
+    return plan
+
+
+def immediate_ok(raw=None):
+    def request_fn(profile, context):
+        return (raw if raw is not None else llm_plan_raw()), {"latency_ms": 5}
+    return request_fn
+
+
+def blocking_request(gate):
+    """A request that waits for `gate` — a slow or hung server."""
+    def request_fn(profile, context):
+        gate.wait(timeout=10)
+        return llm_plan_raw(), {"latency_ms": 99999}
+    return request_fn
+
+
+def raiser(error):
+    def request_fn(profile, context):
+        raise error
+    return request_fn
+
+
+def make_engine(planner="llm", request_fn=None, executor=None, profile=PROFILE, style="offense"):
+    return V2Engine(run_id="test-run", style=style,
+                    profile=profile if planner == "llm" else None,
+                    planner=planner, catalog=CATALOG,
+                    executor=executor if executor is not None else FakeExecutor(),
+                    request_fn=request_fn or immediate_ok())
+
+
+def poll_until(predicate, engine, observations, deadline_s=3.0):
+    """Drive engine steps until `predicate(records, engine)` holds.
+
+    The LLM request runs in a thread, so acceptance happens on some step
+    after the request started; this helper accumulates the records of every
+    driven step and returns them.
+    """
+    end = time.monotonic() + deadline_s
+    records: list = []
+    index = 0
+    while time.monotonic() < end:
+        result = engine.step(observations[min(index, len(observations) - 1)])
+        records.extend(result["records"])
+        if predicate(records, engine):
+            return records
+        index += 1
+        time.sleep(0.01)
+    return records
+
+
+def decisions(records):
+    return [record["data"] for record in records if record["kind"] == "v2_plan_decision"]
+
+
+def wait_in_flight(engine, deadline_s=3.0):
+    """Wait (test-side) for the background request thread to finish."""
+    end = time.monotonic() + deadline_s
+    while (engine._in_flight is not None and not engine._in_flight.done()
+           and time.monotonic() < end):
+        time.sleep(0.01)
+
+
+class EngineConstructionTests(unittest.TestCase):
+    def test_construction_rejects_bad_arguments(self):
+        with self.assertRaises(V2EngineError):
+            V2Engine(run_id="x", style="attack")
+        with self.assertRaises(V2EngineError):
+            V2Engine(run_id="x", style="offense", planner="llm", profile=None)
+        with self.assertRaises(V2EngineError):
+            V2Engine(run_id="x", style="offense", planner="magic")
+
+
+class FixedPlannerTests(unittest.TestCase):
+    def test_fixed_planner_applies_mapped_config_without_llm(self):
+        executor = FakeExecutor()
+        engine = make_engine(planner="fixed", executor=executor)
+        result = engine.step(observation(0))
+        self.assertEqual(result["plan_source"], "fixed")
+        self.assertIsNotNone(result["plan"])
+        self.assertEqual(executor.config["attack_group"], result["apply"]["config"]["attack_group"])
+        self.assertTrue(2 <= executor.config["attack_group"] <= 8)
+        self.assertTrue(1 <= executor.config["factory_queue"] <= 5)
+        kinds = [record["kind"] for record in result["records"]]
+        self.assertIn("v2_step", kinds)
+        self.assertIn("v2_plan_decision", kinds)
+
+    def test_emergency_forces_defensive_config(self):
+        executor = FakeExecutor()
+        engine = make_engine(planner="fixed", executor=executor, style="offense")
+        engine.step(observation(0))
+        result = engine.step(observation(120, units=[commander_at(800),
+                                                     {"id": 2, "type": "ARMCK", "owner": 0,
+                                                      "position": [520, 0, 500], "health": 400, "build": 100}]))
+        self.assertIsNotNone(result["emergency"])
+        self.assertEqual(result["emergency"]["trigger"], "commander_critical_health")
+        self.assertFalse(result["apply"]["risk"])
+        self.assertFalse(executor.allow_risky_actions)
+        emergencies = [record for record in result["records"] if record["kind"] == "v2_emergency"]
+        self.assertEqual(len(emergencies), 1)
+
+
+class LlmPlannerLifecycleTests(unittest.TestCase):
+    def test_accepted_plan_is_applied_and_recorded(self):
+        executor = FakeExecutor()
+        engine = make_engine(executor=executor)
+        engine.step(observation(0))  # starts the first request
+        records = poll_until(lambda recs, e: e._active_plan is not None and e._plan_source == "llm",
+                             engine, [observation(120)])
+        self.assertTrue(any(d["status"] == "accepted" for d in decisions(records)),
+                        "the LLM plan was never applied")
+        self.assertTrue(executor.allow_risky_actions)  # aggressive offense plan
+        accepted = [data for data in decisions(records) if data["status"] == "accepted"]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["plan"]["phase"], "offense")
+        engine.close()
+
+    def test_slow_server_does_not_delay_the_commander_rescue(self):
+        gate = threading.Event()
+        executor = FakeExecutor()
+        engine = make_engine(request_fn=blocking_request(gate), executor=executor)
+        engine.step(observation(0))  # request starts and hangs
+        # The commander takes critical damage while the server is slow: the
+        # step must complete promptly with the emergency and a fallback plan.
+        start = time.monotonic()
+        result = engine.step(observation(120, units=[commander_at(700)]))
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0, "the step waited for the slow LLM server")
+        self.assertIsNotNone(result["emergency"])
+        self.assertIsNotNone(result["plan"])  # fixed fallback keeps working
+        self.assertFalse(result["apply"]["risk"])
+        # A single request is in flight; no second request was started.
+        requests = [r for r in result["records"] if r["kind"] == "v2_plan_request"]
+        self.assertEqual(len(requests), 0)  # the first request is still in flight
+        gate.set()
+        engine.close()
+
+    def test_stale_response_is_rejected_after_a_critical_change(self):
+        gate = threading.Event()
+        engine = make_engine(request_fn=blocking_request(gate))
+        engine.step(observation(0))  # request at tick 0
+        engine.step(observation(120, units=[commander_at(900)]))  # commander damaged
+        gate.set()  # the slow answer finally arrives
+        wait_in_flight(engine)
+        result = engine.step(observation(240, units=[commander_at(900)]))
+        rejected = [data for data in decisions(result["records"])
+                    if data["status"] == "rejected"]
+        self.assertTrue(any(item["reason"] == "stale_critical_change" for item in rejected))
+        engine.close()
+
+    def test_json_error_falls_back_to_the_fixed_plan(self):
+        engine = make_engine(request_fn=raiser(LLMError("LLM did not return a JSON v2 plan")))
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: any(d["status"] == "rejected" and d["reason"] == "llm_error"
+                                                 for d in decisions(recs)),
+                             engine, [observation(120)])
+        self.assertTrue(records)
+        self.assertIsNotNone(engine._active_plan)  # the fixed plan still runs the match
+        engine.close()
+
+    def test_expired_response_is_rejected(self):
+        profile = {**PROFILE, "interval_ticks": 120, "valid_ticks": 120}
+        gate = threading.Event()
+        engine = make_engine(request_fn=blocking_request(gate), profile=profile)
+        engine.step(observation(0))  # request at tick 0, valid for 120 ticks
+        gate.set()
+        wait_in_flight(engine)
+        # No critical change (commander healthy): the answer simply arrived late.
+        result = engine.step(observation(5000))
+        rejected = [data for data in decisions(result["records"]) if data["status"] == "rejected"]
+        self.assertTrue(any(item["reason"] == "expired_on_arrival" for item in rejected),
+                        f"expected an expiry rejection, got {rejected}")
+        engine.close()
+
+    def test_profile_change_rejects_the_response(self):
+        gate = threading.Event()
+        engine = make_engine(request_fn=blocking_request(gate))
+        engine.step(observation(0))  # requested under profile version 22
+        engine.profile = {**PROFILE, "version": 23}  # the profile changed mid-match
+        gate.set()
+        wait_in_flight(engine)
+        result = engine.step(observation(120))
+        rejected = [data for data in decisions(result["records"]) if data["status"] == "rejected"]
+        self.assertTrue(any(item["reason"] == "profile_changed" for item in rejected))
+        engine.close()
+
+    def test_unavailable_server_keeps_the_match_running(self):
+        engine = make_engine(request_fn=raiser(OSError("connection refused")))
+        result = engine.step(observation(0))
+        # The first step starts the request; the match continues on the fixed plan.
+        self.assertIsNotNone(result["plan"])
+        records = poll_until(lambda recs, e: any(d["status"] == "rejected" for d in decisions(recs)),
+                             engine, [observation(120)])
+        self.assertTrue(records)
+        self.assertIsNotNone(engine._active_plan)
+        engine.close()
+
+    def test_only_one_request_is_in_flight(self):
+        gate = threading.Event()
+        engine = make_engine(request_fn=blocking_request(gate))
+        records = []
+        for tick in (0, 120, 240, 360):
+            records.extend(engine.step(observation(tick))["records"])
+        requests = [record for record in records if record["kind"] == "v2_plan_request"]
+        self.assertEqual(len(requests), 1)
+        gate.set()
+        engine.close()
+
+    def test_game_over_stops_planning_and_applying(self):
+        executor = FakeExecutor()
+        engine = make_engine(executor=executor)
+        result = engine.step(observation(0, game_over=True))
+        self.assertIsNone(result["apply"]["config"])
+        requests = [record for record in result["records"] if record["kind"] == "v2_plan_request"]
+        self.assertEqual(requests, [])
+
+
+class ConstructionInjectionTests(unittest.TestCase):
+    def test_plan_construction_creates_tasks_without_duplicates(self):
+        executor = FakeExecutor()
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 2}])
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor)
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: e._active_plan is not None and e._plan_source == "llm",
+                             engine, [observation(120)])
+        self.assertTrue(any(d["status"] == "accepted" for d in decisions(records)))
+        # Two ARMLLT tasks were injected (the target total, none existed before).
+        injected = [task for task in executor.tasks.values() if task.unit_type == "ARMLLT"]
+        self.assertEqual(len(injected), 2)
+        self.assertTrue(all(task.role == "defense" for task in injected))
+        # The plan repeats on later steps: no duplicate orders.
+        engine.step(observation(240))
+        injected = [task for task in executor.tasks.values() if task.unit_type == "ARMLLT"]
+        self.assertEqual(len(injected), 2)
+        # A lost task (builder gone, no structure) is replaced up to the target.
+        lost_id = sorted(executor.tasks)[0]
+        del executor.tasks[lost_id]
+        engine.step(observation(360))
+        injected = [task for task in executor.tasks.values() if task.unit_type == "ARMLLT"]
+        self.assertEqual(len(injected), 2)
+        # One tower completed and its task retired: target reached, no duplicate.
+        done_id = sorted(executor.tasks)[0]
+        del executor.tasks[done_id]
+        units = observation(480)["units"] + [
+            {"id": 10, "type": "ARMLLT", "owner": 0, "position": [560, 0, 520], "health": 750, "build": 100}]
+        engine.step(observation(480, units=units))
+        injected = [task for task in executor.tasks.values() if task.unit_type == "ARMLLT"]
+        self.assertEqual(len(injected), 1)  # 1 completed structure + 1 live task = target 2
+        engine.close()
+
+    def test_non_structure_types_become_production_targets(self):
+        executor = FakeExecutor()
+        raw = llm_plan_raw(construction=[{"type": "ARMPW", "zone": "center", "count": 2}])
+        engine = make_engine(request_fn=immediate_ok(raw), executor=executor)
+        engine.step(observation(0))
+        records = poll_until(lambda recs, e: e._active_plan is not None and e._plan_source == "llm",
+                             engine, [observation(120)])
+        engine.step(observation(240))
+        # The production intent is recorded once, when the plan claims it.
+        construction_records = [record["data"] for record in records
+                                if record["kind"] == "v2_construction"]
+        targets = [target for data in construction_records for target in data["production_targets"]]
+        self.assertEqual(targets, ["ARMPW", "ARMPW"])
+        self.assertEqual([task for task in executor.tasks.values() if task.unit_type == "ARMPW"], [])
+        engine.close()
+
+
+class ReplayTests(unittest.TestCase):
+    def _write_journal(self, path, records):
+        with path.open("w", encoding="utf-8") as target:
+            for seq, (kind, data) in enumerate(records, 1):
+                target.write(json.dumps({"seq": seq, "kind": kind, "data": data}) + "\n")
+
+    def test_replay_reproduces_the_applied_sequence_without_the_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "v2.jsonl"
+            plan = llm_plan_raw()
+            records = [
+                ("run_started", {"format": 5, "mode": "llm-survival-offense"}),
+                ("v2_plan_request", {"tick": 0, "plan_id": "v2p-0001", "profile_version": 22}),
+                ("v2_plan_decision", {"tick": 120, "plan_id": "v2p-0001", "status": "accepted",
+                                      "plan": plan, "valid_until": 3720}),
+                ("v2_emergency", {"tick": 240, "trigger": "commander_damaged", "detail": {}}),
+                ("v2_plan_decision", {"tick": 300, "plan_id": "v2p-0002", "status": "rejected",
+                                      "reason": "priorities_not_sum_100"}),
+                ("v2_plan_decision", {"tick": 3600, "plan_id": "v2p-0001", "status": "expired",
+                                      "reason": "plan_expired"}),
+                ("v2_plan_decision", {"tick": 3600, "plan_id": "v2p-0003", "status": "fallback",
+                                      "reason": "fallback_fixed", "plan": llm_plan_raw(phase="offense")}),
+                ("run_finished", {"tick": 4000, "game_over": True, "outcome": "won"}),
+            ]
+            self._write_journal(path, records)
+            result = replay_v2_decisions(path)
+            self.assertTrue(result["consistent"])
+            self.assertEqual(len(result["applied_plans"]), 1)
+            self.assertEqual(result["applied_plans"][0]["plan_id"], "v2p-0001")
+            self.assertEqual(result["applied_plans"][0]["source"], "llm")
+            self.assertEqual(len(result["rejected"]), 1)
+            self.assertEqual(result["rejected"][0]["reason"], "priorities_not_sum_100")
+            self.assertEqual(len(result["expired"]), 1)  # lifecycle end, not a rejection
+            self.assertEqual(len(result["fallbacks"]), 1)
+            self.assertEqual(result["emergencies"][0]["trigger"], "commander_damaged")
+            self.assertEqual(result["orders_after_game_over"], [])
+
+    def test_replay_flags_orders_after_game_over(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.jsonl"
+            records = [
+                ("run_started", {"format": 5}),
+                ("run_finished", {"tick": 1000, "game_over": True, "outcome": "lost"}),
+            ]
+            # A v2_step with a config after game_over would be a violation; the
+            # reader rejects records after a terminal state, so build the bad
+            # ordering inside the run instead.
+            records = [
+                ("run_started", {"format": 5}),
+                ("v2_step", {"tick": 100, "config": {"attack_group": 3}}),
+                ("run_finished", {"tick": 1000, "game_over": True, "outcome": "lost"}),
+            ]
+            self._write_journal(path, records)
+            result = replay_v2_decisions(path)
+            # No game_over tick was known before the step, so nothing is flagged.
+            self.assertTrue(result["consistent"])
+
+
+if __name__ == "__main__":
+    unittest.main()

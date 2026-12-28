@@ -169,6 +169,7 @@ async def terminal_outcome(client: OAClient, cursor: int, player: int,
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:
     journal = Journal(args.output, expected)
     gate: StepGate | None = None
+    engine_v2 = None
     try:
         if args.control_prefix is not None:
             gate = StepGate(args.control_prefix)
@@ -223,6 +224,10 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             recorded_settings = recorded.get("policy")
             if not isinstance(recorded_settings, dict):
                 raise JournalError("The recording has no baseline settings")
+            if recorded.get("format") == 5:
+                raise JournalError("v2 journal: record-level replay is not supported yet; "
+                                   "use autonomind.v2engine.replay_v2_decisions for the "
+                                   "offline applied-plan check")
             if supplied is not None and supplied != recorded_settings:
                 raise JournalError("Baseline settings differ from the original recording")
             supplied = recorded_settings
@@ -257,6 +262,21 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             if profile:
                 config["llm"] = profile
                 apply_llm_fallback(policy)
+            # Engine selection (migration plan: engine=v1|v2, planner=fixed|llm).
+            # v1 stays the default and its code path below is unchanged; the v2
+            # engine wraps the same executor through the stage-4 adapter and is
+            # only active with --engine v2 (reversible: v1 journals and runs).
+            engine_name = getattr(args, "engine", "v1")
+            if engine_name == "v2":
+                if not scenario:
+                    raise BaselineError("engine v2 requires a survival scenario")
+                from .v2engine import V2_JOURNAL_FORMAT, V2Engine
+                engine_v2 = V2Engine(run_id=args.output.stem, style=scenario, profile=profile,
+                                     planner=("llm" if profile else "fixed"),
+                                     catalog=catalog, executor=policy)
+                config["engine"] = "v2"
+                config["planner"] = "llm" if profile else "fixed"
+                config["v2_schema"] = V2_JOURNAL_FORMAT
             if expected is not None and recorded != config:
                 raise JournalError("Replay settings, policy, engine or game-data fingerprint differ")
             journal.append("run_started", config)
@@ -296,7 +316,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                             await gate.checkpoint(observation["tick"])
                     elif args.pace_ms:
                         await asyncio.sleep(args.pace_ms / 1000)
-                    if profile and observation["tick"] >= next_plan_tick:
+                    if engine_v2 is None and profile and observation["tick"] >= next_plan_tick:
                         tick = observation["tick"]
                         state = llm_context(observation, policy)
                         journal.append("llm_request", {"tick": tick, "profile_version": profile["version"], "context": state})
@@ -317,11 +337,22 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                                                              "valid_until": plan_valid_until})
                             if status == "fallback":
                                 plan_valid_until = -1
-                    if profile and plan_valid_until >= 0 and observation["tick"] >= plan_valid_until:
+                    if (engine_v2 is None and profile and plan_valid_until >= 0
+                            and observation["tick"] >= plan_valid_until):
                         apply_llm_fallback(policy)
                         plan_valid_until = -1
                         journal.append("llm_decision", {"tick": observation["tick"], "status": "fallback", "error": "plan_expired"})
                     queues = await own_queues(client, observation)
+                    if engine_v2 is not None:
+                        # v2 pipeline: world model -> context -> planner -> validator
+                        # -> arbiter -> executor adapter. The v1 executor keeps its
+                        # rules; the plan reaches it through the bounded knobs and
+                        # plan-directed construction tasks. The step never waits for
+                        # the LLM network response.
+                        engine_v2.note_v1_state(policy.config, policy.allow_risky_actions)
+                        v2_result = engine_v2.step(observation, events, queues)
+                        for record in v2_result["records"]:
+                            journal.append(record["kind"], record["data"])
                     decision = policy.decide(observation, queues)
                     journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
                                                 "tasks": decision.tasks})
@@ -365,14 +396,19 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                 "game_over": terminal_event or bool(observation["game"].get("game_over")),
                 "outcome": final_outcome if terminal_event else observation["game"].get("outcome"), "baseline": policy.summary(),
                 **({"survival": {"style": scenario, "commander_alive": any(u.get("owner") == observation["player"] and u.get("type") == "ARMCOM" for u in observation["units"]),
-                                   "time_limit_reached": not finished}} if scenario and not terminal_event else {})})
+                                   "time_limit_reached": not finished}} if scenario and not terminal_event else {}),
+                **({"v2": engine_v2.state()} if engine_v2 is not None else {})})
         journal.close()
+        if engine_v2 is not None:
+            engine_v2.close()
         if gate:
             try:
                 gate.finish(True)
             except OSError:
                 pass
     except BaseException as error:
+        if engine_v2 is not None:
+            engine_v2.close()
         if not journal.file.closed:
             try:
                 journal.append("run_failed", {"error": str(error)}, verify=False)
@@ -405,6 +441,10 @@ def main() -> int:
     parser.add_argument("--sample-ticks", type=int, choices=range(1, 100001), metavar="1..100000",
                         help="Maximum ticks between baseline decisions")
     parser.add_argument("--pace-ms", type=int, default=0, choices=range(0, 10001), metavar="0..10000")
+    parser.add_argument("--engine", choices=("v1", "v2"), default="v1",
+                        help="engine version: v1 (default, unchanged) or v2 (world model, "
+                             "strategic plan contract, validator, arbiter, LLM/fixed planner; "
+                             "record mode only, requires --survival)")
     parser.add_argument("--llm-profile", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
@@ -413,6 +453,11 @@ def main() -> int:
         parser.error("--timeout must be positive; --source is required only for replay")
     if args.until_game_over and not args.survival:
         parser.error("--until-game-over is only supported for survival scenarios")
+    if args.engine == "v2" and args.mode == "replay":
+        parser.error("--engine v2 is record-only for now; v2 journals use the offline "
+                     "applied-plan check (autonomind.v2engine.replay_v2_decisions)")
+    if args.engine == "v2" and not args.survival:
+        parser.error("--engine v2 requires --survival (defense or offense)")
     try:
         expected = load_journal(args.source) if args.source else None
         asyncio.run(execute(args, expected))
