@@ -51,6 +51,24 @@ class PlanError(ValueError):
         super().__init__(message or reason)
 
 
+def normalize_catalog(catalog: Any) -> dict[str, Any] | None:
+    """Normalise a game catalogue to the flat {TYPE: record} form.
+
+    OA's ``units.types`` returns ``{"types": [records]}``; the v2 modules work
+    with a flat mapping.  Already-flat mappings (tests) pass through unchanged.
+    """
+    if not isinstance(catalog, dict):
+        return None
+    types = catalog.get("types")
+    if isinstance(types, list):
+        out: dict[str, Any] = {}
+        for record in types:
+            if isinstance(record, dict) and isinstance(record.get("type"), str):
+                out[record["type"].upper()] = record
+        return out or None
+    return catalog
+
+
 def _require_mapping(value: Any, keys: frozenset[str], what: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise PlanError(f"bad_{what}", f"{what} must be an object")
