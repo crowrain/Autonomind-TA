@@ -38,8 +38,8 @@ from .llm import LLMError, request as llm_request, validate_profile
 from .policy import BuildTask
 from .v2context import AVAILABLE_ZONES, build_context, serialize_context
 from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, PlanError,
-                     arbitrate_construction, fixed_plan, plan_to_v1_config,
-                     validate_plan)
+                     arbitrate_construction, fixed_plan, normalize_catalog,
+                     plan_to_v1_config, validate_plan)
 from .worldmodel import WorldModel
 
 V2_JOURNAL_FORMAT = 5
@@ -115,7 +115,8 @@ class V2Engine:
         self.style = style
         self.profile = validate_profile(profile) if profile else None
         self.planner = planner
-        self.catalog = catalog
+        # OA returns {"types": [records]}; the v2 modules use {TYPE: record}.
+        self.catalog = normalize_catalog(catalog)
         self.zones = tuple(zones) if zones else AVAILABLE_ZONES
         self.executor = executor
         self.request_fn = request_fn or _default_request
@@ -491,7 +492,12 @@ class V2Engine:
         production: list[str] = []
         role_by_type: dict[str, str] = {}
         role_types = getattr(self.executor, "role_types", None)
-        if isinstance(role_types, dict):
+        # The executor fills role_types on its first decide(); before that a
+        # construction type is "not yet known", not "not a structure" — the
+        # entry is retried on a later step instead of being mislabelled a
+        # production target.
+        roles_known = isinstance(role_types, dict) and bool(role_types)
+        if roles_known:
             for role, typ in role_types.items():
                 if isinstance(typ, str):
                     role_by_type[typ.upper()] = role
@@ -521,6 +527,8 @@ class V2Engine:
             typ = entry["type"]
             role = role_by_type.get(typ)
             if role is None:
+                if not roles_known:
+                    continue  # executor not initialised yet; retry later
                 # Not a structure role: record the production intent once.
                 already = self._production_claimed.get(typ, 0)
                 target = type_target.get(typ, entry["count"])

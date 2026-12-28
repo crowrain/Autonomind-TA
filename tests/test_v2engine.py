@@ -15,6 +15,7 @@ from pathlib import Path
 
 from autonomind.llm import LLMError
 from autonomind.v2engine import V2Engine, V2EngineError, replay_v2_decisions
+from autonomind.v2plan import normalize_catalog
 
 CATALOG = {
     "ARMCOM": {"name": "Arm Commander", "builds": ["ARMLLT"], "speed": 0},
@@ -399,6 +400,117 @@ class ReplayTests(unittest.TestCase):
             result = replay_v2_decisions(path)
             # No game_over tick was known before the step, so nothing is flagged.
             self.assertTrue(result["consistent"])
+
+
+class CatalogNormalizationTests(unittest.TestCase):
+    def test_oa_catalog_format_is_normalized(self):
+        oa_catalog = {"types": [
+            {"type": "armcom", "builds": ["ARMLLT"], "speed": 0},
+            {"type": "ARMCK", "builds": [], "speed": 50},
+            "not-a-record", 42,
+        ]}
+        flat = normalize_catalog(oa_catalog)
+        self.assertEqual(set(flat), {"ARMCOM", "ARMCK"})
+        self.assertEqual(flat["ARMCOM"]["builds"], ["ARMLLT"])
+
+    def test_flat_catalog_passes_through(self):
+        flat = {"ARMCOM": {"name": "Commander", "speed": 0}}
+        self.assertIs(normalize_catalog(flat), flat)
+
+    def test_invalid_catalog_is_none(self):
+        self.assertIsNone(normalize_catalog(None))
+        self.assertIsNone(normalize_catalog({"types": []}))
+        self.assertIsNone(normalize_catalog("nonsense"))
+
+
+class RealPolicyIntegrationTests(unittest.TestCase):
+    """The v2 engine drives the real SurvivalPolicy executor (stage-4 boundary).
+
+    Uses OA's catalogue format ({"types": [records]}) and the real policy's
+    task system, so the integration gate in baseline.py is exercised beyond
+    the fake executor.
+    """
+
+    OA_CATALOG = {"types": [
+        {"type": "ARMCOM", "builds": ["ARMMEX", "ARMSOLAR", "ARMLAB", "ARMLLT"],
+         "weapons": ["DGUN"], "speed": 1, "name": "Arm Commander"},
+        {"type": "ARMMEX", "builds": [], "weapons": [], "speed": 0, "name": "Arm Metal Extractor"},
+        {"type": "ARMSOLAR", "builds": [], "weapons": [], "speed": 0, "name": "Arm Solar Collector"},
+        {"type": "ARMLAB", "builds": ["ARMCK", "ARMPW"], "weapons": [], "speed": 0,
+         "name": "Arm Laboratory"},
+        {"type": "ARMCK", "builds": ["ARMMEX", "ARMSOLAR"], "weapons": [], "speed": 1,
+         "name": "Arm Construction K-bot"},
+        {"type": "ARMPW", "builds": [], "weapons": ["GUN"], "speed": 2, "name": "Arm Plasma Bot"},
+        {"type": "ARMLLT", "builds": [], "weapons": ["LASER"], "speed": 0,
+         "name": "Arm Light Laser Tower"},
+        {"type": "ARMJETH", "builds": [], "weapons": ["AA"], "speed": 55,
+         "name": "Anti-Air Kbot"},
+    ]}
+
+    def _policy(self):
+        from autonomind.survival import SurvivalPolicy
+        map_info = {"width": 2048, "height": 2048, "cell": 64,
+                    "metal": [{"x": 6, "z": 6, "amount": 400}, {"x": 6, "z": 12, "amount": 400}]}
+        return SurvivalPolicy(self.OA_CATALOG, map_info, "offense", siting_revision=15)
+
+    def _observation(self, tick, units):
+        return {"tick": tick, "player": 0, "units": units,
+                "game": {"in_match": True, "game_over": False, "outcome": None, "paused": False},
+                "economy": {"metal": {"amount": 800.0, "storage": 3000.0, "income": 4.0, "expense": 2.0},
+                            "energy": {"amount": 900.0, "storage": 3000.0, "income": 40.0, "expense": 20.0}},
+                "radar_contacts": [],
+                "sight": {"layer": "sight", "player": 0, "cell": 32, "w": 1, "h": 1, "rle": [[1, 1]]}}
+
+    def test_engine_drives_real_survival_policy(self):
+        policy = self._policy()
+        commander = {"id": 1, "type": "ARMCOM", "owner": 0, "position": [100, 0, 100],
+                     "health": 3000, "build": 100, "order": None}
+        raw = llm_plan_raw(construction=[{"type": "ARMMEX", "zone": "center", "count": 1}])
+        engine = V2Engine(run_id="real", style="offense", profile=PROFILE,
+                          planner="llm", catalog=self.OA_CATALOG, executor=policy,
+                          request_fn=immediate_ok(raw))
+        try:
+            # Mirror the baseline loop order: engine step, then executor decide.
+            engine.step(self._observation(0, [commander]), [], {})
+            policy.decide(self._observation(0, [commander]), {})
+            end = time.monotonic() + 3.0
+            while engine._plan_source != "llm" and time.monotonic() < end:
+                engine.step(self._observation(120, [commander]), [], {})
+                policy.decide(self._observation(120, [commander]), {})
+                time.sleep(0.01)
+            self.assertEqual(engine._plan_source, "llm")
+            # The plan's construction target became a task in the real policy.
+            v2_tasks = [task for task in policy.tasks.values()
+                        if task.task_id.startswith("v2build")]
+            self.assertEqual(len(v2_tasks), 1)
+            self.assertEqual(v2_tasks[0].unit_type, "ARMMEX")
+            self.assertEqual(v2_tasks[0].role, "metal")
+            # The plan's knobs reached the executor within v1 limits.
+            self.assertIn("attack_group", policy.config)
+            self.assertTrue(2 <= policy.config["attack_group"] <= 8)
+            self.assertTrue(1 <= policy.config["factory_queue"] <= 5)
+            self.assertTrue(1 <= policy.config["max_builders"] <= 3)
+            # The executor still decides with the injected tasks present.
+            decision = policy.decide(self._observation(240, [commander]), {})
+            self.assertTrue(any(item["task_id"].startswith("v2build")
+                                for item in decision.tasks))
+        finally:
+            engine.close()
+
+    def test_fixed_engine_drives_real_survival_policy_without_llm(self):
+        policy = self._policy()
+        commander = {"id": 1, "type": "ARMCOM", "owner": 0, "position": [100, 0, 100],
+                     "health": 3000, "build": 100, "order": None}
+        engine = V2Engine(run_id="real-fixed", style="offense", planner="fixed",
+                          catalog=self.OA_CATALOG, executor=policy)
+        try:
+            result = engine.step(self._observation(0, [commander]), [], {})
+            self.assertEqual(result["plan_source"], "fixed")
+            self.assertIn("attack_group", policy.config)
+            decision = policy.decide(self._observation(120, [commander]), {})
+            self.assertIsInstance(decision.actions, list)
+        finally:
+            engine.close()
 
 
 if __name__ == "__main__":

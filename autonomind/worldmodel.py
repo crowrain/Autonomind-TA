@@ -507,12 +507,17 @@ class WorldModel:
                      for contact in self._radar_list]
         queues_out: dict[str, list[dict[str, Any]]] = {}
         for unit_id, orders in sorted(queues.items()):
-            if not orders:
+            # OA unit orders arrive as {"primary": [...], "secondary": [...]}.
+            order_list = [order for order in
+                          ((orders.get("primary") or []) + (orders.get("secondary") or []))
+                          if isinstance(order, dict)] if isinstance(orders, dict) else \
+                         [order for order in (orders or []) if isinstance(order, dict)]
+            if not order_list:
                 continue
             queues_out[str(unit_id)] = [
                 {"build": str(order.get("build") or "").upper(),
                  "count": order.get("parameter_2") if type(order.get("parameter_2")) in (int, float) else 1}
-                for order in orders if isinstance(order, dict)][:8]
+                for order in order_list][:8]
         commander = self._commander_state()
         sectors_out = {}
         for sector in sorted(self._sectors):
