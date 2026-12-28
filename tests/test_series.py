@@ -442,6 +442,141 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(len(run["attempts"]), 1)
 
 
+class TechnicalFailureTests(unittest.TestCase):
+    """Center outages before the match starts must not burn the retry budget."""
+
+    def test_technical_failure_does_not_consume_attempt_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], max_attempts=1)
+            original_start = client.start
+            calls = {"n": 0}
+
+            def outage_then_work(parameters):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("connection timed out")
+                response = original_start(parameters)
+                client.write_journal(parameters["request_id"], outcome="won", final_tick=100)
+                return response
+
+            client.start = outage_then_work
+            runner.run()
+            run = runner.manifest["runs"][0]
+            self.assertEqual(run["status"], "complete")
+            self.assertEqual(run["outcome"], "won")
+            self.assertEqual(len(run["attempts"]), 2)
+            self.assertTrue(run["attempts"][0]["technical_failure"])
+            self.assertNotIn("technical_failure", run["attempts"][1])
+            self.assertNotEqual(run["attempts"][0]["run_id"], run["attempts"][1]["run_id"])
+
+    def test_consecutive_technical_failures_stop_the_series(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed", "llm"], max_attempts=3,
+                                 max_technical_failures=3)
+
+            def always_outage(parameters):
+                raise OSError("connection timed out")
+
+            client.start = always_outage
+            runner.run()
+            manifest = runner.manifest
+            incidents = manifest.get("incidents") or []
+            self.assertTrue(any("технических сбоев" in (item.get("note") or "")
+                                for item in incidents))
+            self.assertEqual(client.stop_calls, 0)
+            by_key = {run["run_key"]: run for run in manifest["runs"]}
+            # The interrupted run keeps its record and stays resumable.
+            self.assertEqual(by_key["P001-fixed"]["status"], "retry")
+            self.assertEqual(len(by_key["P001-fixed"]["attempts"]), 3)
+            self.assertTrue(all(a.get("technical_failure")
+                                for a in by_key["P001-fixed"]["attempts"]))
+            # The remaining runs were not consumed.
+            self.assertEqual(by_key["P001-llm"]["status"], "pending")
+            log_text = (Path(directory) / "state" / "attempts.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"technical_failure": true'), 3)
+
+    def test_wait_for_idle_stops_abandoned_own_match_after_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], match_timeout_minutes=0)
+            runner._load()
+            run = runner.manifest["runs"][0]
+            run["attempts"].append({"attempt": 1, "run_id": "abandoned-own-id",
+                                    "status": "failed", "started_at": "t",
+                                    "finished_at": "t", "outcome": None,
+                                    "final_tick": None, "journal": None,
+                                    "journal_sha256": None, "error": "x"})
+            runner._write_manifest()
+            client.running_id = "abandoned-own-id"
+            client.polls_until_done = 10 ** 6  # the stuck match never ends on its own
+            runner._wait_for_idle()
+            self.assertEqual(client.stop_calls, 1)
+            incidents = runner.manifest.get("incidents") or []
+            self.assertTrue(any("abandoned-own-id" in (item.get("note") or "")
+                                for item in incidents))
+
+    def test_wait_for_idle_waits_own_match_under_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], match_timeout_minutes=120)
+            runner._load()
+            run = runner.manifest["runs"][0]
+            run["attempts"].append({"attempt": 1, "run_id": "abandoned-own-id",
+                                    "status": "failed", "started_at": "t",
+                                    "finished_at": "t", "outcome": None,
+                                    "final_tick": None, "journal": None,
+                                    "journal_sha256": None, "error": "x"})
+            runner._write_manifest()
+            states = [{"state": "running", "run": {"request_id": "abandoned-own-id"}},
+                      {"state": "running", "run": {"request_id": "abandoned-own-id"}},
+                      {"state": "completed", "run": None}]
+
+            def scripted_status():
+                return states.pop(0) if states else {"state": "completed", "run": None}
+
+            client.status = scripted_status
+            runner._wait_for_idle()
+            self.assertEqual(client.stop_calls, 0)
+
+    def test_failure_after_acceptance_is_decisive_not_technical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient()
+            runner = make_runner(directory, client, maps=["Ice Scream"], seeds=[4243],
+                                 modes=["fixed"], max_attempts=1)
+            calls = {"n": 0}
+
+            def scripted_status():
+                calls["n"] += 1
+                n = calls["n"]
+                if n == 1:
+                    return {"state": "completed", "run": None}  # _wait_for_idle
+                if n == 2:
+                    # The match was accepted and is visible as running.
+                    return {"state": "running", "run": {"request_id": client.last_started}}
+                if n == 3:
+                    # A transient outage while the runner polls its own match.
+                    raise OSError("connection reset")
+                return {"state": "completed", "run": None}
+
+            client.status = scripted_status
+            runner.run()
+            run = runner.manifest["runs"][0]
+            # The match ran (accepted), so the attempt is decisive even though
+            # the journal is missing: it consumes the budget, is not marked
+            # technical, and the pair stays undecided.
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(len(run["attempts"]), 1)
+            self.assertNotIn("technical_failure", run["attempts"][0])
+            self.assertIsNone(run["attempts"][0]["outcome"])
+            self.assertEqual(run["attempts"][0]["error"], "журнал отсутствует или неполный")
+
+
 class ResumeTests(unittest.TestCase):
     def test_resume_adopts_complete_journal(self):
         with tempfile.TemporaryDirectory() as directory:

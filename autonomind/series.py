@@ -4,8 +4,18 @@ The runner implements the migration plan stage 1 queue: one active match at
 a time, the manifest persisted before every start, resume after a crash, a
 fresh ``run_id`` for every retry and failed attempts kept for the record.
 It never stops a foreign match and never starts a second match while another
-is active; when the command center shows a run it does not own, the runner
-waits.
+is active; when the command center shows a foreign run, the runner waits.
+
+A match whose ``request_id`` appears in this series' attempt history is the
+series' own match even if the attempt that started it already ended (for
+example because a center outage lost track of it): the runner waits for it
+under the match timeout and stops it at the limit, so a stuck match cannot
+block the queue forever.  A failure that happens before the center accepted
+the start is a technical failure of the queue (center outage, rejection): it
+is kept for the record but does not consume the attempt budget, and a run of
+consecutive technical failures stops the series with a note instead of
+spinning.  Time-limit outcomes stay ``limit`` and are never counted as wins
+or losses.
 
 Outputs live in the state directory: ``manifest.json`` (series manifest,
 written before each start), ``attempts.jsonl`` (append-only attempt log),
@@ -61,6 +71,10 @@ DEFAULT_MAPS = ["Ice Scream", "The Barrier Reef", "The Pass"]
 DEFAULT_SEEDS = [4242, 4243, 4244, 4245, 4246]
 DEFAULT_MODES = ["fixed", "llm"]
 DECIDED_OUTCOMES = ("won", "lost")
+# Consecutive queue-level failures (center unreachable, start rejected) after
+# which the series stops instead of retrying: the center is most likely down
+# and no match can make progress.  The state stays resumable.
+MAX_CONSECUTIVE_TECHNICAL_FAILURES = 6
 
 
 def utc_now() -> str:
@@ -142,6 +156,7 @@ class SeriesRunner:
                  seeds: list[int] | None = None, modes: list[str] | None = None,
                  max_attempts: int = 3, match_timeout_minutes: int = 120,
                  poll_seconds: int = 30, engine_repo: Path | None = None,
+                 max_technical_failures: int = MAX_CONSECUTIVE_TECHNICAL_FAILURES,
                  sleep: Callable[[float], None] = time.sleep,
                  logger: Callable[[str], None] = print):
         if scenario not in ("offense", "defense"):
@@ -156,6 +171,7 @@ class SeriesRunner:
         self.max_attempts = max(1, max_attempts)
         self.match_timeout = match_timeout_minutes * 60
         self.poll_seconds = max(1, poll_seconds)
+        self.max_technical_failures = max(1, max_technical_failures)
         self.engine_repo = engine_repo
         self.sleep = sleep
         self.log = logger
@@ -266,17 +282,67 @@ class SeriesRunner:
     def _wait_for_idle(self) -> None:
         """Wait while the center runs any match.
 
-        Before its own POST no run of this runner can be active, so every
-        running match belongs to somebody else: the runner waits and never
-        stops a foreign match.
+        Before its own POST no run of this runner can be active, so a running
+        match is either foreign or one this series started earlier and lost
+        track of (a center outage, a failed attempt).  A foreign match is
+        never stopped; the runner waits (protocol).  An own match (its id is
+        in the attempt history) is waited under the match timeout and stopped
+        at the limit with ownership verified by the request id, so a stuck
+        match cannot block the queue forever.
         """
+        own_ids = self._own_run_ids()
+        waited_since = None
         while True:
             status = self._status_safe()
             if status.get("state") != "running":
                 return
             request_id = (status.get("run") or {}).get("request_id")
-            self.log(f"центр занят матчем {request_id}; ожидание (не вмешиваемся)")
+            if request_id in own_ids:
+                now = time.monotonic()
+                if waited_since is None:
+                    waited_since = now
+                    self.log(f"центр занят своим забытым матчем {request_id}; "
+                             f"ожидание с лимитом {self.match_timeout // 60} мин")
+                elif now - waited_since > self.match_timeout:
+                    self.log(f"свой забытый матч {request_id} ждал дольше лимита "
+                             f"{self.match_timeout // 60} мин; останавливаю "
+                             "(владение подтверждено request_id)")
+                    self._stop_own_run(request_id)
+                    self.manifest.setdefault("incidents", []).append({
+                        "at": utc_now(),
+                        "note": f"остановлен свой забытый матч {request_id} "
+                                f"по лимиту ожидания ({self.match_timeout // 60} мин)"})
+                    self._write_manifest()
+            else:
+                waited_since = None
+                self.log(f"центр занят чужим матчем {request_id}; "
+                         "ожидание (не вмешиваемся)")
             self.sleep(self.poll_seconds)
+
+    def _own_run_ids(self) -> set[str]:
+        """Run ids this series started at some point (attempt history).
+
+        A UUID collision between a series attempt and a foreign match is not
+        a realistic scenario; the attempt history is the ownership record.
+        """
+        ids: set[str] = set()
+        for run in self.manifest.get("runs") or []:
+            for attempt in run.get("attempts") or []:
+                run_id = attempt.get("run_id")
+                if run_id:
+                    ids.add(run_id)
+        return ids
+
+    @staticmethod
+    def _decisive_attempts(run: dict[str, Any]) -> int:
+        """Attempts that actually reached a match (technical failures excluded).
+
+        A technical failure never started a match (the center was unreachable
+        or rejected the start); it is kept for the record but must not
+        consume the retry budget of the pair.
+        """
+        return sum(1 for item in run.get("attempts") or []
+                   if not item.get("technical_failure"))
 
     def _wait_for_pause(self) -> None:
         while self.pause_path.exists():
@@ -338,6 +404,7 @@ class SeriesRunner:
                       "pace_ms": FROZEN_SETTINGS["pace_ms"],
                       "knowledge_mode": FROZEN_SETTINGS["knowledge_mode"]}
         started = time.monotonic()
+        match_accepted = False
         # Recompute the engine version per attempt to detect mid-series drift.
         self._engine_code_version = (git_version(self.engine_repo) if self.engine_repo
                                      else self._code_version)
@@ -347,6 +414,7 @@ class SeriesRunner:
             response = self._start_with_wait(parameters, run_id)
             if not response.get("accepted"):
                 raise RuntimeError(f"центр не принял запуск: {response}")
+            match_accepted = True
             self.manifest["active_request_id"] = run_id
             self._write_manifest()
             self.log(f"матч запущен: {run['run_key']} run_id={run_id}")
@@ -396,7 +464,9 @@ class SeriesRunner:
                     # An engine interruption is kept for the record; the queue
                     # resumes with a fresh run_id while attempts remain.  The
                     # pair stays undecided until a retry decides it.
-                    run["status"] = "retry" if attempt_number < self.max_attempts else "failed"
+                    run["status"] = ("retry"
+                                     if self._decisive_attempts(run) < self.max_attempts
+                                     else "failed")
                     self.log(f"обрыв в {run['run_key']} (попытка {attempt_number}); "
                              + ("повтор с новым run_id" if run["status"] == "retry"
                                 else "попытки исчерпаны"))
@@ -412,7 +482,9 @@ class SeriesRunner:
                 if path.is_file():
                     attempt["journal"] = str(path)
                     attempt["journal_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-                run["status"] = "retry" if attempt_number < self.max_attempts else "failed"
+                run["status"] = ("retry"
+                                 if self._decisive_attempts(run) < self.max_attempts
+                                 else "failed")
             else:
                 attempt["status"] = "failed"
                 attempt["error"] = "журнал отсутствует или неполный"
@@ -420,12 +492,24 @@ class SeriesRunner:
                 if path.is_file():
                     attempt["journal"] = str(path)
                     attempt["journal_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-                run["status"] = "retry" if attempt_number < self.max_attempts else "failed"
+                run["status"] = ("retry"
+                                 if self._decisive_attempts(run) < self.max_attempts
+                                 else "failed")
         except (OSError, urllib.error.URLError, RuntimeError, ValueError) as error:
             attempt["status"] = "failed"
             attempt["error"] = str(error)[:500]
-            run["status"] = "retry" if attempt_number < self.max_attempts else "failed"
-            self.log(f"сбой попытки {run['run_key']}: {error}")
+            if not match_accepted:
+                # The match never reached the center: a technical failure of
+                # the queue (center outage, rejection), not a match attempt.
+                # Kept for the record; the attempt budget is untouched.
+                attempt["technical_failure"] = True
+                run["status"] = "retry"
+                self.log(f"технический сбой до старта матча {run['run_key']}: {error}")
+            else:
+                run["status"] = ("retry"
+                                 if self._decisive_attempts(run) < self.max_attempts
+                                 else "failed")
+                self.log(f"сбой попытки {run['run_key']}: {error}")
         attempt["finished_at"] = utc_now()
         attempt["duration_s"] = round(time.monotonic() - started, 1)
         self.manifest.pop("active_request_id", None)
@@ -490,6 +574,8 @@ class SeriesRunner:
         self.check_availability()
         availability = self.manifest["availability"]
         started_count = 0
+        consecutive_technical = 0
+        series_stopped = False
         for run in self.manifest["runs"]:
             if limit is not None and started_count >= limit:
                 break
@@ -512,15 +598,37 @@ class SeriesRunner:
                 self.log(f"пропуск {run['run_key']}: LLM недоступен")
                 continue
             attempt_number = len(run["attempts"]) + 1
-            while attempt_number <= self.max_attempts and run["status"] not in ("complete", "failed"):
+            while (run["status"] not in ("complete", "failed")
+                   and self._decisive_attempts(run) < self.max_attempts):
                 self._run_attempt(run, attempt_number)
-                attempt_number += 1
+                attempt_number = len(run["attempts"]) + 1
                 self._regenerate_outputs()
+                last_attempt = run["attempts"][-1]
+                if last_attempt.get("technical_failure"):
+                    consecutive_technical += 1
+                    if consecutive_technical >= self.max_technical_failures:
+                        note = (f"серия приостановлена: {consecutive_technical} "
+                                "технических сбоев подряд (центр, вероятно, "
+                                "недоступен); попытки сохранены, повторный "
+                                "запуск продолжит с этого места")
+                        self.manifest.setdefault("incidents", []).append(
+                            {"at": utc_now(), "note": note})
+                        self._write_manifest()
+                        self.log(note)
+                        series_stopped = True
+                        break
+                else:
+                    consecutive_technical = 0
+            if series_stopped:
+                break
             if run["status"] == "retry":
                 run["status"] = "failed"
             started_count += 1
         self._regenerate_outputs()
-        self.log("серия обработана; итог — в summary.md")
+        if series_stopped:
+            self.log("серия остановлена (центр недоступен); итог — в summary.md")
+        else:
+            self.log("серия обработана; итог — в summary.md")
 
     def resume_pending(self) -> None:
         """Adopt or fail an attempt that was running when the process died."""
