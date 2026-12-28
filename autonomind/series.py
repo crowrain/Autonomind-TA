@@ -403,8 +403,11 @@ class SeriesRunner:
                 else:
                     run["status"] = "complete"
             elif attempt["status"] == "timed_out":
-                # The watchdog already classified this attempt; keep a partial
-                # journal reference when one exists.
+                # The watchdog stopped our own run at the emergency limit.
+                # A time limit is not a win and not a loss; the attempt keeps
+                # its record and the pair stays undecided.
+                attempt["outcome"] = "limit"
+                run["outcome"] = "limit"
                 path = self._journal_path(run_id)
                 if path.is_file():
                     attempt["journal"] = str(path)

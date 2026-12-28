@@ -350,6 +350,8 @@ class RunnerTests(unittest.TestCase):
             runner.run()
             run = runner.manifest["runs"][0]
             self.assertEqual(run["attempts"][0]["status"], "timed_out")
+            self.assertEqual(run["attempts"][0]["outcome"], "limit")
+            self.assertEqual(run["outcome"], "limit")
             self.assertEqual(client.stop_calls, 1)
 
     def test_unavailable_map_marked_explicitly(self):
