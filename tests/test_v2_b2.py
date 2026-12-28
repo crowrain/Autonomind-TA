@@ -212,6 +212,31 @@ class TaskEventJournalTests(unittest.TestCase):
         self.assertEqual(failed[0]["attempts"], 4)
         engine.close()
 
+    def test_completed_and_failed_fire_once_on_the_transition(self):
+        # A task observed "done"/"failed" across several steps is ONE
+        # completion/failure, not one event per observation (the first
+        # control run journalled 1250 "completed" events for 21 tasks).
+        engine, task = self._drive()
+        engine._observe_build_tasks({"tick": 100})  # pending
+        task.status = "done"
+        n_completed = 0
+        for tick in (200, 300, 400, 500):
+            records = engine._observe_build_tasks({"tick": tick})
+            n_completed += sum(1 for d in _events(records) if d["event"] == "completed")
+        self.assertEqual(n_completed, 1)  # one completion across four observations
+        engine.close()
+
+        engine, task = self._drive()
+        engine._observe_build_tasks({"tick": 100})
+        task.status = "failed"
+        task.last_error = "attempt_limit"
+        n_failed = 0
+        for tick in (200, 300, 400):
+            records = engine._observe_build_tasks({"tick": tick})
+            n_failed += sum(1 for d in _events(records) if d["event"] == "failed")
+        self.assertEqual(n_failed, 1)
+        engine.close()
+
 
 class ZoneAvailabilityTests(unittest.TestCase):
     """_site_facts_by_zone gives an evidence-based availability verdict."""

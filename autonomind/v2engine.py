@@ -308,14 +308,17 @@ class V2Engine:
                                              "event": "evicted", "reason": last_error,
                                              "point": list(prev_point) if prev_point else None,
                                              "zone": self.world.zone_of(prev_point) if prev_point else None}})
-                if status == "done":
+                # Lifecycle events fire on the TRANSITION into the state, not
+                # on every observation of it (a task observed "done" across N
+                # steps is one completion, not N).
+                if status == "done" and (previous is None or previous[0] != "done"):
                     records.append({"kind": "v2_task_event",
                                     "data": {"tick": tick, "task_id": task_id, "type": typ,
                                              "event": "completed",
                                              "point": list(point_key) if point_key else None,
                                              "zone": zone}})
                     self._task_evicted.discard(task_id)
-                elif status == "failed":
+                elif status == "failed" and (previous is None or previous[0] != "failed"):
                     records.append({"kind": "v2_task_event",
                                     "data": {"tick": tick, "task_id": task_id, "type": typ,
                                              "event": "failed", "reason": last_error,
