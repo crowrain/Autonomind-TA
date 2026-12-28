@@ -34,7 +34,13 @@ from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
 #: after the 2026-12-28 control series showed the model requesting structures
 #: the execution bridge can never place.  Additive and backwards compatible:
 #: readers of older contexts keep working (the fields simply are not there).
-CONTEXT_SCHEMA_VERSION = 2
+#: 3 replaces the target-sum budget rule with the unified deficit calculation
+#: (``construction_options.covered_by_type``, ``covered_by_type_zone``,
+#: ``max_new_count``) after the fix1 control series showed the validator and
+#: arbiter charging the full target sum while the executor only ever built
+#: the deficit.  Additive and backwards compatible: readers of older contexts
+#: keep working (the fields simply are not there).
+CONTEXT_SCHEMA_VERSION = 3
 
 #: Hard serialization budget for the context (characters). The v1 LLM plan
 #: request serialises its state compactly; 12k chars is a comparable bound
@@ -179,7 +185,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                    max_chars: int = DEFAULT_MAX_CHARS,
                    current_v1: dict[str, Any] | None = None,
                    side: str | None = None,
-                   build_targets: dict[str, str] | None = None) -> dict[str, Any]:
+                   build_targets: dict[str, str] | None = None,
+                   coverage: Any = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
@@ -194,6 +201,12 @@ def build_context(snapshot: dict[str, Any], *, style: str,
     place — without it the context offered 61 catalogue types while only the
     six role types ever became tasks (control series 2026-12-28: 76% of the
     requested construction units were silently unrealisable).
+    ``coverage`` is the :class:`~autonomind.v2plan.ConstructionCoverage` of
+    this snapshot: what the world already covers toward construction targets
+    (built, started, tasked -- foundation and assigned task counted once).
+    The context exposes it so the planner budgets the NEW work the validator
+    will charge, not the target sum (fix1 control series 2026-12-28: plans
+    rejected for a target sum the deficit calculation would have fit).
     """
     if not isinstance(snapshot, dict) or "tick" not in snapshot:
         raise ContextError("Snapshot is required")
@@ -280,7 +293,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
             army_by_type[typ] = army_by_type.get(typ, 0) + 1
             ready_combat += 1
     construction_options = _construction_options(catalog, side, builders,
-                                                 build_targets=build_targets)
+                                                 build_targets=build_targets,
+                                                 coverage=coverage)
     construction = snapshot.get("construction") or {}
     base_section = {
         "complete": construction.get("complete") or {},
@@ -352,7 +366,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
 
 def _construction_options(catalog: dict[str, Any] | None,
                           side: str | None, builders: int,
-                          build_targets: dict[str, str] | None = None) -> dict[str, Any]:
+                          build_targets: dict[str, str] | None = None,
+                          coverage: Any = None) -> dict[str, Any]:
     """Construction feasibility facts the validator enforces (stage-5/6).
 
     The model cannot comply with rules it cannot see: the closed schema limits
@@ -367,6 +382,14 @@ def _construction_options(catalog: dict[str, Any] | None,
     know which types carry real construction work.  ``None`` while the
     executor's roles are unresolved (before its first decide()) — never a
     guess.
+
+    ``coverage`` (a :class:`~autonomind.v2plan.ConstructionCoverage`) exposes
+    what the world already covers toward construction targets, by type and by
+    (type, zone): the budget the validator charges is the NEW work -- the
+    target sum minus this coverage -- so the planner calibrates against the
+    same number the validator, the arbiter and the executor use.  ``None``
+    when the coverage is not resolved: the budget fields stay, the rule text
+    keeps the conservative target-sum reading.
     """
     from .v2plan import CONSTRUCTION_LOAD_PER_BUILDER  # local import: v2plan imports this module
     types = sorted(structure_types(catalog, side)) if catalog else None
@@ -381,18 +404,37 @@ def _construction_options(catalog: dict[str, Any] | None,
         "load_per_builder": CONSTRUCTION_LOAD_PER_BUILDER,
     }
     if builders is not None:
-        options["max_total_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
-    options["rule"] = ("construction types must come from construction_options.types; "
-                       "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
-                       "-- any type outside the list rejects the whole plan; "
-                       "prefer construction_options.buildable_types for construction entries: "
-                       "those are the structures the executor can actually place, a type outside "
-                       "buildable_types is only recorded as a production intent and never built; "
-                       "count is the target total including built and started structures; "
-                       "the sum of all construction counts must not exceed max_total_count; "
-                       "when situation.economy_saturated is true the reserves are full: extra "
-                       "extractors/solar add almost nothing, prefer defense and military within "
-                       "the budget")
+        options["max_new_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
+    if coverage is not None:
+        view = coverage.view()
+        options["covered_by_type"] = view["by_type"]
+        options["covered_by_type_zone"] = view["by_type_zone"]
+        options["rule"] = ("construction types must come from construction_options.types; "
+                           "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
+                           "-- any type outside the list rejects the whole plan; "
+                           "prefer construction_options.buildable_types for construction entries: "
+                           "those are the structures the executor can actually place, a type outside "
+                           "buildable_types is only recorded as a production intent and never built; "
+                           "count is the TARGET total for the type including what is already built, "
+                           "started or tasked -- covered_by_type shows what already counts toward "
+                           "each type; the SUM of new work (count minus covered) across all "
+                           "construction entries must not exceed max_new_count, the capacity of the "
+                           "known builders -- exceeding it rejects the plan (insufficient_builders); "
+                           "when situation.economy_saturated is true the reserves are full: extra "
+                           "extractors/solar add almost nothing, prefer defense and military within "
+                           "the budget")
+    else:
+        options["rule"] = ("construction types must come from construction_options.types; "
+                           "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
+                           "-- any type outside the list rejects the whole plan; "
+                           "prefer construction_options.buildable_types for construction entries: "
+                           "those are the structures the executor can actually place, a type outside "
+                           "buildable_types is only recorded as a production intent and never built; "
+                           "count is the target total including built and started structures; "
+                           "the sum of all construction counts must not exceed max_new_count; "
+                           "when situation.economy_saturated is true the reserves are full: extra "
+                           "extractors/solar add almost nothing, prefer defense and military within "
+                           "the budget")
     if buildable is None:
         options["buildable_note"] = ("executor construction roles are not resolved yet; "
                                      "construction entries are checked against types")

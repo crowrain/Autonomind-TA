@@ -603,11 +603,14 @@ class RejectionObservabilityTests(unittest.TestCase):
         engine.close()
 
     def test_insufficient_builders_rejection_records_builder_counts(self):
-        # Two builders (ARMCOM + ARMCK) carry a budget of 8; the model
-        # proposes 9.  The rejection carries both builder counts so the
-        # journal alone tells model over-budgeting apart from a world change.
-        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 5},
-                                         {"type": "ARMSOLAR", "zone": "center", "count": 4}])
+        # Two builders (ARMCOM + ARMCK) carry a budget of 8.  The model
+        # proposes targets totalling 12; the world already tasks 1 ARMLLT and
+        # 1 ARMSOLAR (the fixed plan's injections), so the unified deficit
+        # calculation charges 10 -- still over budget.  The rejection carries
+        # the deficit detail and both builder counts so the journal alone
+        # tells model over-budgeting apart from a world change.
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 7},
+                                         {"type": "ARMSOLAR", "zone": "center", "count": 5}])
         engine = make_engine(request_fn=immediate_ok(raw))
         engine.step(observation(0))
         records = poll_until(lambda recs, e: any(d["status"] == "rejected" for d in decisions(recs)),
@@ -616,7 +619,13 @@ class RejectionObservabilityTests(unittest.TestCase):
         self.assertTrue(rejected, f"expected the budget rejection, got {decisions(records)}")
         self.assertEqual(rejected[0]["builders_at_request"], 2)
         self.assertEqual(rejected[0]["builders_now"], 2)
-        self.assertIn("9", rejected[0]["error"])
+        self.assertIn("10", rejected[0]["error"])
+        deficit = rejected[0]["deficit"]
+        self.assertEqual(deficit["new_work_total"], 10)
+        self.assertEqual(deficit["target_total"], 12)
+        self.assertEqual(deficit["budget"], 8)
+        self.assertEqual(deficit["new_work"], {"ARMLLT": 6, "ARMSOLAR": 4})
+        self.assertEqual(deficit["covered"]["by_type"].get("ARMLLT"), 1)
         engine.close()
 
     def test_insufficient_builders_shows_world_change_since_request(self):
@@ -675,7 +684,12 @@ class RejectionObservabilityTests(unittest.TestCase):
     def test_instruction_names_the_catalogue_and_the_builder_budget(self):
         from autonomind.v2engine import V2_INSTRUCTION
         self.assertIn("construction_options.types", V2_INSTRUCTION)
-        self.assertIn("max_total_count", V2_INSTRUCTION)
+        # The budget rule is the unified deficit calculation: the target sum
+        # minus what the world already covers (the fix1 control series charged
+        # the full target sum while the executor built only the deficit).
+        self.assertIn("max_new_count", V2_INSTRUCTION)
+        self.assertIn("covered_by_type", V2_INSTRUCTION)
+        self.assertNotIn("max_total_count", V2_INSTRUCTION)
         # The type-spelling guidance: the control battle showed the model
         # inventing near-miss tokens (ARMRADAR for ARMRAD); the instruction
         # must demand exact copies, and the validator stays strict either way.
@@ -878,6 +892,141 @@ class RealPolicyIntegrationTests(unittest.TestCase):
             self.assertIn("attack_group", policy.config)
             decision = policy.decide(self._observation(120, [commander]), {})
             self.assertIsInstance(decision.actions, list)
+        finally:
+            engine.close()
+
+
+# ---------------------------------------------------------------------------
+# The unified deficit calculation end to end (fix series 2026-12-28)
+# ---------------------------------------------------------------------------
+
+def _struct(unit_id, typ, build, x, z):
+    return {"id": unit_id, "type": typ, "owner": 0, "position": [x, 0, z],
+            "health": 750, "build": build}
+
+
+class UnifiedCountTests(unittest.TestCase):
+    """count is the target total; the budget charges the deficit (7/5/2 over
+    6/4/1 needs 3 units of work, not 14).  The context, the validator, the
+    arbiter and the executor all read the one ConstructionCoverage accounting,
+    and a foundation with its assigned task is counted once.
+    """
+
+    def test_target_7_5_2_over_6_4_1_injects_three_not_fourteen(self):
+        from autonomind.policy import BuildTask
+        gate = threading.Event()
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 7},
+                                         {"type": "ARMSOLAR", "zone": "center", "count": 5},
+                                         {"type": "ARMEX", "zone": "center", "count": 2}])
+
+        def gated_request(profile, context):
+            gate.wait(timeout=10)
+            return raw, {"latency_ms": 5}
+
+        engine = make_engine(request_fn=gated_request)
+        try:
+            engine.step(observation(0))  # request starts; fixed plan applies
+            # Control the arrival state exactly: drop the fixed plan's tasks,
+            # script the world (6 ARMLLT: 4 done + 2 rising, 4 ARMSOLAR done,
+            # no ARMEX) plus one pending ARMEX task -> covered 6/4/1.
+            engine.executor.tasks.clear()
+            engine.executor.tasks["build-x"] = BuildTask("build-x", "metal", "ARMEX", 0)
+            gate.set()
+            wait_in_flight(engine)
+            units = [
+                {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500],
+                 "health": 3000, "build": 100},
+                {"id": 2, "type": "ARMCK", "owner": 0, "position": [520, 0, 500],
+                 "health": 400, "build": 100},
+                _struct(10, "ARMLLT", 100, 560, 500), _struct(11, "ARMLLT", 100, 620, 500),
+                _struct(12, "ARMLLT", 100, 680, 500), _struct(13, "ARMLLT", 100, 740, 500),
+                _struct(14, "ARMLLT", 40, 800, 500), _struct(15, "ARMLLT", 70, 860, 500),
+                _struct(20, "ARMSOLAR", 100, 920, 500), _struct(21, "ARMSOLAR", 100, 980, 500),
+                _struct(22, "ARMSOLAR", 100, 1040, 500), _struct(23, "ARMSOLAR", 100, 1100, 500),
+            ]
+            result = engine.step(observation(120, units=units))
+            accepted = [d for d in decisions(result["records"]) if d["status"] == "accepted"]
+            self.assertTrue(accepted, f"expected acceptance, got {decisions(result['records'])}")
+            injected = [task for task in engine.executor.tasks.values()
+                        if task.task_id.startswith("v2build")]
+            # 3 units of new work -- one per type -- not the 14 target sum.
+            self.assertEqual(len(injected), 3)
+            self.assertEqual(sorted(task.unit_type for task in injected),
+                             ["ARMEX", "ARMLLT", "ARMSOLAR"])
+            construction = [rec["data"] for rec in result["records"]
+                            if rec["kind"] == "v2_construction"]
+            self.assertTrue(construction)
+            coverage = construction[-1].get("coverage")
+            self.assertIsNotNone(coverage, "the construction record carries the coverage view")
+            self.assertEqual(coverage["by_type"].get("ARMLLT"), 6)
+            self.assertEqual(coverage["by_type"].get("ARMSOLAR"), 4)
+            self.assertEqual(coverage["by_type"].get("ARMEX"), 1)
+        finally:
+            engine.close()
+
+    def test_rising_frame_and_its_task_are_not_double_counted(self):
+        # Regression for the injection double count: a rising structure and
+        # its still-assigned task are the same work.  Target 3 ARMLLT with one
+        # rising frame, its assigned task and one pending task: covered 2, the
+        # deficit 1 -- the old three-way sum read covered 3 and injected
+        # nothing, under-filling the target.
+        from autonomind.policy import BuildTask
+        gate = threading.Event()
+        raw = llm_plan_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 3}])
+
+        def gated_request(profile, context):
+            gate.wait(timeout=10)
+            return raw, {"latency_ms": 5}
+
+        engine = make_engine(request_fn=gated_request)
+        try:
+            engine.step(observation(0))
+            engine.executor.tasks.clear()
+            # The rising frame's task (assigned, at the frame's site) and an
+            # unsited pending task: the pair counts once with the frame.
+            engine.executor.tasks["build-a"] = BuildTask(
+                "build-a", "defense", "ARMLLT", 0, point=(560, 500), status="assigned")
+            engine.executor.tasks["build-b"] = BuildTask("build-b", "defense", "ARMLLT", 0)
+            gate.set()
+            wait_in_flight(engine)
+            units = [
+                {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500],
+                 "health": 3000, "build": 100},
+                {"id": 2, "type": "ARMCK", "owner": 0, "position": [520, 0, 500],
+                 "health": 400, "build": 100},
+                _struct(14, "ARMLLT", 40, 560, 500),
+            ]
+            result = engine.step(observation(120, units=units))
+            accepted = [d for d in decisions(result["records"]) if d["status"] == "accepted"]
+            self.assertTrue(accepted, f"expected acceptance, got {decisions(result['records'])}")
+            injected = [task for task in engine.executor.tasks.values()
+                        if task.task_id.startswith("v2build")]
+            self.assertEqual(len(injected), 1)  # 3 target - 2 covered = 1 new
+            self.assertEqual(injected[0].unit_type, "ARMLLT")
+        finally:
+            engine.close()
+
+    def test_context_offers_the_coverage_the_validator_charges(self):
+        # The request context carries the coverage at request time: the model
+        # calibrates its targets against the same numbers the validator, the
+        # arbiter and the executor use.
+        engine = make_engine()
+        try:
+            result = engine.step(observation(0, units=[
+                {"id": 1, "type": "ARMCOM", "owner": 0, "position": [500, 0, 500],
+                 "health": 3000, "build": 100},
+                {"id": 2, "type": "ARMCK", "owner": 0, "position": [520, 0, 500],
+                 "health": 400, "build": 100},
+                _struct(10, "ARMLLT", 100, 560, 500),
+                _struct(11, "ARMLLT", 40, 620, 500),
+            ]))
+            context_records = [rec["data"] for rec in result["records"]
+                               if rec["kind"] == "v2_context"]
+            self.assertTrue(context_records)
+            options = context_records[-1]["context"]["construction_options"]
+            self.assertEqual(options["covered_by_type"].get("ARMLLT"), 2)
+            self.assertEqual(options["max_new_count"], 8)  # 2 builders x 4
+            self.assertIn("covered_by_type", options["rule"])
         finally:
             engine.close()
 

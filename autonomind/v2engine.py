@@ -37,10 +37,11 @@ from typing import Any, Callable
 from .llm import LLMError, request as llm_request, validate_profile
 from .policy import BuildTask
 from .v2context import AVAILABLE_ZONES, build_context, serialize_context
-from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, PlanError,
-                     arbitrate_construction, fixed_plan, normalize_catalog,
-                     plan_to_v1_config, validate_plan)
-from .worldmodel import WorldModel
+from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, ConstructionCoverage,
+                     PlanError, arbitrate_construction, construction_new_work,
+                     fixed_plan, normalize_catalog, plan_to_v1_config,
+                     validate_plan)
+from .worldmodel import WorldModel, is_structure_type
 
 V2_JOURNAL_FORMAT = 5
 
@@ -63,9 +64,12 @@ V2_INSTRUCTION = (
     "this executor can actually place; a type outside buildable_types is only recorded as a "
     "production intent and never built (when buildable_types is null the executor roles are "
     "not resolved yet); "
-    "zone from the listed zones; count is the TARGET total including what is "
-    "already built or started; the SUM of all construction counts must not exceed "
-    "construction_options.max_total_count, which is the capacity of the known builders; "
+    "zone from the listed zones; count is the TARGET total for the type including "
+    "what is already built, started or tasked (construction_options.covered_by_type "
+    "shows what already counts toward each type); the SUM of new work (count minus "
+    "covered) across all construction entries must not exceed "
+    "construction_options.max_new_count, which is the capacity of the known builders -- "
+    "exceeding it rejects the plan (insufficient_builders); "
     "when situation.economy_saturated is true the reserves are full: extra extractors/solar "
     "add almost nothing, prefer defense and military within the budget), "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
@@ -334,7 +338,8 @@ class V2Engine:
             self._active_plan_id = None
         valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
         fallback = fixed_plan(self.style, snapshot, catalog=self.catalog, zones=self.zones,
-                              build_targets=self._build_targets())
+                              build_targets=self._build_targets(),
+                              coverage=self._coverage(snapshot))
         source = "fallback_fixed" if self._plan_source == "llm" else "fixed"
         self._register_plan(fallback, source, tick=tick,
                             valid_until=tick + valid_ticks if self.profile else tick + 3600,
@@ -353,7 +358,8 @@ class V2Engine:
         context = build_context(snapshot, style=self.style, plan_history=self._plan_history,
                                 zones=self.zones, catalog=self.catalog, side=self.side,
                                 current_v1=self._current_v1,
-                                build_targets=self._build_targets())
+                                build_targets=self._build_targets(),
+                                coverage=self._coverage(snapshot))
         serialized = serialize_context(context)
         self.context_chars_last = len(serialized)
         context_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
@@ -425,15 +431,22 @@ class V2Engine:
             self.logger(f"v2: plan {plan_id} rejected (expired_on_arrival)")
             return
         try:
+            coverage = self._coverage(snapshot)
             plan = validate_plan(raw, catalog=self.catalog, zones=self.zones,
                                  builders_available=self.world.builders_available(),
                                  side=self.side,
-                                 ready_combat=self.world.ready_combat_units())
+                                 ready_combat=self.world.ready_combat_units(),
+                                 coverage=coverage)
         except PlanError as error:
             data: dict[str, Any] = {"tick": tick, "plan_id": plan_id, "status": "rejected",
                                     "reason": error.reason, "error": str(error)[:300],
                                     "proposal": _proposal_excerpt(raw),
                                     "metrics": metrics}
+            if error.details:
+                # The deficit detail (what was asked, what the world already
+                # covered, what was charged) so the journal alone tells model
+                # over-budgeting apart from the world changing in between.
+                data["deficit"] = error.details
             if error.reason == "insufficient_builders":
                 # Distinguish "the model over-budgeted" from "the world changed
                 # after the request": the two need different follow-up.
@@ -487,17 +500,49 @@ class V2Engine:
             return None
         return {role: str(typ) for role, typ in role_types.items() if isinstance(typ, str)}
 
+    def _active_construction_tasks(self) -> list[Any]:
+        """Live construction tasks: injected and executor-native, pending/assigned."""
+        tasks = getattr(self.executor, "tasks", None)
+        if not isinstance(tasks, dict):
+            return []
+        return [task for task in tasks.values()
+                if getattr(task, "status", None) in ("pending", "assigned")]
+
+    def _coverage(self, snapshot: dict[str, Any]) -> ConstructionCoverage:
+        """What the world already covers toward construction targets.
+
+        The one accounting shared by context, validator, arbiter and executor
+        (:class:`~autonomind.v2plan.ConstructionCoverage`): completed and
+        in-progress structures of this side plus live construction tasks, a
+        foundation and its assigned task counted once.  ``snapshot`` is the
+        state the plan is judged against -- at request time for the context,
+        at arrival for the validator/arbiter/executor (the world may have
+        changed in between; the rejection carries both builder counts).
+        """
+        catalog = self.catalog
+        is_structure = None
+        if catalog:
+            def is_structure(typ: str) -> bool:
+                return is_structure_type(catalog, typ)
+        return ConstructionCoverage((snapshot.get("own") or {}).values(),
+                                    self._active_construction_tasks(),
+                                    zone_of=self.world.zone_of,
+                                    is_structure=is_structure)
+
     # ------------------------------------------------------------------ arbitration
     def _arbitrate(self, plan: dict[str, Any] | None, plan_id: str | None,
                    snapshot: dict[str, Any]) -> dict[str, Any]:
-        del snapshot
         if plan is None or plan_id is None:
             return {"claims": {}, "preemptions": 0, "deferred": [], "accepted": []}
         # A known builder count is passed as-is: zero builders mean zero
         # construction budget (the plan's entries are deferred, not guessed).
+        # The budget is charged with the NEW work each entry implies -- the
+        # unified deficit calculation against the arrival state, the same
+        # numbers the validator checked and the executor will inject.
         accepted, deferred = arbitrate_construction(
             plan, self.arbiter, plan_id,
-            builders_available=self.world.builders_available())
+            builders_available=self.world.builders_available(),
+            coverage=self._coverage(snapshot))
         return {"claims": self.arbiter.summary()["claims"],
                 "preemptions": len(self.arbiter.events),
                 "deferred": deferred,
@@ -525,17 +570,20 @@ class V2Engine:
                                          "factory_queue": config["factory_queue"],
                                          "max_builders": config["max_builders"]})
             self.executor.allow_risky_actions = risk
+            coverage = self._coverage(snapshot)
             tasks_created, production_targets, deduped_existing = self._apply_construction(
-                plan, snapshot, accepted_keys, plan_id)
+                plan, snapshot, accepted_keys, plan_id, coverage=coverage)
         apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,
                         "tasks_cancelled": tasks_cancelled,
                         "production_targets": production_targets, "records": records}
-        if tasks_created or tasks_cancelled or production_targets or deduped_existing:
+        if (tasks_created or tasks_cancelled or production_targets or deduped_existing) \
+                and self.executor is not None:
             records.append({"kind": "v2_construction",
                             "data": {"tick": snapshot["tick"], "plan_id": plan_id,
                                      "created": tasks_created, "cancelled": tasks_cancelled,
                                      "production_targets": production_targets,
-                                     "deduped_existing": dict(sorted(deduped_existing.items()))}})
+                                     "deduped_existing": dict(sorted(deduped_existing.items())),
+                                     "coverage": coverage.view()}})
         return apply_result
 
     def _live_injected_tasks(self) -> list[tuple[str, str]]:
@@ -552,7 +600,8 @@ class V2Engine:
         return result
 
     def _apply_construction(self, plan: dict[str, Any], snapshot: dict[str, Any],
-                            accepted_keys: set[str], plan_id: str) -> tuple[list[str], list[str], dict[str, int]]:
+                            accepted_keys: set[str], plan_id: str,
+                            coverage: ConstructionCoverage | None = None) -> tuple[list[str], list[str], dict[str, int]]:
         """Inject plan-directed construction tasks into the v1 task system.
 
         Only entries the arbiter accepted are injected.  The plan's ``count``
@@ -610,6 +659,20 @@ class V2Engine:
                     typ = str(getattr(task, "unit_type", "") or "")
                     if typ:
                         executor_active_by_type[typ] = executor_active_by_type.get(typ, 0) + 1
+        # The unified coverage accounting (ConstructionCoverage): completed
+        # and in-progress structures plus live tasks, a foundation and its
+        # still-assigned task counted once -- the same numbers the validator
+        # charged and the arbiter reserved against.  The old three-way sum
+        # counted a rising structure and its task twice, under-filling targets
+        # (a target of 3 with one rising frame and one pending task read as
+        # fully covered and injected nothing).
+        if coverage is None:
+            coverage = self._coverage(snapshot)
+        _per_entry, deficit = construction_new_work(plan.get("construction") or [], coverage)
+        # The dedup record keeps its meaning -- how much of a target the
+        # executor's OWN active tasks already cover (structures and injected
+        # tasks subtracted first) -- so the journal shows why no task was
+        # injected for a type the executor already works on.
         structures_by_type: dict[str, int] = {}
         for record in (snapshot.get("own") or {}).values():
             if record.get("status") != "active":
@@ -618,15 +681,11 @@ class V2Engine:
             if build == 100 or (type(build) in (int, float) and build > 0):
                 typ = str(record.get("type", ""))
                 structures_by_type[typ] = structures_by_type.get(typ, 0) + 1
-        deficit: dict[str, int] = {}
         for typ, target in type_target.items():
-            have = (structures_by_type.get(typ, 0) + live_by_type.get(typ, 0)
-                    + executor_active_by_type.get(typ, 0))
             covered = min(executor_active_by_type.get(typ, 0),
                           max(0, target - structures_by_type.get(typ, 0) - live_by_type.get(typ, 0)))
             if covered:
                 deduped[typ] = covered
-            deficit[typ] = max(0, target - have)
         for entry in plan.get("construction") or []:
             key = f"{entry['type']}@{entry['zone']}"
             if key not in accepted_keys:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import time
 import hashlib
 import json
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,7 @@ from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
 from .battle import UNTIL_GAME_OVER_TICKS, step_reports_game_over, terminal_match_result
 from .llm import LLMError, context as llm_context, plan as llm_plan, validate_profile
-from .experiment import observe, read_events
+from .experiment import observe, read_events, read_events_with_diagnostics
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, MCPToolError, OAClient
 from .metal import metal_grid
@@ -27,6 +29,85 @@ from .visibility import VisibilityError
 REQUIRED = {"game.info", "game.status", "units.list", "units.orders", "units.types",
             "orders.issue", "clock.step", "map.info", "map.visibility", "map.radar",
             "events.read", "ui.wait", "ui.click", "ui.tree"}
+
+
+#: OA 0.9.8 can answer clock.step with fewer ticks than asked while the match
+#: keeps running.  The engine source (runtime.cpp run_granted_ticks /
+#: run_one_match_step, runtime_play_host.cpp run_ticks, mcp/actions.cpp) shows
+#: why: the grant breaks when a tick throws a simulation error or notes a
+#: match fault; OA clears the fault and the match keeps running, and the MCP
+#: slot answers the held partial result (a ran-0 stop is refused instead).
+#: The six fix1-series interruptions (2026-12-28) aborted a healthy active
+#: match on such a step -- the client never tried to continue, so the
+#: "OA unstable under load" reading was never tested.  Recovery is therefore
+#: bounded by attempts and time: a short step with real progress continues
+#: the run from the fresh observation; a stalled clock is diagnosed and fails
+#: the run without inventing an outcome.
+CLOCK_MAX_PARTIAL_STREAK = 25
+CLOCK_PARTIAL_STREAK_SECONDS = 300.0
+CLOCK_MAX_ZERO_STREAK = 3
+
+
+class ClockRecovery:
+    """Bounded recovery state for OA's short clock steps (see execute())."""
+
+    def __init__(self) -> None:
+        self.partial_streak = 0
+        self.partial_streak_start: float | None = None
+        self.zero_streak = 0
+        self.partial_total = 0
+        self.partial_ticks_total = 0
+        self.recent: deque[dict[str, Any]] = deque(maxlen=6)
+
+
+async def resume_if_paused(client: OAClient, journal: Journal,
+                           observation: dict[str, Any]) -> dict[str, Any]:
+    """Resume a match OA holds paused and re-observe; a step cannot run paused.
+
+    A pause landing mid-grant is OA's ClockStop::paused condition and answers
+    the held slot with a short success.  The runner owns the match session
+    (architecture: the MCP adapter is its sole owner) and nothing in a
+    headless run pauses on purpose, so resume once and journal it.  A match
+    that stays paused is a diagnosed failure, never silently fought.
+    """
+    if not (observation.get("game") or {}).get("paused"):
+        return observation
+    journal.append("clock_paused", {"tick": observation.get("tick"), "paused": True})
+    try:
+        result = await client.tool("game.pause", {"paused": False})
+        journal.append("clock_paused_resume", {"tick": observation.get("tick"), "result": result})
+    except MCPError as error:
+        journal.append("clock_paused_resume", {"tick": observation.get("tick"),
+                                               "error": str(error)[:300]})
+    observation = await observe(client)
+    journal.append("observation", observation)
+    if (observation.get("game") or {}).get("paused"):
+        raise MCPError("The match stayed paused after the resume attempt")
+    return observation
+
+
+async def refresh_observation(client: OAClient, journal: Journal, cursor: int,
+                              player: int, *, diagnostics_journaled: bool,
+                              speech_journaled: bool) -> tuple[dict[str, Any], int]:
+    """Re-observe after a clock anomaly; journal the events and fresh state.
+
+    Returns (observation, cursor).  Used by the short-step, refusal and
+    zero-progress paths, which must look at the real match state before
+    deciding to continue or to fail.
+    """
+    observation = await observe(client)
+    cursor, events, speech, diagnostics = await read_events_with_diagnostics(
+        client, cursor, player)
+    for event in events:
+        journal.append("event", event)
+    if diagnostics_journaled:
+        for note in diagnostics:
+            journal.append("diagnostic_event", note)
+    if speech_journaled:
+        for note in speech:
+            journal.append("speech", note)
+    journal.append("observation", observation)
+    return observation, cursor
 
 
 def load_settings(path: Path | None) -> dict[str, int] | None:
@@ -111,7 +192,25 @@ async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journ
     results = await asyncio.gather(*tasks, step_task, return_exceptions=True)
     step = results[-1]
     if isinstance(step, BaseException):
+        # The step failed: journal the orders' known outcomes first -- an
+        # order OA applied is a fact, and a refused clock step must not lose
+        # them -- then propagate the step error.
+        _journal_order_results(actions, results, policy, journal, tick, ticks, strict=False)
         raise step
+    _journal_order_results(actions, results, policy, journal, tick, ticks, strict=True)
+    return step
+
+
+def _journal_order_results(actions: list[Action], results: list[Any], policy: BaselinePolicy,
+                           journal: Journal, tick: int, ticks: int, *, strict: bool) -> None:
+    """Journal known order outcomes of one apply_actions round.
+
+    ``strict`` is the normal path: a refusal is journaled and the action
+    released, an unknown outcome or an unapplied order raises (the order may
+    have landed -- retrying it is not safe).  ``strict=False`` runs when the
+    clock step already failed: unknown outcomes are skipped (the step error
+    dominates the failure) and only the known results are journaled.
+    """
     for action, result in zip(actions, results):
         if isinstance(result, MCPToolError):
             policy.reject(action, str(result))
@@ -119,12 +218,15 @@ async def apply_actions(client: OAClient, policy: BaselinePolicy, journal: Journ
                                               "error": str(result)})
             continue
         if isinstance(result, BaseException):
-            raise result
-        applied = result.get("applied_tick")
+            if strict:
+                raise result
+            continue
+        applied = result.get("applied_tick") if isinstance(result, dict) else None
         if type(applied) is not int or not tick < applied <= tick + ticks:
-            raise MCPError("Order was not applied during the requested step")
+            if strict:
+                raise MCPError("Order was not applied during the requested step")
+            continue
         journal.append("order_result", {"reason": action.reason, "applied_tick": applied})
-    return step
 
 
 def apply_llm_fallback(policy: BaselinePolicy) -> None:
@@ -217,6 +319,11 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
         # replaying them must not append records they never contained.
         speech_journaled = (expected is None
                             or any(record.get("kind") == "speech" for record in expected))
+        # The same gate for OA's diagnostic notes (console/ticker/alert): a
+        # journal recorded before them must replay without new records.
+        diagnostics_journaled = (expected is None
+                                 or any(record.get("kind") == "diagnostic_event"
+                                        for record in expected))
         if recorded is not None and (recorded.get("format") != 4
                 or recorded.get("mode") not in ("baseline", "survival-defense", "survival-offense")):
             raise JournalError("Unsupported baseline journal format")
@@ -244,7 +351,8 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                   "oa_sha256": exe_hash, "game_data_sha256": data_hash}
         if until_game_over:
             config["until_game_over"] = True
-        async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout) as client:
+        async with OAClient(args.oa_bin, args.game_dir, args.seed, args.timeout,
+                            stderr_path=getattr(args, "oa_stderr", None)) as client:
             missing = REQUIRED - client.tools.keys()
             if missing:
                 raise MCPError(f"OA lacks required MCP tools: {', '.join(sorted(missing))}")
@@ -291,13 +399,16 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             journal.append("match_started", match_data)
             observation = await observe(client)
             player = observation["player"]
-            cursor, events, speech = await read_events(client, 0, player)
+            cursor, events, speech, diagnostics = await read_events_with_diagnostics(client, 0, player)
             journal.append("observation", observation)
             for event in events:
                 journal.append("event", event)
             if speech_journaled:
                 for note in speech:
                     journal.append("speech", note)
+            if diagnostics_journaled:
+                for note in diagnostics:
+                    journal.append("diagnostic_event", note)
 
             finished = False
             final_tick = observation["tick"]
@@ -305,6 +416,7 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
             final_outcome = None
             next_plan_tick = observation["tick"]
             plan_valid_until = -1
+            recovery = ClockRecovery()
             for _ in range(baseline_chunks(args)):
                 remaining = args.ticks
                 while remaining:
@@ -356,9 +468,75 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     decision = policy.decide(observation, queues)
                     journal.append("decision", {"tick": observation["tick"], "notes": decision.notes,
                                                 "tasks": decision.tasks})
-                    step = await apply_actions(client, policy, journal, decision.actions,
-                                               observation["tick"], step_ticks)
+                    step_error = None
+                    try:
+                        step = await apply_actions(client, policy, journal, decision.actions,
+                                                   observation["tick"], step_ticks)
+                    except MCPToolError as error:
+                        # OA refused the clock step (mcp/actions.cpp answers a
+                        # ran-0 refusal without running the grant: "the clock
+                        # did not step", "the match is paused", "the match has
+                        # finished").  Nothing ran, so the match is still here:
+                        # diagnose, resume a pause if one holds the clock, and
+                        # retry with a bounded count instead of failing an
+                        # active match.  Order refusals are journalled inside
+                        # apply_actions; only the step's refusal reaches here.
+                        step_error = str(error)
+                        step = None
+                    if step is None:
+                        recovery.zero_streak += 1
+                        journal.append("clock_refused",
+                                       {"tick": observation["tick"],
+                                        "error": step_error[:300],
+                                        "zero_streak": recovery.zero_streak,
+                                        "paused": bool(observation["game"].get("paused"))})
+                        if recovery.zero_streak > CLOCK_MAX_ZERO_STREAK:
+                            raise MCPError(f"Clock refused the step {recovery.zero_streak} "
+                                           f"times in a row: {step_error}")
+                        observation, cursor = await refresh_observation(
+                            client, journal, cursor, player,
+                            diagnostics_journaled=diagnostics_journaled,
+                            speech_journaled=speech_journaled)
+                        if observation["game"].get("paused"):
+                            observation = await resume_if_paused(client, journal, observation)
+                        if observation["game"].get("game_over"):
+                            final_tick = observation["tick"]
+                            final_outcome = await terminal_outcome(client, cursor, player,
+                                                                   journal, final_tick)
+                            terminal_event = True
+                            finished = True
+                            break
+                        continue
                     reported_ran = step.get("ran")
+                    if reported_ran == 0 and not step_reports_game_over(step):
+                        # A ran-0 success without the game-over event: OA
+                        # refuses such a step (mcp/actions.cpp clock_result),
+                        # so this is a protocol surprise.  Treat it as zero
+                        # progress -- diagnose, bounded retry, then fail
+                        # without inventing a result.
+                        recovery.zero_streak += 1
+                        journal.append("clock_zero_progress",
+                                       {"tick": step.get("tick"),
+                                        "before": observation["tick"],
+                                        "zero_streak": recovery.zero_streak,
+                                        "step": step})
+                        if recovery.zero_streak > CLOCK_MAX_ZERO_STREAK:
+                            raise MCPError(f"Clock made zero progress "
+                                           f"{recovery.zero_streak} times in a row: {step}")
+                        observation, cursor = await refresh_observation(
+                            client, journal, cursor, player,
+                            diagnostics_journaled=diagnostics_journaled,
+                            speech_journaled=speech_journaled)
+                        if observation["game"].get("paused"):
+                            observation = await resume_if_paused(client, journal, observation)
+                        if observation["game"].get("game_over"):
+                            final_tick = observation["tick"]
+                            final_outcome = await terminal_outcome(client, cursor, player,
+                                                                   journal, final_tick)
+                            terminal_event = True
+                            finished = True
+                            break
+                        continue
                     ran = validate_step(step, observation["tick"], step_ticks,
                                         allow_tick_discrepancy=siting_revision >= 14)
                     step_result = {"tick": step["tick"], "ran": ran}
@@ -377,15 +555,65 @@ async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | Non
                     observation = await observe(client)
                     if observation["tick"] != step["tick"]:
                         raise MCPError("Observation does not match the baseline step")
-                    cursor, events, speech = await read_events(client, cursor, player)
+                    cursor, events, speech, diagnostics = await read_events_with_diagnostics(
+                        client, cursor, player)
                     for event in events:
                         journal.append("event", event)
                     if speech_journaled:
                         for note in speech:
                             journal.append("speech", note)
+                    if diagnostics_journaled:
+                        for note in diagnostics:
+                            journal.append("diagnostic_event", note)
                     journal.append("observation", observation)
                     if ran < step_ticks and not observation["game"].get("game_over"):
-                        raise MCPError("Clock stopped before the end of the baseline step")
+                        # OA answered a short step as a partial success: the
+                        # simulation grant stopped early on a tick -- a
+                        # tick-level simulation error or a match fault broke
+                        # the grant (runtime.cpp run_granted_ticks); OA cleared
+                        # the fault and the match is still running (the six
+                        # fix1-series interruptions aborted a healthy active
+                        # match here without ever trying to continue).  The
+                        # step made real progress -- ran is the validated tick
+                        # count, the counter discrepancy included -- so the run
+                        # continues from the fresh observation with the
+                        # remaining budget.  Orders of this step were applied
+                        # and journaled above; the next iteration decides from
+                        # the new state and never re-sends them.  Recovery is
+                        # bounded by attempts and time, so a stalled clock is
+                        # diagnosed instead of crawled or fought forever.
+                        recovery.partial_streak += 1
+                        recovery.partial_total += 1
+                        recovery.partial_ticks_total += ran
+                        recovery.recent.append({"tick": step["tick"], "ran": ran,
+                                                "reported_ran": reported_ran,
+                                                "step_ticks": step_ticks})
+                        now = time.monotonic()
+                        if recovery.partial_streak_start is None:
+                            recovery.partial_streak_start = now
+                        streak_seconds = now - recovery.partial_streak_start
+                        observation = await resume_if_paused(client, journal, observation)
+                        journal.append("clock_partial",
+                                       {"tick": step["tick"], "ran": ran,
+                                        "reported_ran": reported_ran,
+                                        "step_ticks": step_ticks,
+                                        "remaining_after": remaining - ran,
+                                        "partial_streak": recovery.partial_streak,
+                                        "partial_total": recovery.partial_total,
+                                        "partial_ticks_total": recovery.partial_ticks_total,
+                                        "streak_seconds": round(streak_seconds, 1),
+                                        "paused": bool(observation["game"].get("paused"))})
+                        if (recovery.partial_streak > CLOCK_MAX_PARTIAL_STREAK
+                                or streak_seconds > CLOCK_PARTIAL_STREAK_SECONDS):
+                            raise MCPError(
+                                f"Clock kept stepping short: {recovery.partial_streak} "
+                                f"consecutive partial steps, {streak_seconds:.0f}s streak, "
+                                f"{recovery.partial_ticks_total} ticks total; "
+                                f"recent={json.dumps(list(recovery.recent))}")
+                    else:
+                        recovery.partial_streak = 0
+                        recovery.partial_streak_start = None
+                        recovery.zero_streak = 0
                     remaining -= ran
                     if observation["game"].get("game_over"):
                         finished = True
@@ -448,6 +676,9 @@ def main() -> int:
     parser.add_argument("--llm-profile", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--control-prefix", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--oa-stderr", type=Path, default=None,
+                        help="Append OA's own stderr (per-tick simulation errors it reports) "
+                             "to this file; diagnostics for short clock steps")
     args = parser.parse_args()
     if args.timeout <= 0 or (args.mode == "replay") != (args.source is not None) or (args.llm_profile and args.mode != "record") or (args.survival and args.config):
         parser.error("--timeout must be positive; --source is required only for replay")

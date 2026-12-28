@@ -7,7 +7,8 @@ withdrawal; the fixed v2 plan completes trial matches of both strategies.
 
 import unittest
 
-from autonomind.v2plan import (Arbiter, PlanError, arbitrate_construction, fixed_plan,
+from autonomind.v2plan import (Arbiter, ConstructionCoverage, PlanError,
+                               arbitrate_construction, construction_new_work, fixed_plan,
                                plan_to_v1_config, reserve_units, validate_plan)
 
 CATALOG = {
@@ -440,6 +441,210 @@ class SideRestrictionTests(unittest.TestCase):
     def test_side_none_keeps_legacy_behaviour(self):
         plan = validate_plan(self._raw("CORFUS"), catalog=self.SIDE_CATALOG, zones=ZONES)
         self.assertEqual(plan["construction"][0]["type"], "CORFUS")
+
+
+# ---------------------------------------------------------------------------
+# The unified deficit calculation (fix series 2026-12-28)
+# ---------------------------------------------------------------------------
+
+class _FakeTask:
+    """Minimal BuildTask-like surface for the coverage accounting."""
+
+    def __init__(self, unit_type, point=None, status="pending"):
+        self.unit_type = unit_type
+        self.point = point
+        self.status = status
+
+
+def _structure(typ, build, x, z):
+    return {"type": typ, "status": "active", "build": build, "position": [x, 0, z]}
+
+
+class ConstructionCoverageTests(unittest.TestCase):
+    """One owner per unit of work: structures and tasks, counted once."""
+
+    def test_completed_and_in_progress_structures_count_by_type_and_zone(self):
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 100, 500, 500),   # completed
+             _structure("ARMLLT", 40, 560, 500),    # rising (foundation)
+             _structure("ARMSOLAR", 100, 600, 500),
+             _structure("ARMCOM", 100, 500, 500)],  # mobile: not a structure
+            [], zone_of=lambda pos: "center",
+            is_structure=lambda typ: typ != "ARMCOM")
+        self.assertEqual(coverage.by_type, {"ARMLLT": 2, "ARMSOLAR": 1})
+        self.assertEqual(coverage.by_type_zone, {("ARMLLT", "center"): 2,
+                                                 ("ARMSOLAR", "center"): 1})
+
+    def test_foundation_and_its_assigned_task_count_once(self):
+        # The rising frame and the task assigned to it are the same work:
+        # counting both is the double count the injection accounting paid for
+        # (a rising structure read as fully covered together with its task).
+        frame_at = [560, 0, 500]
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 40, 560, 500)],
+            [_FakeTask("ARMLLT", point=(560, 500), status="assigned")],
+            zone_of=lambda pos: "center", is_structure=None)
+        self.assertEqual(coverage.by_type, {"ARMLLT": 1})
+
+    def test_task_far_from_any_frame_still_counts(self):
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 40, 560, 500)],
+            [_FakeTask("ARMLLT", point=(900, 900), status="assigned"),
+             _FakeTask("ARMLLT", point=None, status="pending")],
+            zone_of=lambda pos: "center", is_structure=None)
+        # The far task and the unsited pending task: 1 frame + 2 tasks.
+        self.assertEqual(coverage.by_type, {"ARMLLT": 3})
+
+    def test_unsited_tasks_cover_their_type_at_the_type_level(self):
+        coverage = ConstructionCoverage([], [_FakeTask("ARMSOLAR")],
+                                        zone_of=lambda pos: "center", is_structure=None)
+        self.assertEqual(coverage.by_type, {"ARMSOLAR": 1})
+        self.assertEqual(coverage.unsited_by_type, {"ARMSOLAR": 1})
+
+
+class NewWorkTests(unittest.TestCase):
+    """The target sum is not the budget: the deficit is (7/5/2 over 6/4/1)."""
+
+    def test_target_7_5_2_over_covered_6_4_1_needs_three_not_fourteen(self):
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 100, 500, 500)] * 4
+            + [_structure("ARMLLT", 40, 560, 500), _structure("ARMLLT", 70, 620, 500)]
+            + [_structure("ARMSOLAR", 100, 700, 500)] * 4
+            + [_structure("ARMEX", 100, 760, 500)],
+            [], zone_of=lambda pos: "center",
+            is_structure=lambda typ: typ != "ARMCOM")
+        self.assertEqual(coverage.by_type, {"ARMLLT": 6, "ARMSOLAR": 4, "ARMEX": 1})
+        entries = [{"type": "ARMLLT", "zone": "center", "count": 7},
+                   {"type": "ARMSOLAR", "zone": "center", "count": 5},
+                   {"type": "ARMEX", "zone": "center", "count": 2}]
+        per_entry, per_type = construction_new_work(entries, coverage)
+        self.assertEqual(per_entry, [1, 1, 1])
+        self.assertEqual(sum(per_type.values()), 3)  # not 14
+
+    def test_type_spread_over_entries_is_charged_once(self):
+        coverage = ConstructionCoverage([], [_FakeTask("ARMLLT") for _ in range(4)],
+                                        zone_of=lambda pos: "center", is_structure=None)
+        entries = [{"type": "ARMLLT", "zone": "w", "count": 3},
+                   {"type": "ARMLLT", "zone": "e", "count": 3}]
+        per_entry, per_type = construction_new_work(entries, coverage)
+        self.assertEqual(per_entry, [0, 2])  # 4 covered: the first entry, then 2
+        self.assertEqual(per_type, {"ARMLLT": 2})
+
+    def test_without_coverage_the_target_sum_is_the_new_work(self):
+        entries = [{"type": "ARMLLT", "zone": "center", "count": 7}]
+        per_entry, per_type = construction_new_work(entries, None)
+        self.assertEqual(per_entry, [7])
+        self.assertEqual(per_type, {"ARMLLT": 7})
+
+
+class DeficitValidationTests(unittest.TestCase):
+    """The validator charges the deficit; every strict check stays."""
+
+    def _plan_7_5_2(self):
+        return valid_raw(construction=[{"type": "ARMLLT", "zone": "center", "count": 7},
+                                       {"type": "ARMSOLAR", "zone": "center", "count": 5},
+                                       {"type": "ARMEX", "zone": "center", "count": 2}],
+                         production={"anti_air": 20, "ground_combat": 60, "constructors": 20})
+
+    def _coverage_6_4_1(self):
+        return ConstructionCoverage(
+            [_structure("ARMLLT", 100, 500, 500)] * 4
+            + [_structure("ARMLLT", 40, 560, 500), _structure("ARMLLT", 70, 620, 500)]
+            + [_structure("ARMSOLAR", 100, 700, 500)] * 4
+            + [_structure("ARMEX", 100, 760, 500)],
+            [], zone_of=lambda pos: "center",
+            is_structure=lambda typ: typ != "ARMCOM")
+
+    def test_deficit_fits_a_small_budget_the_target_sum_would_reject(self):
+        # One builder carries 4 tasks; the plan needs 3 (7/5/2 over 6/4/1).
+        # The old target-sum rule charged 14 and rejected it whole.
+        plan = validate_plan(self._plan_7_5_2(), catalog=CATALOG, zones=ZONES,
+                             builders_available=1, coverage=self._coverage_6_4_1())
+        self.assertEqual(sum(entry["count"] for entry in plan["construction"]), 14)
+
+    def test_deficit_over_budget_is_rejected_with_the_detail(self):
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(self._plan_7_5_2(), catalog=CATALOG, zones=ZONES,
+                          builders_available=0, coverage=self._coverage_6_4_1())
+        self.assertEqual(ctx.exception.reason, "insufficient_builders")
+        details = ctx.exception.details
+        self.assertEqual(details["new_work_total"], 3)
+        self.assertEqual(details["target_total"], 14)
+        self.assertEqual(details["budget"], 0)
+        self.assertEqual(details["new_work"], {"ARMLLT": 1, "ARMSOLAR": 1, "ARMEX": 1})
+        self.assertEqual(details["covered"]["by_type"],
+                         {"ARMLLT": 6, "ARMSOLAR": 4, "ARMEX": 1})
+
+    def test_strict_checks_stay_with_coverage(self):
+        # Coverage never relaxes the closed schema: unknown type, wrong side,
+        # bad zone and count range still reject the whole plan.
+        coverage = self._coverage_6_4_1()
+        raw = self._plan_7_5_2()
+        raw["construction"][0]["type"] = "ARMRADAR"  # near-miss of ARMRAD
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(raw, catalog=CATALOG, zones=ZONES, builders_available=2,
+                          coverage=coverage)
+        self.assertEqual(ctx.exception.reason, "unknown_unit_type:ARMRADAR")
+        raw = self._plan_7_5_2()
+        raw["construction"][0]["zone"] = "middle_earth"
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(raw, catalog=CATALOG, zones=ZONES, builders_available=2,
+                          coverage=coverage)
+        self.assertEqual(ctx.exception.reason, "unknown_zone:middle_earth")
+        raw = self._plan_7_5_2()
+        raw["construction"][1]["count"] = 9
+        with self.assertRaises(PlanError) as ctx:
+            validate_plan(raw, catalog=CATALOG, zones=ZONES, builders_available=2,
+                          coverage=coverage)
+        self.assertEqual(ctx.exception.reason, "construction_count_out_of_range")
+
+
+class DeficitArbitrationTests(unittest.TestCase):
+    """The arbiter reserves the deficit, not the target sum."""
+
+    def test_arbiter_charges_the_deficit_not_the_target(self):
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 100, 500, 500)] * 6
+            + [_structure("ARMSOLAR", 100, 700, 500)] * 4,
+            [], zone_of=lambda pos: "center", is_structure=None)
+        plan = {"construction": [{"type": "ARMLLT", "zone": "center", "count": 7},
+                                 {"type": "ARMSOLAR", "zone": "center", "count": 5}]}
+        arbiter = Arbiter()
+        accepted, deferred = arbitrate_construction(plan, arbiter, "plan-1",
+                                                    builders_available=1, coverage=coverage)
+        # 1 builder carries 4; the deficit is 1+1=2: both entries fit.
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(deferred, [])
+
+    def test_arbiter_defers_beyond_the_deficit_budget(self):
+        coverage = ConstructionCoverage([], [], zone_of=lambda pos: "center",
+                                        is_structure=None)
+        plan = {"construction": [{"type": "ARMLLT", "zone": "center", "count": 3},
+                                 {"type": "ARMSOLAR", "zone": "center", "count": 3}]}
+        arbiter = Arbiter()
+        accepted, deferred = arbitrate_construction(plan, arbiter, "plan-1",
+                                                    builders_available=1, coverage=coverage)
+        # No coverage: the target sum is charged; one builder carries 4, so
+        # the second entry (total 6 > 4) waits.
+        self.assertEqual([entry["type"] for entry in accepted], ["ARMLLT"])
+        self.assertEqual(deferred[0]["deferred_reason"], "insufficient_builder_budget")
+
+    def test_repeated_plan_with_coverage_reserves_nothing_new(self):
+        coverage = ConstructionCoverage(
+            [_structure("ARMLLT", 100, 500, 500)] * 7,
+            [], zone_of=lambda pos: "center", is_structure=None)
+        plan = {"construction": [{"type": "ARMLLT", "zone": "center", "count": 7}]}
+        arbiter = Arbiter()
+        first, _ = arbitrate_construction(plan, arbiter, "plan-1",
+                                          builders_available=1, coverage=coverage)
+        second, deferred = arbitrate_construction(plan, arbiter, "plan-1",
+                                                  builders_available=1, coverage=coverage)
+        self.assertEqual(first, second)
+        self.assertEqual(deferred, [])
+        # The target is fully covered: the deficit is zero, the repeat is free.
+        per_entry, per_type = construction_new_work(plan["construction"], coverage)
+        self.assertEqual(per_entry, [0])
+        self.assertEqual(sum(per_type.values()), 0)
 
 
 if __name__ == "__main__":
