@@ -58,7 +58,8 @@ V2_INSTRUCTION = (
     "commander (object: mode protected|mobile, allow_expansion true|false), "
     "construction (list of at most 8 entries {type, zone, count 1..8}; type must be one of "
     "construction_options.types — the buildable structures of this side from the game catalogue, "
-    "never invent a type; zone from the listed zones; count is the TARGET total including what is "
+    "copied exactly as spelled in that list, never invented or extended; "
+    "zone from the listed zones; count is the TARGET total including what is "
     "already built or started; the SUM of all construction counts must not exceed "
     "construction_options.max_total_count, which is the capacity of the known builders), "
     "production (object with anti_air, ground_combat, constructors; integers 0..100 summing to exactly 100), "
@@ -349,9 +350,14 @@ class V2Engine:
                                  "requested_at_tick": tick}})
         profile = self.profile
         assert profile is not None
+        # The builder count the context offered at request time: a plan can fit
+        # this budget and still be rejected on arrival when the world changed
+        # (a builder lost between request and response).  Recording it makes
+        # that temporal mismatch visible in the journal without re-running.
         self._in_flight_meta = {"plan_id": plan_id, "requested_at_tick": tick,
                                 "profile_version": profile.get("version"),
-                                "profile_model": profile.get("model")}
+                                "profile_model": profile.get("model"),
+                                "builders_at_request": self.world.builders_available()}
         self._in_flight = self._pool.submit(self.request_fn, profile, context)
         self.logger(f"v2: plan request {plan_id} @ tick {tick}")
 
@@ -406,11 +412,16 @@ class V2Engine:
                                  side=self.side,
                                  ready_combat=self.world.ready_combat_units())
         except PlanError as error:
-            records.append({"kind": "v2_plan_decision",
-                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": error.reason, "error": str(error)[:300],
-                                     "proposal": _proposal_excerpt(raw),
-                                     "metrics": metrics}})
+            data: dict[str, Any] = {"tick": tick, "plan_id": plan_id, "status": "rejected",
+                                    "reason": error.reason, "error": str(error)[:300],
+                                    "proposal": _proposal_excerpt(raw),
+                                    "metrics": metrics}
+            if error.reason == "insufficient_builders":
+                # Distinguish "the model over-budgeted" from "the world changed
+                # after the request": the two need different follow-up.
+                data["builders_at_request"] = meta.get("builders_at_request")
+                data["builders_now"] = self.world.builders_available()
+            records.append({"kind": "v2_plan_decision", "data": data})
             self.logger(f"v2: plan {plan_id} rejected ({error.reason})")
             return
         self._register_plan(plan, "llm", plan_id=plan_id, tick=tick,
@@ -480,22 +491,24 @@ class V2Engine:
         accepted_keys = set(arbitration.get("accepted") or [])
         tasks_created: list[str] = []
         production_targets: list[str] = []
+        deduped_existing: dict[str, int] = {}
         tasks_cancelled = self._cancel_injections_for(plan_id)
         if self.executor is not None:
             self.executor.config.update({"attack_group": config["attack_group"],
                                          "factory_queue": config["factory_queue"],
                                          "max_builders": config["max_builders"]})
             self.executor.allow_risky_actions = risk
-            tasks_created, production_targets = self._apply_construction(
+            tasks_created, production_targets, deduped_existing = self._apply_construction(
                 plan, snapshot, accepted_keys, plan_id)
         apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,
                         "tasks_cancelled": tasks_cancelled,
                         "production_targets": production_targets, "records": records}
-        if tasks_created or tasks_cancelled or production_targets:
+        if tasks_created or tasks_cancelled or production_targets or deduped_existing:
             records.append({"kind": "v2_construction",
                             "data": {"tick": snapshot["tick"], "plan_id": plan_id,
                                      "created": tasks_created, "cancelled": tasks_cancelled,
-                                     "production_targets": production_targets}})
+                                     "production_targets": production_targets,
+                                     "deduped_existing": dict(sorted(deduped_existing.items()))}})
         return apply_result
 
     def _live_injected_tasks(self) -> list[tuple[str, str]]:
@@ -512,7 +525,7 @@ class V2Engine:
         return result
 
     def _apply_construction(self, plan: dict[str, Any], snapshot: dict[str, Any],
-                            accepted_keys: set[str], plan_id: str) -> tuple[list[str], list[str]]:
+                            accepted_keys: set[str], plan_id: str) -> tuple[list[str], list[str], dict[str, int]]:
         """Inject plan-directed construction tasks into the v1 task system.
 
         Only entries the arbiter accepted are injected.  The plan's ``count``
@@ -523,9 +536,14 @@ class V2Engine:
         injected tasks count towards the target, so a repeated plan never
         duplicates an order; a lost task (builder gone, order wiped) is
         replaced up to the target.
+
+        Returns ``(created, production, deduped)``: the injected task ids, the
+        recorded production intents, and the per-type units already covered by
+        the executor's own active tasks (deduplicated, not injected again).
         """
         created: list[str] = []
         production: list[str] = []
+        deduped: dict[str, int] = {}
         role_by_type: dict[str, str] = {}
         role_types = getattr(self.executor, "role_types", None)
         # The executor fills role_types on its first decide(); before that a
@@ -544,6 +562,27 @@ class V2Engine:
         live_by_type: dict[str, int] = {}
         for _task_id, typ in self._live_injected_tasks():
             live_by_type[typ] = live_by_type.get(typ, 0) + 1
+        # The executor's own tasks (needs-driven build-*, never injected here)
+        # are work towards the same target: a plan asking for a lab while the
+        # executor already rebuilds one must not spawn a competing duplicate.
+        # Without this the two task sources duplicate the same type and fight
+        # over the few builders (control battle 2026-12-28: executor lab
+        # rebuilds and three LLM-plan ARMLAB injections competed for the single
+        # surviving builder until four tasks failed on attempt limits).
+        # Injected tasks are excluded here: they are already counted via
+        # ``live_by_type``.
+        executor_active_by_type: dict[str, int] = {}
+        tasks = getattr(self.executor, "tasks", None)
+        if isinstance(tasks, dict):
+            injected_ids = {task_id for bucket in self._injected.values()
+                            for task_id in bucket}
+            for task_id, task in tasks.items():
+                if task_id in injected_ids:
+                    continue
+                if task.status in ("pending", "assigned"):
+                    typ = str(getattr(task, "unit_type", "") or "")
+                    if typ:
+                        executor_active_by_type[typ] = executor_active_by_type.get(typ, 0) + 1
         structures_by_type: dict[str, int] = {}
         for record in (snapshot.get("own") or {}).values():
             if record.get("status") != "active":
@@ -554,7 +593,12 @@ class V2Engine:
                 structures_by_type[typ] = structures_by_type.get(typ, 0) + 1
         deficit: dict[str, int] = {}
         for typ, target in type_target.items():
-            have = structures_by_type.get(typ, 0) + live_by_type.get(typ, 0)
+            have = (structures_by_type.get(typ, 0) + live_by_type.get(typ, 0)
+                    + executor_active_by_type.get(typ, 0))
+            covered = min(executor_active_by_type.get(typ, 0),
+                          max(0, target - structures_by_type.get(typ, 0) - live_by_type.get(typ, 0)))
+            if covered:
+                deduped[typ] = covered
             deficit[typ] = max(0, target - have)
         for entry in plan.get("construction") or []:
             key = f"{entry['type']}@{entry['zone']}"
@@ -585,7 +629,7 @@ class V2Engine:
                 bucket[task_id] = key
                 created.append(task_id)
             deficit[typ] = deficit.get(typ, 0) - to_create
-        return created, production
+        return created, production, deduped
 
     def _cancel_injections_for(self, keep_plan_id: str | None) -> list[str]:
         """Free pending work of replaced plans; keep the current plan's tasks.

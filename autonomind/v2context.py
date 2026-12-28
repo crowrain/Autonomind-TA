@@ -343,6 +343,8 @@ def _construction_options(catalog: dict[str, Any] | None,
     if builders is not None:
         options["max_total_count"] = builders * CONSTRUCTION_LOAD_PER_BUILDER
     options["rule"] = ("construction types must come from construction_options.types; "
+                       "copy each type string exactly as listed (e.g. ARMRAD, not ARMRADAR) "
+                       "-- any type outside the list rejects the whole plan; "
                        "count is the target total including built and started structures; "
                        "the sum of all construction counts must not exceed max_total_count")
     if types is None:

@@ -152,6 +152,11 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(PlanError) as ctx:
             validate_plan(raw, catalog=CATALOG, zones=ZONES, builders_available=2)
         self.assertEqual(ctx.exception.reason, "insufficient_builders")
+        # The error carries the numbers: a temporal mismatch (the world lost
+        # a builder after the request) must be distinguishable from the model
+        # over-budgeting, without re-running the match.
+        self.assertIn("16", str(ctx.exception))
+        self.assertIn("2 builder(s) x 4", str(ctx.exception))
 
     def test_production_roles_must_exist(self):
         # A side without any anti-air capability cannot commit to anti-air.
