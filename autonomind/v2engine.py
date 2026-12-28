@@ -90,9 +90,14 @@ V2_INSTRUCTION = (
     "Do not output coordinates, unit ids, target ids, orders, MCP commands or code. "
     "Your plan is executed through bounded levers only: the v1 fields in v1_projection "
     "(attack_group, factory_queue, max_builders, risk) and construction tasks for buildable_types; "
-    "army.stance feeds attack_group and risk, while production, army.reserve_percent, "
-    "army.allow_counterattack and the commander fields are recorded for planning continuity "
-    "and the current executor does not act on them yet — calibrate the levers that change execution. "
+    "army.stance feeds attack_group and risk; production shares now drive the real factory "
+    "queues (the executor routes each factory towards the role furthest below its target "
+    "share, judged against the current composition, what the factory can build and the metal "
+    "reserve); army.reserve_percent holds that share of ready combat units at the base and "
+    "army.allow_counterattack decides whether recalled units re-engage a visible enemy near "
+    "the base after a threat passes — a threat to the commander or base recalls available "
+    "groups home regardless of these fields; the commander fields are recorded for planning "
+    "continuity. Calibrate the levers that change execution. "
     "A plan that is impossible or contradictory is rejected whole. /no_think"
 )
 
@@ -908,6 +913,10 @@ class V2Engine:
             # (one owner per factory).  The manager's own orders carry the plan
             # shares; the knob value is preserved for the v1-fallback path.
             factory_queue = 0 if prod_active else config["factory_queue"]
+            # The journal must show the knob the executor ACTUALLY received
+            # (zeroed while the production manager owns the queues), not the
+            # plan mapping's value.
+            config["factory_queue"] = factory_queue
             self.executor.config.update({"attack_group": config["attack_group"],
                                          "factory_queue": factory_queue,
                                          "max_builders": config["max_builders"]})

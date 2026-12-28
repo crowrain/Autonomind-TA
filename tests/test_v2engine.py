@@ -771,9 +771,12 @@ class CapabilityContextTests(unittest.TestCase):
         self.assertIn("buildable_types", V2_INSTRUCTION)
         self.assertIn("never built", V2_INSTRUCTION)
         # The bounded-lever disclosure: the model must know which fields
-        # reach the executor and which are recorded only.
+        # reach the executor.  Since stage C the production shares drive the
+        # real factory queues and the army fields drive reserve/recall/
+        # counterattack, so the instruction says so (no longer "recorded only").
         self.assertIn("v1_projection", V2_INSTRUCTION)
-        self.assertIn("does not act on them yet", V2_INSTRUCTION)
+        self.assertIn("production shares now drive the real factory queues", V2_INSTRUCTION)
+        self.assertIn("reserve_percent holds", V2_INSTRUCTION)
         # The economy-saturation guidance (control series: 7-8 extractors
         # requested at storage_fraction 1.0, whole plans burned on budget).
         self.assertIn("economy_saturated", V2_INSTRUCTION)
