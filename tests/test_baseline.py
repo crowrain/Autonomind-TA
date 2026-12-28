@@ -6,12 +6,380 @@ from pathlib import Path
 
 import argparse
 
-from autonomind.baseline import apply_actions, baseline_chunks, own_queues, terminal_outcome, validate_step
+from autonomind.baseline import (CLOCK_MAX_PARTIAL_STREAK, apply_actions, baseline_chunks,
+                                 execute, own_queues, terminal_outcome, validate_step)
 from autonomind.battle import UNTIL_GAME_OVER_TICKS
 from autonomind.journal import Journal
 from autonomind.mcp import MCPError, MCPToolError
-from autonomind.policy import BaselineError, BaselinePolicy, BuildTask
+from autonomind.policy import (Action, BaselineError, BaselinePolicy, BuildTask,
+                               Decision, DEFAULT_CONFIG)
 from autonomind.survival import SurvivalPolicy
+
+
+class ScriptedOA:
+    """Fake OA client that drives baseline.execute() through scripted steps.
+
+    Mirrors the OA 0.9.8 MCP surface the baseline loop uses: the tools the
+    run calls, the partial clock.step answers the engine can give (mcp
+    actions.cpp clock_result), and the event buffer.  Observations are
+    scripted per observe() call; the last one repeats.
+    """
+
+    def __init__(self, observations, steps=(), event_responses=()):
+        self.observations = list(observations)
+        self.steps = list(steps)
+        self.event_responses = list(event_responses)
+        self.current_tick = observations[0]["tick"]
+        self.issued = []
+        self.step_calls = []
+        self.pause_calls = []
+        self._event_seq = 0
+        # The baseline run checks the tool list and journals the server info.
+        self.tools = {name: {"name": name} for name in
+                      ("game.info", "game.status", "units.list", "units.orders", "units.types",
+                       "orders.issue", "clock.step", "map.info", "map.visibility", "map.radar",
+                       "events.read", "ui.wait", "ui.click", "ui.tree")}
+        self.server = {"name": "open-annihilation", "version": "test"}
+
+    async def tool(self, name, arguments=None):
+        arguments = arguments or {}
+        if name == "map.info":
+            return map_info()
+        if name == "units.types":
+            return catalog()
+        if name == "units.orders":
+            return {"tick": self.current_tick, "id": arguments["id"],
+                    "primary": [], "secondary": []}
+        if name == "orders.issue":
+            self.issued.append(arguments)
+            return {"applied_tick": self.current_tick + 1}
+        if name == "clock.step":
+            self.step_calls.append(dict(arguments))
+            response = (self.steps.pop(0) if self.steps
+                        else {"ran": arguments["ticks"],
+                              "tick": self.current_tick + arguments["ticks"], "events": []})
+            if isinstance(response, BaseException):
+                raise response
+            return response
+        if name == "game.pause":
+            self.pause_calls.append(dict(arguments))
+            return {"paused": False, "applied_tick": self.current_tick}
+        if name == "events.read":
+            if self.event_responses:
+                return self.event_responses.pop(0)
+            after = arguments.get("after", 0)
+            return {"oldest": after, "next": after, "events": []}
+        raise AssertionError(f"unexpected tool call: {name}")
+
+
+class StubPolicy:
+    """Deterministic policy stub: one scripted action list per decide() call."""
+
+    def __init__(self, actions_per_call):
+        self.actions_per_call = actions_per_call
+        self.calls = 0
+        self.config = dict(DEFAULT_CONFIG)
+        self.allow_risky_actions = False
+        self.tasks = {}
+        self.blocked_points = []
+
+    def decide(self, observation, queues):
+        actions = self.actions_per_call[min(self.calls, len(self.actions_per_call) - 1)]
+        self.calls += 1
+        return Decision(actions, ["stub"], [])
+
+    def defer(self, action):
+        pass
+
+    def reject(self, action, error):
+        pass
+
+    def summary(self):
+        return {"stub": True, "calls": self.calls}
+
+
+def recovery_args(directory, *, ticks=240, chunks=1, sample_ticks=120):
+    (Path(directory) / "oa.bin").write_bytes(b"fake-oa")
+    return argparse.Namespace(control_prefix=None, config=None, llm_profile=None,
+                              output=Path(directory) / "run.jsonl",
+                              oa_bin=Path(directory) / "oa.bin", game_dir=Path(directory),
+                              seed=4242, timeout=30, survival=None, map_name=None,
+                              expected_map="Canal Crossing", ticks=ticks, chunks=chunks,
+                              sample_ticks=sample_ticks, until_game_over=False, pace_ms=0,
+                              engine="v1", oa_stderr=None, source=None, mode="record")
+
+
+class ClockStepRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    """OA 0.9.8 short clock steps: bounded recovery, not an aborted match.
+
+    The six fix1-series interruptions (2026-12-28) failed an active match
+    with "Clock stopped before the end of the baseline step" although OA
+    answered the short step as a partial success (a simulation error or a
+    match fault broke the tick grant; the fault is cleared and the match
+    keeps running -- runtime.cpp run_granted_ticks/run_one_match_step,
+    mcp/actions.cpp).  The run must continue from the fresh observation,
+    never re-send applied orders, and stay bounded so a stalled clock is
+    diagnosed instead of crawled or fought forever.
+    """
+
+    @staticmethod
+    def observations(*ticks, paused=False, game_over=False):
+        return [dict(observation([unit(1, "ARMCOM", (500, 500))], tick=tick),
+                     game={"in_match": True, "game_over": game_over, "outcome": None,
+                           "paused": paused, "speed": 10, "unit_limit": 250})
+                for tick in ticks]
+
+    async def run_with(self, client, observations, *, policy_factory=None, **kwargs):
+        async def fake_observe(_client):
+            index = getattr(client, "_observe_calls", 0)
+            observation = observations[min(index, len(observations) - 1)]
+            client._observe_calls = index + 1
+            client.current_tick = observation["tick"]
+            return observation
+
+        class FakeOAClient:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return client
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        async def fake_start_skirmish(*_args, **_kwargs):
+            return {"map": "Test Map"}
+
+        async def fake_metal_grid(*_args, **_kwargs):
+            return dict(map_info())
+
+        import unittest.mock as mock
+        directory = kwargs.pop("directory")
+        patches = {"observe": fake_observe, "start_skirmish": fake_start_skirmish,
+                   "metal_grid": fake_metal_grid,
+                   "fingerprint": lambda _path: "datahash",
+                   "terrain_from_map": lambda _info: {},
+                   "OAClient": lambda *_args, **_kwargs: FakeOAClient()}
+        if policy_factory is not None:
+            patches["BaselinePolicy"] = policy_factory
+        with mock.patch.multiple("autonomind.baseline", **patches):
+            await execute(recovery_args(Path(directory), **kwargs), None)
+        return [json.loads(line) for line in
+                (Path(directory) / "run.jsonl").read_text().splitlines()]
+
+    async def test_partial_step_continues_the_active_match(self):
+        # Regression for the six fix1-series interruptions: a short step with
+        # real progress (and OA's one-tick counter discrepancy, reported_ran
+        # one less) continues the run instead of aborting it.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 54, 174, 240)
+            steps = [{"ran": 53, "tick": 54, "events": []},          # partial + discrepancy
+                     {"ran": 120, "tick": 174, "events": []},        # full
+                     {"ran": 66, "tick": 240, "events": []}]         # full (remaining)
+            client = ScriptedOA(observations, steps)
+            records = await self.run_with(client, observations, directory=directory)
+        kinds = [record["kind"] for record in records]
+        self.assertNotIn("run_failed", kinds)
+        finished = next(record for record in records if record["kind"] == "run_finished")
+        self.assertEqual(finished["data"]["tick"], 240)
+        partial = [record for record in records if record["kind"] == "clock_partial"]
+        self.assertEqual(len(partial), 1)
+        self.assertEqual(partial[0]["data"]["ran"], 54)
+        self.assertEqual(partial[0]["data"]["reported_ran"], 53)
+        self.assertEqual(partial[0]["data"]["step_ticks"], 120)
+        self.assertEqual(partial[0]["data"]["remaining_after"], 186)
+        step_results = [record for record in records if record["kind"] == "step_result"]
+        self.assertEqual(len(step_results), 3)
+        self.assertEqual(step_results[0]["data"], {"tick": 54, "ran": 54, "reported_ran": 53})
+
+    async def test_repeated_partial_steps_keep_the_run_alive(self):
+        # Several consecutive short steps with real progress: each is a
+        # diagnosable anomaly, none is fatal while the clock keeps moving.
+        # Each short answer carries OA's one-tick discrepancy (reported 20,
+        # validated 21 ticks), so the budget shrinks by 21 per iteration.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 21, 42, 63, 183, 240)
+            steps = [{"ran": 20, "tick": 21, "events": []},
+                     {"ran": 20, "tick": 42, "events": []},
+                     {"ran": 20, "tick": 63, "events": []},
+                     {"ran": 120, "tick": 183, "events": []},
+                     {"ran": 57, "tick": 240, "events": []}]
+            client = ScriptedOA(observations, steps)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=240, chunks=1)
+        partial = [record for record in records if record["kind"] == "clock_partial"]
+        self.assertEqual([record["data"]["partial_streak"] for record in partial], [1, 2, 3])
+        self.assertNotIn("run_failed", [record["kind"] for record in records])
+        finished = next(record for record in records if record["kind"] == "run_finished")
+        self.assertEqual(finished["data"]["tick"], 240)
+
+    async def test_recovery_never_re_sends_accepted_orders(self):
+        # The orders of the partial step were applied and journaled; the
+        # recovery iteration decides from the fresh observation and must not
+        # re-send them (one orders.issue per decide, at distinct ticks).
+        move = Action({"units": [1], "kind": "move", "point": [600, 0, 600]}, "stub move")
+        stub = StubPolicy([[move]])
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 54, 120)
+            steps = [{"ran": 53, "tick": 54, "events": []},
+                     {"ran": 66, "tick": 120, "events": []}]
+            client = ScriptedOA(observations, steps)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=120, chunks=1, sample_ticks=120,
+                                          policy_factory=lambda *a, **k: stub)
+        intents = [record for record in records if record["kind"] == "order_intent"]
+        results = [record for record in records if record["kind"] == "order_result"]
+        self.assertEqual(len(intents), 2)
+        self.assertEqual([record["data"]["tick"] for record in intents], [0, 54])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(client.issued), 2)
+        self.assertEqual(stub.calls, 2)
+
+    async def test_game_over_inside_a_short_step_keeps_the_outcome(self):
+        # A step that ends the match (game_over event on a short answer) is
+        # the terminal path: the outcome is recovered from the event buffer,
+        # not treated as a clock anomaly and not invented.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0)
+            steps = [{"ran": 53, "tick": 54, "events": ["game_over"]}]
+            event_responses = [
+                {"oldest": 0, "next": 0, "events": []},
+                {"oldest": 1, "next": 1, "events": [
+                    {"seq": 1, "event": "match", "change": "ended", "winner": "Core",
+                     "results": [{"slot": 0, "outcome": "lost"}]}]},
+            ]
+            client = ScriptedOA(observations, steps, event_responses)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=120, chunks=1)
+        kinds = [record["kind"] for record in records]
+        self.assertIn("match_result", kinds)
+        self.assertIn("terminal_event", kinds)
+        self.assertNotIn("clock_partial", kinds)
+        self.assertNotIn("run_failed", kinds)
+        match_result = next(record for record in records if record["kind"] == "match_result")
+        self.assertEqual(match_result["data"]["player_outcome"], "lost")
+        finished = next(record for record in records if record["kind"] == "run_finished")
+        self.assertTrue(finished["data"]["game_over"])
+        self.assertEqual(finished["data"]["outcome"], "lost")
+        self.assertEqual(finished["data"]["tick"], 54)
+
+    async def test_stalled_clock_is_diagnosed_not_crawled(self):
+        # A clock that keeps answering short beyond the bounded streak fails
+        # the run with a diagnosis; the last real tick is kept and no outcome
+        # is invented (run_failed, no run_finished).
+        with tempfile.TemporaryDirectory() as directory:
+            ticks = [index * 21 for index in range(CLOCK_MAX_PARTIAL_STREAK + 2)]
+            observations = self.observations(*ticks)
+            steps = [{"ran": 20, "tick": tick, "events": []} for tick in ticks[1:]]
+            client = ScriptedOA(observations, steps)
+            with self.assertRaises(MCPError) as caught:
+                await self.run_with(client, observations, directory=directory,
+                                    ticks=100000, chunks=1, sample_ticks=120)
+            self.assertIn("Clock kept stepping short", str(caught.exception))
+            records = [json.loads(line) for line in
+                       (Path(directory) / "run.jsonl").read_text().splitlines()]
+        failed = next(record for record in records if record["kind"] == "run_failed")
+        self.assertIn("Clock kept stepping short", failed["data"]["error"])
+        self.assertNotIn("run_finished", [record["kind"] for record in records])
+        partial = [record for record in records if record["kind"] == "clock_partial"]
+        self.assertEqual(len(partial), CLOCK_MAX_PARTIAL_STREAK + 1)
+        # The 26th short step is journalled, then the bound fails the run.
+        self.assertEqual(partial[-1]["data"]["tick"], ticks[CLOCK_MAX_PARTIAL_STREAK + 1])
+
+    async def test_paused_match_is_resumed_and_the_run_continues(self):
+        # OA can hold the clock when a pause lands mid-grant (ClockStop
+        # paused): the runner owns the session, resumes once, and continues.
+        # Iteration 1: short step (reported 20, validated 21) onto a paused
+        # match; iteration 2 finishes the remaining 99 ticks.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = [self.observations(0)[0],
+                            self.observations(21, paused=True)[0],
+                            self.observations(21)[0],
+                            self.observations(120)[0]]
+            steps = [{"ran": 20, "tick": 21, "events": []},
+                     {"ran": 99, "tick": 120, "events": []}]
+            client = ScriptedOA(observations, steps)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=120, chunks=1)
+        self.assertEqual(client.pause_calls, [{"paused": False}])
+        paused = [record for record in records if record["kind"] == "clock_paused"]
+        resumed = [record for record in records if record["kind"] == "clock_paused_resume"]
+        self.assertEqual(len(paused), 1)
+        self.assertEqual(len(resumed), 1)
+        self.assertNotIn("run_failed", [record["kind"] for record in records])
+        finished = next(record for record in records if record["kind"] == "run_finished")
+        self.assertEqual(finished["data"]["tick"], 120)
+
+    async def test_repeated_refusals_fail_with_a_diagnosis(self):
+        # OA refusing the step (ran-0 refusal, nothing ran) is retried with a
+        # bounded count; a clock that keeps refusing fails with the refusal
+        # text, not with a silent abort.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 0, 0, 0, 0)
+            steps = [MCPToolError("clock.step: the match is paused")] * 6
+            client = ScriptedOA(observations, steps)
+            with self.assertRaises(MCPError) as caught:
+                await self.run_with(client, observations, directory=directory,
+                                    ticks=120, chunks=1)
+            self.assertIn("Clock refused the step 4 times in a row", str(caught.exception))
+            records = [json.loads(line) for line in
+                       (Path(directory) / "run.jsonl").read_text().splitlines()]
+        refused = [record for record in records if record["kind"] == "clock_refused"]
+        self.assertEqual(len(refused), 4)
+        self.assertIn("the match is paused", refused[0]["data"]["error"])
+        self.assertNotIn("run_finished", [record["kind"] for record in records])
+
+    async def test_zero_progress_is_diagnosed_and_bounded(self):
+        # A ran-0 success without the game-over event is a protocol surprise
+        # (OA refuses such a step): bounded retry, then a clear failure.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 0, 0, 0, 0)
+            steps = [{"ran": 0, "tick": 0, "events": []}] * 6
+            client = ScriptedOA(observations, steps)
+            with self.assertRaises(MCPError) as caught:
+                await self.run_with(client, observations, directory=directory,
+                                    ticks=120, chunks=1)
+            self.assertIn("zero progress", str(caught.exception))
+            records = [json.loads(line) for line in
+                       (Path(directory) / "run.jsonl").read_text().splitlines()]
+        zero = [record for record in records if record["kind"] == "clock_zero_progress"]
+        self.assertEqual(len(zero), 4)
+        self.assertNotIn("run_finished", [record["kind"] for record in records])
+
+    async def test_zero_progress_recovers_when_the_clock_moves_again(self):
+        # One ran-0 answer followed by real progress: the run continues and
+        # the zero streak resets.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 0, 120)
+            steps = [{"ran": 0, "tick": 0, "events": []},
+                     {"ran": 120, "tick": 120, "events": []}]
+            client = ScriptedOA(observations, steps)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=120, chunks=1)
+        zero = [record for record in records if record["kind"] == "clock_zero_progress"]
+        self.assertEqual(len(zero), 1)
+        finished = next(record for record in records if record["kind"] == "run_finished")
+        self.assertEqual(finished["data"]["tick"], 120)
+
+    async def test_diagnostic_events_are_journalled(self):
+        # OA's console/ticker notes (a per-tick simulation error is posted to
+        # the match log) are kept as diagnostic_event records.
+        with tempfile.TemporaryDirectory() as directory:
+            observations = self.observations(0, 120)
+            steps = [{"ran": 120, "tick": 120, "events": []}]
+            event_responses = [
+                {"oldest": 0, "next": 0, "events": []},
+                {"oldest": 1, "next": 1, "events": [
+                    {"seq": 1, "event": "ticker", "tick": 60,
+                     "frame": 0, "text": "Simulation error: match tick 60: test fault"}]},
+            ]
+            client = ScriptedOA(observations, steps, event_responses)
+            records = await self.run_with(client, observations, directory=directory,
+                                          ticks=120, chunks=1)
+        diagnostics = [record for record in records if record["kind"] == "diagnostic_event"]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(diagnostics[0]["data"]["event"], "ticker")
+        self.assertIn("Simulation error", diagnostics[0]["data"]["text"])
 
 
 def unit(unit_id, unit_type, position, owner=0, build=100):

@@ -126,3 +126,21 @@ def speech_events(events: list[Any]) -> list[dict[str, Any]]:
     return [fields(event, ("tick", "event", "text"))
             for event in events if isinstance(event, dict)
             and event.get("event") in SPEECH_KINDS]
+
+
+#: Diagnostic note kinds: OA's own status lines (a per-tick simulation error
+#: is posted to the match log and kept as a note), console/ticker/alert and
+#: session/page notes. They carry no owner, so player_events drops them; the
+#: baseline client journals them separately to explain engine-side conditions
+#: (short clock steps, paused holds) the player view cannot show.
+DIAGNOSTIC_KINDS = frozenset({"console", "ticker", "alert", "session", "page"})
+
+
+def diagnostic_events(events: list[Any]) -> list[dict[str, Any]]:
+    """Keep OA's diagnostic notes (tick, kind, text) for the journal.
+
+    A note is {event, tick, frame, text}; only tick, event and text are kept.
+    """
+    return [fields(event, ("tick", "event", "text"))
+            for event in events if isinstance(event, dict)
+            and event.get("event") in DIAGNOSTIC_KINDS]

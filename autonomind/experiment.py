@@ -14,7 +14,8 @@ from .__main__ import fingerprint, start_skirmish
 from .control import StepGate
 from .journal import Journal, JournalError, load_journal
 from .mcp import MCPError, OAClient
-from .visibility import VisibilityError, player_events, player_observation, speech_events
+from .visibility import (VisibilityError, diagnostic_events, player_events,
+                         player_observation, speech_events)
 from .terrain import terrain_from_map
 
 
@@ -47,7 +48,7 @@ async def observe(client: OAClient) -> dict[str, Any]:
     return player_observation(status, units, sight, radar)
 
 
-async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+async def _read_events_raw(client: OAClient, cursor: int) -> tuple[int, list[dict[str, Any]]]:
     response = await client.tool("events.read", {"after": cursor})
     oldest, newest, events = response.get("oldest"), response.get("next"), response.get("events")
     if (type(oldest) is not int or type(newest) is not int or not isinstance(events, list)
@@ -56,9 +57,28 @@ async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, 
     sequence = [event.get("seq") if isinstance(event, dict) else None for event in events]
     if sequence != list(range(cursor + 1, newest + 1)):
         raise MCPError("OA event buffer returned an incomplete or unordered sequence")
+    return newest, events
+
+
+async def read_events(client: OAClient, cursor: int, player: int) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+    newest, events = await _read_events_raw(client, cursor)
     # Speech notes (OA's spoken lines) ride along for diagnostics; callers that
     # do not journal them simply ignore the third element.
     return newest, player_events(events, player), speech_events(events)
+
+
+async def read_events_with_diagnostics(client: OAClient, cursor: int,
+                                       player: int) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """read_events plus OA's diagnostic notes (console/ticker/alert/...).
+
+    A per-tick simulation error OA reports is posted to the match log and kept
+    as a diagnostic note; the player-view filter drops it, so the baseline
+    client journals it separately (the short-clock-step diagnostics of the
+    2026-12-28 fix series). Returns (newest, player_events, speech, diagnostics).
+    """
+    newest, events = await _read_events_raw(client, cursor)
+    return (newest, player_events(events, player), speech_events(events),
+            diagnostic_events(events))
 
 
 async def execute(args: argparse.Namespace, expected: list[dict[str, Any]] | None) -> None:

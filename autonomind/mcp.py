@@ -23,11 +23,18 @@ class MCPToolError(MCPError):
 
 
 class OAClient:
-    def __init__(self, executable: Path, game_dir: Path, seed: int, timeout: float = 30):
+    def __init__(self, executable: Path, game_dir: Path, seed: int, timeout: float = 30,
+                 stderr_path: Path | None = None):
         self.executable = executable.resolve()
         self.game_dir = game_dir.resolve()
         self.seed = seed
         self.timeout = timeout
+        # OA reports per-tick simulation errors on its stderr (runtime.cpp
+        # report_match_tick_error).  Callers that need the engine-side
+        # diagnostics of a short clock step pass a file; the default keeps
+        # the historical behaviour (stderr discarded).
+        self._stderr_path = Path(stderr_path) if stderr_path is not None else None
+        self._stderr_file: Any = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
         self.process: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -48,6 +55,10 @@ class OAClient:
         env.update(SDL_VIDEO_DRIVER="x11" if display else "dummy", SDL_AUDIO_DRIVER="dummy")
         if display:
             env["DISPLAY"] = display
+        stderr_target: Any = asyncio.subprocess.DEVNULL
+        if self._stderr_path is not None:
+            self._stderr_file = self._stderr_path.open("ab")
+            stderr_target = self._stderr_file
         try:
             self.process = await asyncio.create_subprocess_exec(
                 str(self.executable), "--game-dir", str(self.game_dir), "--mcp",
@@ -55,7 +66,7 @@ class OAClient:
                 "--preferences-file", str(scratch / "preferences.conf"),
                 "--data-dir", str(scratch / "data"), "--user-folder", str(scratch / "user"),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MCP_STREAM_LIMIT,
+                stderr=stderr_target, env=env, limit=_MCP_STREAM_LIMIT,
             )
             self._reader = asyncio.create_task(self._read())
             info = await self.request("initialize", {
@@ -151,6 +162,12 @@ class OAClient:
         if self._reader:
             self._reader.cancel()
             await asyncio.gather(self._reader, return_exceptions=True)
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except OSError:
+                pass
+            self._stderr_file = None
         if self._scratch:
             self._scratch.cleanup()
             self._scratch = None
