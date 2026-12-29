@@ -30,7 +30,6 @@ reason (architecture: «У каждого юнита один владелец �
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,8 +40,6 @@ from .worldmodel import constructor_types, is_structure_type
 
 #: Roles the production contract names (docs/architecture.md, plan contract).
 PRODUCTION_ROLES = ("anti_air", "ground_combat", "constructors")
-#: Sliding window (ticks) over which queued production is judged.
-PRODUCTION_WINDOW_TICKS = 7200
 #: A metal reserve fraction at or below which the factory queue is capped.
 RESOURCE_STRAIN_FRACTION = 0.15
 #: Distance (squared, world units) beyond which a combat unit is "on a far
@@ -53,6 +50,16 @@ FAR_ROUTE_RADIUS_SQ = 900 ** 2
 COUNTERATTACK_RADIUS_SQ = 1400 ** 2
 #: Maximum batched move order size (OA accepts a batch per order).
 _MAX_BATCH = 64
+#: A recall order that has made no substantial progress (below) for this
+#: long is considered stuck: one re-issue recomputes the path, then the
+#: throttle below applies again (never a free re-issue every step).
+RECALL_STUCK_TICKS = 1200
+#: Distance improvement (squared world units) that counts as progress toward
+#: the base while recalled.
+RECALL_PROGRESS_SQ = 32 ** 2
+#: Tolerance for recognising a queued move as "already going home": the move
+#: point must lie within this radius of the base.
+_HOME_POINT_TOLERANCE_SQ = 96 ** 2
 
 
 @dataclass
@@ -111,22 +118,27 @@ def _queue_orders(queues: dict[int, Any], unit_id: int) -> list[dict[str, Any]]:
     return []
 
 
+def _queue_count(order: dict[str, Any]) -> int:
+    """Units an OA queue entry represents.
+
+    OA serialises a factory build's remaining count in ``parameter_2``
+    (the same field ``policy._factory_orders`` and ``worldmodel`` read); a
+    queue entry coalesces repeated appends, so reading ``count`` -- which
+    OA orders do not carry -- undercounts the queue and the manager keeps
+    ordering the role it has just queued.  ``count`` is accepted for
+    scripted/test queues; anything else counts as one unit.
+    """
+    for key in ("parameter_2", "count"):
+        value = order.get(key)
+        if type(value) in (int, float) and value > 0:
+            return int(value)
+    return 1
+
+
 # --------------------------------------------------------------------- production (C.1)
 
 class ProductionManager:
     """Routes the real factory queues towards the plan's production shares."""
-
-    def __init__(self) -> None:
-        # Sliding window of (tick, role) for recently queued production.
-        self._window: deque[tuple[int, str]] = deque(maxlen=64)
-
-    def _window_share(self, tick: int) -> dict[str, float]:
-        recent = [role for (t, role) in self._window if tick - t <= PRODUCTION_WINDOW_TICKS]
-        total = len(recent)
-        if not total:
-            return {}
-        out = {role: 100.0 * recent.count(role) / total for role in PRODUCTION_ROLES}
-        return out
 
     def plan_orders(self, *, snapshot: dict[str, Any], plan: dict[str, Any],
                     catalog: dict[str, Any] | None, executor: Any,
@@ -185,8 +197,10 @@ class ProductionManager:
                 built = str(order.get("build") or "").upper()
                 role = _classify(built, catalog, aa_types, constructors)
                 if role and built in producible_types:
-                    count = order.get("count")
-                    composition[role] += count if isinstance(count, (int, float)) else 1
+                    # Queued (incl. the unit currently building, which OA
+                    # keeps as a queue entry) counts at its real multiplicity
+                    # -- parameter_2, not the absent "count" key.
+                    composition[role] += _queue_count(order)
         total = sum(composition.values())
         target = plan.get("production") or {}
         # Resource strain caps the queue depth (do not over-queue on a drained
@@ -194,8 +208,7 @@ class ProductionManager:
         strained = _metal_strained(snapshot)
         effective_depth = 1 if strained else max(1, depth)
         for factory_id in factories:
-            queued = sum(int(order.get("count") or 1) if isinstance(order.get("count"), (int, float)) else 1
-                         for order in _queue_orders(queues, factory_id))
+            queued = sum(_queue_count(order) for order in _queue_orders(queues, factory_id))
             if queued >= effective_depth:
                 continue
             owner = f"plan:{plan_id}"
@@ -230,8 +243,15 @@ class ProductionManager:
                                 "composition": dict(composition), "target": dict(target)})
                 continue
             product = self._pick_product(factory_id, producible_by_role[best_role])
-            self._window.append((tick, best_role))
             deviation = "resource_strain_depth_capped" if strained else None
+            # Project this order into the composition before the next factory
+            # decides: two factories seeing the same pre-order composition
+            # would both order the same (under-target) role -- the ARMCK
+            # excess of the fix3 series.  Losses and completions re-enter
+            # through next step's snapshot; this projection only covers
+            # orders issued within this one step.
+            composition[best_role] += 1
+            total += 1
             orders.append(ManagerOrder(
                 direction="production",
                 target=f"{best_role} gap {best_gap:.0f}pp at factory {factory_id}",
@@ -284,6 +304,12 @@ class ArmyManager:
     def __init__(self) -> None:
         # unit_id -> tick recalled (for the return-to-task bookkeeping).
         self._recalled: dict[int, int] = {}
+        # unit_id -> recall bookkeeping for duplicate suppression:
+        # {"tick": last issue tick, "best_dist_sq": best distance to base,
+        #  "progress_tick": tick of last substantial progress,
+        #  "target_key": guard id or ("move", base) the order was issued for,
+        #  "reissue_tick": tick of last stuck re-issue (throttle)}.
+        self._recall_state: dict[int, dict[str, Any]] = {}
 
     def plan_orders(self, *, snapshot: dict[str, Any], plan: dict[str, Any],
                     executor: Any, queues: dict[int, Any], arbiter: Any,
@@ -300,12 +326,15 @@ class ArmyManager:
         # Ready combat units (completed, mobile, non-constructor, positioned).
         combat: list[dict[str, Any]] = []
         commander_pos = None
+        commander_id = None
         for rec in own.values():
             if rec.get("status") != "active" or rec.get("build") != 100:
                 continue
             typ = str(rec.get("type", "")).upper()
             if typ == "ARMCOM":
                 commander_pos = _point(rec.get("position"))
+                if commander_id is None and rec.get("id") is not None:
+                    commander_id = int(rec["id"])
             if catalog is not None:
                 record = catalog.get(typ)
                 if not isinstance(record, dict) or record.get("speed", 0) == 0:
@@ -321,6 +350,11 @@ class ArmyManager:
             combat.append({"id": int(rec["id"]), "type": typ, "pos": pos})
         if not combat:
             return orders, journal
+        # Drop bookkeeping for units that are gone (dead / out of view): a
+        # stale entry must never suppress a fresh recall for a reused id.
+        live_ids = {unit["id"] for unit in combat}
+        for stale_id in [uid for uid in self._recall_state if uid not in live_ids]:
+            del self._recall_state[stale_id]
         base = _point(getattr(executor, "base", None)) or commander_pos
         if base is None:
             return orders, journal
@@ -358,27 +392,78 @@ class ArmyManager:
                 recall_reason = None
         if recall_ids:
             target = _guard_target(snapshot, executor, base, commander_pos)
-            for start in range(0, len(recall_ids), _MAX_BATCH):
-                batch = tuple(recall_ids[start:start + _MAX_BATCH])
-                if target is not None and target.get("kind") == "guard":
-                    arguments = {"units": list(batch), "kind": "guard", "target": target["id"],
-                                 "append": False}
+            target_key: Any = (("guard", target["id"])
+                               if target is not None and target.get("kind") == "guard"
+                               and commander_id is not None
+                               else ("move", base))
+            by_id = {unit["id"]: unit for unit in far}
+            issue: list[tuple[int, str]] = []       # (unit_id, issue_reason)
+            skipped_duplicate: list[int] = []
+            for unit_id in recall_ids:
+                dist_sq = _dist_sq(by_id[unit_id]["pos"], base)
+                state = self._recall_state.get(unit_id)
+                if state is not None and dist_sq < state["best_dist_sq"] - RECALL_PROGRESS_SQ:
+                    state["best_dist_sq"] = dist_sq
+                    state["progress_tick"] = tick
+                if _recall_in_queue(queues, unit_id, target_key):
+                    # The order is live: do not reset it every step.  Only a
+                    # genuinely stuck unit (no progress for a full window,
+                    # throttled) earns one re-issue that recomputes the path.
+                    stuck = (state is not None
+                             and tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
+                             and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS)
+                    if not stuck:
+                        skipped_duplicate.append(unit_id)
+                        continue
+                    issue.append((unit_id, "recall_stuck"))
+                    continue
+                if state is None:
+                    issue.append((unit_id, "first"))
+                elif state.get("target_key") != target_key:
+                    issue.append((unit_id, "recall_target_changed"))
+                elif (tick - state.get("tick", tick) >= RECALL_STUCK_TICKS
+                      and dist_sq > state.get("best_dist_sq", dist_sq) - RECALL_PROGRESS_SQ):
+                    issue.append((unit_id, "recall_stuck"))
                 else:
-                    arguments = {"units": list(batch), "kind": "move", "point": list(base),
-                                 "append": False}
-                for unit_id in batch:
-                    self._recalled[unit_id] = tick
-                    arbiter.claim("unit", str(unit_id), f"plan:{plan_id}:recall")
-                orders.append(ManagerOrder(
-                    direction="army", target=recall_reason or "recall",
-                    arguments=arguments,
-                    reason=f"army {recall_reason}: {len(batch)} unit(s) to base",
-                    units=batch, defensive=True,
-                    meta={"reason": recall_reason, "threatened": threatened,
-                          "reserve": reserve, "near": near_count, "ready": ready}))
+                    # Issued before, but the queue shows no live order: it was
+                    # lost, refused or deferred.  A justified re-issue.
+                    issue.append((unit_id, "recall_order_lost"))
+            if issue:
+                for start in range(0, len(issue), _MAX_BATCH):
+                    chunk = issue[start:start + _MAX_BATCH]
+                    batch = tuple(unit_id for unit_id, _reason in chunk)
+                    if target is not None and target.get("kind") == "guard":
+                        arguments = {"units": list(batch), "kind": "guard", "target": target["id"],
+                                     "append": False}
+                    else:
+                        arguments = {"units": list(batch), "kind": "move", "point": list(base),
+                                     "append": False}
+                    for unit_id, issue_reason in chunk:
+                        self._recalled[unit_id] = tick
+                        arbiter.claim("unit", str(unit_id), f"plan:{plan_id}:recall")
+                        previous = self._recall_state.get(unit_id) or {}
+                        self._recall_state[unit_id] = {
+                            "tick": tick,
+                            "best_dist_sq": min(previous.get("best_dist_sq", _dist_sq(by_id[unit_id]["pos"], base)),
+                                                 _dist_sq(by_id[unit_id]["pos"], base)),
+                            "progress_tick": tick,
+                            "target_key": target_key,
+                            "reissue_tick": tick if issue_reason == "recall_stuck" else previous.get("reissue_tick", 0),
+                        }
+                    orders.append(ManagerOrder(
+                        direction="army", target=recall_reason or "recall",
+                        arguments=arguments,
+                        reason=f"army {recall_reason}: {len(batch)} unit(s) to base",
+                        units=batch, defensive=True,
+                        meta={"reason": recall_reason, "threatened": threatened,
+                              "reserve": reserve, "near": near_count, "ready": ready,
+                              "issue_reasons": {str(uid): reason for uid, reason in chunk}}))
             journal.append({"tick": tick, "plan_id": plan_id, "direction": "army",
                             "event": "recall", "reason": recall_reason,
-                            "units": list(recall_ids), "threatened": threatened,
+                            "units": [uid for uid, _reason in issue],
+                            "skipped_duplicate": skipped_duplicate,
+                            "issue_reasons": {str(uid): reason for uid, reason in issue},
+                            "threatened": threatened,
                             "reserve": reserve, "near": near_count, "ready": ready})
         # Return to task / counterattack once the threat has passed.
         if not threatened and self._recalled:
@@ -386,19 +471,28 @@ class ArmyManager:
             if allow_counterattack and idle_at_base:
                 enemy = _visible_enemy_near(snapshot, base)
                 if enemy is not None:
-                    arguments = {"units": [u["id"] for u in idle_at_base], "kind": "attack",
-                                 "target": enemy["id"], "append": False}
-                    orders.append(ManagerOrder(
-                        direction="army", target=f"counterattack visible {enemy['id']}",
-                        arguments=arguments,
-                        reason=f"army counterattacks visible unit {enemy['id']}",
-                        units=tuple(u["id"] for u in idle_at_base),
-                        meta={"counterattack": True, "threatened": False}))
-                    journal.append({"tick": tick, "plan_id": plan_id, "direction": "army",
-                                    "event": "counterattack", "target": enemy["id"],
-                                    "units": [u["id"] for u in idle_at_base]})
+                    # Do not re-issue an attack the unit already carries: the
+                    # same visible enemy would otherwise be re-ordered every
+                    # step while the attack order is still in the queue.
+                    fresh = [u for u in idle_at_base
+                             if not _has_target(queues, u["id"], enemy["id"], ("attack", "suppress"))]
+                    if fresh:
+                        arguments = {"units": [u["id"] for u in fresh], "kind": "attack",
+                                     "target": enemy["id"], "append": False}
+                        orders.append(ManagerOrder(
+                            direction="army", target=f"counterattack visible {enemy['id']}",
+                            arguments=arguments,
+                            reason=f"army counterattacks visible unit {enemy['id']}",
+                            units=tuple(u["id"] for u in fresh),
+                            meta={"counterattack": True, "threatened": False}))
+                        journal.append({"tick": tick, "plan_id": plan_id, "direction": "army",
+                                        "event": "counterattack", "target": enemy["id"],
+                                        "units": [u["id"] for u in fresh],
+                                        "skipped_duplicate": [u["id"] for u in idle_at_base
+                                                              if u["id"] not in {f["id"] for f in fresh}]})
             for unit in idle_at_base:
                 self._recalled.pop(unit["id"], None)
+                self._recall_state.pop(unit["id"], None)
             if idle_at_base and not (allow_counterattack and _visible_enemy_near(snapshot, base)):
                 journal.append({"tick": tick, "plan_id": plan_id, "direction": "army",
                                 "event": "recall_cleared", "units": [u["id"] for u in idle_at_base],
@@ -408,6 +502,33 @@ class ArmyManager:
 
 
 # --------------------------------------------------------------------- army helpers
+
+def _recall_in_queue(queues: dict[int, Any], unit_id: int, target_key: Any) -> bool:
+    """Whether the unit already carries a live recall order for this target.
+
+    A ``guard`` order to the same commander id, or a ``move``/``patrol`` to
+    a point at the base, is the order this manager would issue again -- the
+    queue check is what stops the every-step re-issue.
+    """
+    for order in _queue_orders(queues, unit_id):
+        kind = str(order.get("kind", "")).lower()
+        if isinstance(target_key, tuple) and target_key and target_key[0] == "guard":
+            if "guard" in kind and order.get("target") == target_key[1]:
+                return True
+        elif isinstance(target_key, tuple) and len(target_key) == 2:
+            if "move" in kind or "patrol" in kind:
+                point = _point(order.get("point"))
+                if point is not None and _dist_sq(point, target_key[1]) <= _HOME_POINT_TOLERANCE_SQ:
+                    return True
+    return False
+
+
+def _has_target(queues: dict[int, Any], unit_id: int, target: int,
+                kinds: tuple[str, ...]) -> bool:
+    return any(order.get("target") == target
+               and any(piece in str(order.get("kind", "")).lower() for piece in kinds)
+               for order in _queue_orders(queues, unit_id))
+
 
 def _point(pos: Any) -> tuple[float, float] | None:
     if isinstance(pos, (list, tuple)) and len(pos) >= 2:

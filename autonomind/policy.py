@@ -146,6 +146,16 @@ class BaselineError(ValueError):
     """The loaded game cannot support the fixed baseline."""
 
 
+# Plan zones (docs/architecture.md): a 3x3 grid over the map extent, the same
+# sectors worldmodel.sector_of issues to the planner.  Only v2-injected tasks
+# carry a zone; v1-native tasks keep zone=None and site exactly as before.
+_ZONE_COORDS: dict[str, tuple[int, int]] = {
+    "nw": (0, 0), "n": (1, 0), "ne": (2, 0),
+    "w": (0, 1), "center": (1, 1), "e": (2, 1),
+    "sw": (0, 2), "s": (1, 2), "se": (2, 2),
+}
+
+
 @dataclass
 class BuildTask:
     task_id: str
@@ -153,6 +163,7 @@ class BuildTask:
     unit_type: str
     created_tick: int
     point: Point | None = None
+    zone: str | None = None
     builder_id: int | None = None
     builder_best_dist: int | None = None
     builder_seen: list[Point] = field(default_factory=list)
@@ -176,6 +187,7 @@ class BuildTask:
         return {
             "task_id": self.task_id, "role": self.role, "type": self.unit_type,
             "point": list(self.point) if self.point is not None else None,
+            "zone": self.zone,
             "builder": self.builder_id, "status": self.status,
             "attempts": self.attempts, "updated_tick": self.updated_tick,
             "progress": self.progress, "last_error": self.last_error,
@@ -666,7 +678,12 @@ class BaselinePolicy:
         return bool(builders) and self._build_slot_users(own) < len(builders)
 
     def _site_wait_active(self, task: BuildTask, tick: int, notes: list[str]) -> bool:
-        """Keep a revision-13 pending task bounded while no builder/site exists."""
+        """Keep a pending task bounded while a builder is free but no site exists.
+
+        Callers only reach this when a builder is available and the site
+        search failed, so the bound measures site absence, never builder
+        starvation (the fix3 ``no_available_site`` failure mode).
+        """
         if self.siting_revision < 13:
             return False
         if task.no_site_since is None:
@@ -707,6 +724,26 @@ class BaselinePolicy:
         if type(x) is not int or type(z) is not int:
             raise BaselineError("A local unit has no valid position")
         return x, z
+
+    def _zone_rect(self, zone: str | None) -> tuple[int, int, int, int] | None:
+        """Map rectangle (x0, z0, x1, z1) of a plan zone, or None.
+
+        Mirrors the world model's 3x3 sector grid so a v2-injected task's
+        requested sector and the point the executor actually sites agree by
+        construction.  Unknown zones return None (treated as unconstrained
+        by the caller, which the validator already prevents for plans).
+        """
+        if not zone or zone not in _ZONE_COORDS:
+            return None
+        sx, sz = _ZONE_COORDS[zone]
+        return (sx * self.width // 3, sz * self.height // 3,
+                (sx + 1) * self.width // 3, (sz + 1) * self.height // 3)
+
+    @staticmethod
+    def _in_rect(point: Point, rect: tuple[int, int, int, int] | None) -> bool:
+        if rect is None:
+            return True
+        return rect[0] <= point[0] < rect[2] and rect[1] <= point[1] < rect[3]
 
     @staticmethod
     def _queue(queues: dict[int, dict[str, Any]], unit_id: int) -> list[dict[str, Any]]:
@@ -1100,8 +1137,11 @@ class BaselinePolicy:
 
     def _point_ok(self, point: Point, builder: dict[str, Any], own: list[dict[str, Any]],
                   reserved: list[Point], avoid_water: bool = False,
-                  unit_type: str | None = None) -> bool:
+                  unit_type: str | None = None,
+                  zone_rect: tuple[int, int, int, int] | None = None) -> bool:
         """Shared validity check for a non-metal building point."""
+        if not self._in_rect(point, zone_rect):
+            return False
         if (self._home_only_constructor(builder)
                 and self._distance(self.base, point) > self.config["commander_build_range"] ** 2):
             return False
@@ -1112,6 +1152,14 @@ class BaselinePolicy:
         if not self._site_feature_ok(point, unit_type):
             return False
         if self.siting_revision >= 3 and not self._site_slope_ok(point):
+            return False
+        # Revision 15 exempts ARMLLT/CORLLT from the hazard check, which
+        # re-sites a tower onto the same dangerous point after a
+        # site_contested reset (the documented rev-15 loop).  Zoned
+        # (v2-injected) tasks do not inherit the exemption: a plan-directed
+        # tower must avoid a hazard just like any other zoned build.
+        if (self.siting_revision >= 15 and zone_rect is not None
+                and self._near_site_hazard(point)):
             return False
         if (self.siting_revision >= 15 and unit_type not in ("ARMLLT", "CORLLT")
                 and self._near_site_hazard(point)):
@@ -1175,6 +1223,10 @@ class BaselinePolicy:
         reserved = [item.point for item in self.tasks.values()
                     if item.task_id != task.task_id and item.point is not None
                     and item.status in ("pending", "assigned")]
+        # A zoned (v2-injected) task sites only inside its requested sector;
+        # finding nothing there waits/fails honestly instead of silently
+        # substituting another sector.  Unzoned v1-native tasks are unchanged.
+        zone_rect = self._zone_rect(task.zone)
         if task.role == "metal":
             # The commander and revision-10 constructors stay near base.
             limit = None
@@ -1182,11 +1234,13 @@ class BaselinePolicy:
                     and (str(builder.get("type", "")).upper() == self.commander_type
                          or self._home_only_constructor(builder))):
                 limit = self.config["commander_build_range"] ** 2
-            return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies)
+            return self._metal_point(origin, task.unit_type, own, reserved, limit, enemies,
+                                     zone_rect=zone_rect)
         if task.role == "shipyard":
             max_distance_sq = (self.config["commander_build_range"] ** 2
                                if self._home_only_constructor(builder) else None)
-            return self._shipyard_point(own, reserved, task.unit_type, enemies, max_distance_sq)
+            return self._shipyard_point(own, reserved, task.unit_type, enemies, max_distance_sq,
+                                        zone_rect=zone_rect)
         assert self.base is not None
         # Revision 13 applies the same observed-threat siting preference to
         # every building, not only towers: a frame under a visible raid is
@@ -1199,16 +1253,19 @@ class BaselinePolicy:
             if self._terrain_sites is None:
                 self._terrain_sites = defense_sites(self.metal_map, self.base, self.width, self.height)
             for point in self._terrain_sites:
-                if (self._point_ok(point, builder, own, reserved, unit_type=task.unit_type)
+                if (self._point_ok(point, builder, own, reserved, unit_type=task.unit_type,
+                                   zone_rect=zone_rect)
                         and (siting_enemies is None or self._defense_site_safe(point, siting_enemies))):
                     return point
         if task.role == "factory":
             point = self._base_area_point(builder, own, reserved, avoid_water=True,
-                                          unit_type=task.unit_type, enemies=siting_enemies)
+                                          unit_type=task.unit_type, enemies=siting_enemies,
+                                          zone_rect=zone_rect)
             if point is not None:
                 return point
         return self._base_area_point(builder, own, reserved, avoid_water=False,
-                                     unit_type=task.unit_type, enemies=siting_enemies)
+                                     unit_type=task.unit_type, enemies=siting_enemies,
+                                     zone_rect=zone_rect)
 
     def _home_only_constructor(self, builder: dict[str, Any]) -> bool:
         """Revision 10: dedicated constructors never take distant build tasks."""
@@ -1218,7 +1275,8 @@ class BaselinePolicy:
     def _base_area_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
                          reserved: list[Point], avoid_water: bool,
                          unit_type: str | None = None,
-                         enemies: list[dict[str, Any]] | None = None) -> Point | None:
+                         enemies: list[dict[str, Any]] | None = None,
+                         zone_rect: tuple[int, int, int, int] | None = None) -> Point | None:
         """First buildable point among the fixed base offsets, then the wide
         grid search. Factories try water-free sites first: a spawn exit facing
         water head-blocks production, so water-adjacent spots are only used as
@@ -1231,34 +1289,54 @@ class BaselinePolicy:
                    (96, -192), (-192, -96), (-96, -192)]
         for dx, dz in offsets:
             point = (self.base[0] + dx, self.base[1] + dz)
-            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type)
+            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type,
+                               zone_rect=zone_rect)
                     and (enemies is None or self._defense_site_safe(point, enemies))):
                 return point
-        return self._search_point(builder, own, reserved, avoid_water, unit_type, enemies)
+        return self._search_point(builder, own, reserved, avoid_water, unit_type, enemies,
+                                  zone_rect=zone_rect)
 
     def _search_point(self, builder: dict[str, Any], own: list[dict[str, Any]],
                       reserved: list[Point], avoid_water: bool = False,
                       unit_type: str | None = None,
-                      enemies: list[dict[str, Any]] | None = None) -> Point | None:
+                      enemies: list[dict[str, Any]] | None = None,
+                      zone_rect: tuple[int, int, int, int] | None = None) -> Point | None:
         """Deterministic wide search for any buildable point around the base.
 
         Fixed offsets can all be blocked on feature-dense maps or by a crowded
         base; the grid search keeps economy buildings placeable instead of
         failing the task outright. Points are checked nearest-first, and the
         (distance, point) order keeps repeated runs identical.
+
+        With ``zone_rect`` (a zoned v2 task) the grid covers the requested
+        sector itself -- including sectors beyond the base radius -- sorted
+        by distance from the builder, so the sector is really searched
+        instead of reporting "no site" because the base neighbourhood was
+        crowded.  The full ``_point_ok`` gate (reachability, slope, features,
+        hazards, reservations) still applies, so a sector with no reachable
+        ground honestly returns None.
         """
         assert self.base is not None
-        radius = self.config["point_search_radius"]
         grid: list[tuple[int, Point]] = []
-        for dx in range(-radius, radius + 1, 64):
-            for dz in range(-radius, radius + 1, 64):
-                distance = dx * dx + dz * dz
-                if distance == 0 or distance > radius * radius:
-                    continue
-                grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
+        if zone_rect is None:
+            radius = self.config["point_search_radius"]
+            for dx in range(-radius, radius + 1, 64):
+                for dz in range(-radius, radius + 1, 64):
+                    distance = dx * dx + dz * dz
+                    if distance == 0 or distance > radius * radius:
+                        continue
+                    grid.append((distance, (self.base[0] + dx, self.base[1] + dz)))
+        else:
+            origin = self._position(builder)
+            x0, z0, x1, z1 = zone_rect
+            for x in range(x0 + 32, x1, 64):
+                for z in range(z0 + 32, z1, 64):
+                    if 0 <= x < self.width and 0 <= z < self.height:
+                        grid.append((self._distance(origin, (x, z)), (x, z)))
         grid.sort()
         for _, point in grid:
-            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type)
+            if (self._point_ok(point, builder, own, reserved, avoid_water, unit_type,
+                               zone_rect=zone_rect)
                     and (enemies is None or self._defense_site_safe(point, enemies))):
                 return point
         return None
@@ -1276,7 +1354,8 @@ class BaselinePolicy:
     def _shipyard_point(self, own: list[dict[str, Any]], reserved: list[Point],
                         unit_type: str | None = None,
                         enemies: list[dict[str, Any]] | None = None,
-                        max_distance_sq: int | None = None) -> Point | None:
+                        max_distance_sq: int | None = None,
+                        zone_rect: tuple[int, int, int, int] | None = None) -> Point | None:
         """A deep-water cell near the base for the shipyard.
 
         Ships need water, so the shipyard is sited ON the water. OA validates
@@ -1342,6 +1421,8 @@ class BaselinePolicy:
                 point = (cx * cell + cell // 2, cz * cell + cell // 2)
                 px, pz = point
                 if not (0 <= px < self.width and 0 <= pz < self.height):
+                    continue
+                if not self._in_rect(point, zone_rect):
                     continue
                 distance = self._distance(point, self.base)
                 if distance == 0 or distance > radius ** 2:
@@ -1570,7 +1651,8 @@ class BaselinePolicy:
 
     def _metal_point(self, origin: Point, unit_type: str, own: list[dict[str, Any]],
                      reserved: list[Point], limit: int | None,
-                     enemies: list[dict[str, Any]] | None = None) -> Point | None:
+                     enemies: list[dict[str, Any]] | None = None,
+                     zone_rect: tuple[int, int, int, int] | None = None) -> Point | None:
         """Nearest unclaimed metal site; `limit` caps its squared distance from base.
 
         Sites with a visible enemy within `contested_radius` are skipped: a
@@ -1578,13 +1660,16 @@ class BaselinePolicy:
         threat leaves, so the task waits instead of burning attempts.
         Sites a builder cannot walk to -- open water, or ground beyond a cliff it
         cannot climb -- are skipped too: an extractor ordered there never gets
-        built and the task would loop no_progress forever.
+        built and the task would loop no_progress forever.  With ``zone_rect``
+        only deposits inside the requested sector are considered.
         """
         contested = self.config["contested_radius"] ** 2
         cell = self.terrain_map.get("cell")
         reachable = self._reachable_cells()
         walkable = bool(reachable) and type(cell) is int and cell > 0
         for point in sorted(self.metal, key=lambda item: (self._distance(origin, item), item)):
+            if not self._in_rect(point, zone_rect):
+                continue
             if point in self.blocked_points or any(self._distance(point, other) < 128 ** 2 for other in reserved):
                 continue
             if self._near_site_hazard(point):
@@ -2848,13 +2933,14 @@ class BaselinePolicy:
             elif task.status == "pending":
                 available = [unit for unit in builders.values() if unit["id"] not in assigned_builders]
                 if not available:
-                    if self._site_wait_active(task, tick, notes):
-                        continue
-                    if self.siting_revision >= 13:
-                        task.status = "failed"
-                        task.last_error = "no_available_site"
-                        task.updated_tick = tick
-                        notes.append(f"{task.task_id}: no available construction site")
+                    # No builder is free: this is builder starvation, not a
+                    # missing site.  The no_available_site timer must not run
+                    # while every builder is assigned -- in fix3 it failed
+                    # 37 tasks after 9600 ticks of *other* builders' work
+                    # even though a site existed.  The task simply waits for
+                    # a builder; zoned tasks are additionally bounded by
+                    # plan replacement (the engine cancels them) and
+                    # unzoned ones by the builder-capacity creation limit.
                     continue
                 if self.siting_revision >= 4 and task.role == "shipyard":
                     # Shipyards go to the commander first. The commander wades

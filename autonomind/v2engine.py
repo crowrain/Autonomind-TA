@@ -122,6 +122,11 @@ FAILURE_MEMORY_TICKS = 7200
 FAILURE_SUPPRESS_COUNT = 3
 #: Maximum failures kept per type in the memory.
 FAILURE_MEMORY_CAP = 8
+#: Live injected tasks allowed per completed builder.  Injecting far beyond
+#: builder capacity (fix3: 184 created for 2 builders) only manufactured
+#: pending tasks that starved into ``no_available_site``; the backlog is
+#: bounded here so a plan's deficit is worked through, not queued forever.
+INJECTED_TASKS_PER_BUILDER = 2
 #: Radius (squared) inside which an enemy hold or a hazard makes a metal
 #: site contested -- the v1 executor's own contested radius.
 _CONTESTED_RADIUS_SQ = 192 ** 2
@@ -272,6 +277,10 @@ class V2Engine:
             return records
         injected_ids = {task_id for bucket in self._injected.values()
                         for task_id in bucket}
+        # task_id -> requested zone ("TYPE@zone" bucket key), for the
+        # requested-vs-actual sector check on sited/resited events.
+        injected_zone = {task_id: key.rsplit("@", 1)[-1]
+                         for bucket in self._injected.values() for task_id, key in bucket.items()}
         seen: set[str] = set()
         for task_id, task in tasks.items():
             seen.add(task_id)
@@ -298,7 +307,10 @@ class V2Engine:
                     records.append({"kind": "v2_task_event",
                                     "data": {"tick": tick, "task_id": task_id, "type": typ,
                                              "event": event, "point": list(point_key),
-                                             "zone": zone, "attempts": getattr(task, "attempts", None)}})
+                                             "zone": zone,
+                                             "requested_zone": injected_zone.get(task_id),
+                                             "zone_match": injected_zone.get(task_id) == zone,
+                                             "attempts": getattr(task, "attempts", None)}})
                 if last_error in ("site_contested", "order_wiped_by_defense") and (previous is None
                         or previous[1] != last_error):
                     self._task_evicted.add(task_id)
@@ -1058,6 +1070,15 @@ class V2Engine:
                           max(0, target - structures_by_type.get(typ, 0) - live_by_type.get(typ, 0)))
             if covered:
                 deduped[typ] = covered
+        # Sector availability (evidence-based, read-only): a metal entry in
+        # a sector whose deposits are all contested/absent is not injected
+        # -- the sector is reported unavailable instead of burning a task
+        # that the executor would fail.  Other roles still attempt their
+        # zoned site search, but the verdict is recorded on the outcome.
+        zone_facts = self._site_facts_by_zone(snapshot) if snapshot.get("own") else {}
+        builders = self.world.builders_available()
+        live_injected = len(self._live_injected_tasks())
+        injected_cap = builders * INJECTED_TASKS_PER_BUILDER if builders > 0 else None
         for entry_index, entry in enumerate(plan.get("construction") or []):
             key = f"{entry['type']}@{entry['zone']}"
             if key not in accepted_keys:
@@ -1085,6 +1106,15 @@ class V2Engine:
                     production.extend([typ] * (target - already))
                     self._production_claimed[typ] = target
                 continue
+            zone_fact = zone_facts.get(entry["zone"]) or {}
+            if zone_fact.get("available") is False:
+                outcome["unavailable"] = zone_fact.get("note")
+                if role == "metal":
+                    # Deposit-based: no usable deposit in this sector means
+                    # no task can be sited there -- report it, do not queue
+                    # a doomed task (no silent substitution into another
+                    # sector: the zone is carried on the task).
+                    continue
             if self._failure_suppressed(typ, snapshot["tick"]):
                 # B.2: this type keeps losing orders/sites -- do not burn
                 # more builders on it while the failure memory is fresh.
@@ -1092,6 +1122,12 @@ class V2Engine:
                 suppressed[typ] = outcome["suppressed"]
                 continue
             to_create = min(deficit.get(typ, 0), entry["count"], 4)  # bounded per step
+            if injected_cap is not None:
+                room = injected_cap - live_injected
+                if room <= 0:
+                    outcome["blocked_reason"] = "injected_task_cap"
+                    continue
+                to_create = min(to_create, room)
             if to_create <= 0:
                 continue
             bucket = self._injected.setdefault(plan_id, {})
@@ -1099,10 +1135,11 @@ class V2Engine:
                 self._task_counter += 1
                 task_id = f"v2build-{self._task_counter:04d}"
                 self.executor.tasks[task_id] = BuildTask(
-                    task_id, role, typ, snapshot["tick"],
+                    task_id, role, typ, snapshot["tick"], zone=entry["zone"],
                     updated_tick=snapshot["tick"])
                 bucket[task_id] = key
                 created.append(task_id)
+            live_injected += to_create
             outcome["injected"] = to_create
             deficit[typ] = deficit.get(typ, 0) - to_create
         return created, production, deduped, zone_outcomes, suppressed
