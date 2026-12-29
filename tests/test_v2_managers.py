@@ -332,22 +332,45 @@ class ArmyManagerTests(unittest.TestCase):
         self.assertTrue(any(j.get("event") == "recall" and j.get("skipped_duplicate") == [10]
                             for j in journal))
 
-    def test_recall_reissued_when_order_lost(self):
+    def test_recall_not_reissued_while_executing_without_queue_entry(self):
+        # OA consumes a guard order once the unit starts marching, so the
+        # next observation's queue is empty although the recall is live.
+        # Issued-state memory (not the queue) must suppress the duplicate.
         far = [_combat(10, 3000, 3000)]
         snap = self._base_snapshot(far=far)
         plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
         mgr = ArmyManager()
         executor = FakeExecutor()
         executor.base = (500, 500)
-        mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+        first, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                                   arbiter=Arbiter(), plan_id="v2p-1", tick=100,
+                                   catalog=MANAGER_CATALOG, base_zone="w", emergency=None, critical=[])
+        self.assertTrue(first)
+        orders, journal = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                                          arbiter=Arbiter(), plan_id="v2p-1", tick=220,
+                                          catalog=MANAGER_CATALOG, base_zone="w",
+                                          emergency=None, critical=[])
+        self.assertEqual(orders, [])  # executing: no re-issue despite empty queue
+        self.assertTrue(any(j.get("event") == "recall" and j.get("skipped_duplicate") == [10]
+                            for j in journal))
+
+    def test_recall_suppressed_while_unit_makes_progress(self):
+        # A unit closing on the base (distance shrinking) is never
+        # re-ordered, however long the march takes.
+        snap_far = self._base_snapshot(far=[_combat(10, 3000, 3000)])
+        snap_closer = self._base_snapshot(far=[_combat(10, 2000, 2000)])
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
+        mgr = ArmyManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        mgr.plan_orders(snapshot=snap_far, plan=plan, executor=executor, queues={},
                         arbiter=Arbiter(), plan_id="v2p-1", tick=100,
                         catalog=MANAGER_CATALOG, base_zone="w", emergency=None, critical=[])
-        orders, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
-                                    arbiter=Arbiter(), plan_id="v2p-1", tick=220,
+        orders, _ = mgr.plan_orders(snapshot=snap_closer, plan=plan, executor=executor, queues={},
+                                    arbiter=Arbiter(), plan_id="v2p-1", tick=100 + 2400,
                                     catalog=MANAGER_CATALOG, base_zone="w",
                                     emergency=None, critical=[])
-        self.assertTrue(orders)  # queue empty -> justified re-issue
-        self.assertEqual(orders[0].meta["issue_reasons"]["10"], "recall_order_lost")
+        self.assertEqual(orders, [])  # progress refreshes the window
 
     def test_recall_stuck_reissue_is_throttled(self):
         far = [_combat(10, 3000, 3000)]

@@ -309,7 +309,15 @@ class ArmyManager:
         #  "progress_tick": tick of last substantial progress,
         #  "target_key": guard id or ("move", base) the order was issued for,
         #  "reissue_tick": tick of last stuck re-issue (throttle)}.
+        # The queue alone cannot suppress duplicates: OA consumes a guard
+        # order as soon as the unit starts executing it, so the next
+        # observation's queue is empty while the unit is already marching
+        # home (the v1 small-army guard re-issues every step for the same
+        # reason).  Suppression therefore keys on the issued state and the
+        # unit's progress, with the queue check as a pre-start backstop.
         self._recall_state: dict[int, dict[str, Any]] = {}
+        # unit_id -> (enemy_id, tick) of the last counterattack issued.
+        self._counterattack_state: dict[int, tuple[int, int]] = {}
 
     def plan_orders(self, *, snapshot: dict[str, Any], plan: dict[str, Any],
                     executor: Any, queues: dict[int, Any], arbiter: Any,
@@ -405,29 +413,29 @@ class ArmyManager:
                 if state is not None and dist_sq < state["best_dist_sq"] - RECALL_PROGRESS_SQ:
                     state["best_dist_sq"] = dist_sq
                     state["progress_tick"] = tick
-                if _recall_in_queue(queues, unit_id, target_key):
-                    # The order is live: do not reset it every step.  Only a
-                    # genuinely stuck unit (no progress for a full window,
-                    # throttled) earns one re-issue that recomputes the path.
-                    stuck = (state is not None
-                             and tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
+                if state is not None and state.get("target_key") == target_key:
+                    # Already recalled to this target.  A live queue entry
+                    # (order not yet started) or a unit that has made
+                    # progress since the last substantial improvement is
+                    # executing: do not reset it every step.  Only a unit
+                    # with no progress for a full window earns one
+                    # re-issue that recomputes the path (throttled; this
+                    # also covers an order OA refused or dropped, which
+                    # likewise shows as no progress).
+                    stuck = (tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
                              and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS)
                     if not stuck:
                         skipped_duplicate.append(unit_id)
                         continue
                     issue.append((unit_id, "recall_stuck"))
-                    continue
-                if state is None:
-                    issue.append((unit_id, "first"))
-                elif state.get("target_key") != target_key:
+                elif state is not None and state.get("target_key") != target_key:
                     issue.append((unit_id, "recall_target_changed"))
-                elif (tick - state.get("tick", tick) >= RECALL_STUCK_TICKS
-                      and dist_sq > state.get("best_dist_sq", dist_sq) - RECALL_PROGRESS_SQ):
-                    issue.append((unit_id, "recall_stuck"))
+                elif _recall_in_queue(queues, unit_id, target_key):
+                    # Someone (v1's small-army guard) already ordered this
+                    # recall and it has not started yet: do not duplicate it.
+                    skipped_duplicate.append(unit_id)
                 else:
-                    # Issued before, but the queue shows no live order: it was
-                    # lost, refused or deferred.  A justified re-issue.
-                    issue.append((unit_id, "recall_order_lost"))
+                    issue.append((unit_id, "first"))
             if issue:
                 for start in range(0, len(issue), _MAX_BATCH):
                     chunk = issue[start:start + _MAX_BATCH]
@@ -473,9 +481,20 @@ class ArmyManager:
                 if enemy is not None:
                     # Do not re-issue an attack the unit already carries: the
                     # same visible enemy would otherwise be re-ordered every
-                    # step while the attack order is still in the queue.
-                    fresh = [u for u in idle_at_base
-                             if not _has_target(queues, u["id"], enemy["id"], ("attack", "suppress"))]
+                    # step (an executing attack order leaves the queue just
+                    # like a guard order, so issued-state memory suppresses
+                    # the duplicate for one stuck window).
+                    fresh = []
+                    for u in idle_at_base:
+                        previous = self._counterattack_state.get(u["id"])
+                        if previous is not None and previous[0] == enemy["id"] \
+                                and tick - previous[1] < RECALL_STUCK_TICKS:
+                            continue
+                        if _has_target(queues, u["id"], enemy["id"], ("attack", "suppress")):
+                            continue
+                        fresh.append(u)
+                    for u in fresh:
+                        self._counterattack_state[u["id"]] = (enemy["id"], tick)
                     if fresh:
                         arguments = {"units": [u["id"] for u in fresh], "kind": "attack",
                                      "target": enemy["id"], "append": False}
