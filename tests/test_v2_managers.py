@@ -132,6 +132,34 @@ class ProductionManagerTests(unittest.TestCase):
         with_queue, _, _ = self._orders(plan, snap, queues=queues, depth=8)
         self.assertEqual(with_queue[0].arguments["type"], "ARMPW")  # constructors saturated by the queue
 
+    def test_parameter_2_queue_counts_multiplicity(self):
+        # OA serialises a factory queue entry's remaining count in
+        # parameter_2 (no "count" key); 6 queued constructors must saturate
+        # the constructor share exactly as the count-keyed form does.
+        snap = self._snapshot(ground=6)
+        plan = _plan(production={"anti_air": 0, "ground_combat": 60, "constructors": 40})
+        queues = {3: {"primary": [{"build": "ARMCK", "parameter_2": 6}], "secondary": []}}
+        orders, _, _ = self._orders(plan, snap, queues=queues, depth=8)
+        self.assertEqual(orders[0].arguments["type"], "ARMPW")  # queue saturates constructors
+
+    def test_two_factories_do_not_duplicate_the_same_role(self):
+        # Both factories see one projected composition: the first factory's
+        # order closes the constructor gap, so the second factory takes the
+        # next role instead of ordering a second constructor.
+        units = [_unit(1, "ARMCOM", 500, 500, health=3000), _unit(2, "ARMCK", 520, 500),
+                 _unit(3, "ARMLAB", 600, 500), _unit(4, "ARMLAB", 620, 500)]
+        units += [_combat(20 + i, 640 + i * 10, 540) for i in range(6)]
+        plan = _plan(production={"anti_air": 0, "ground_combat": 70, "constructors": 30})
+        mgr = ProductionManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        orders, _journal, active = mgr.plan_orders(
+            snapshot=_snapshot(units), plan=plan, catalog=MANAGER_CATALOG,
+            executor=executor, queues={}, arbiter=Arbiter(), plan_id="v2p-0001",
+            depth=3, tick=100)
+        self.assertTrue(active)
+        self.assertEqual([o.arguments["type"] for o in orders], ["ARMCK", "ARMPW"])
+
     def test_no_factory_manager_inactive(self):
         snap = _snapshot([_unit(1, "ARMCOM", 500, 500, health=3000), _unit(2, "ARMCK", 520, 500)])
         orders, _journal, active = self._orders(_plan(), snap)
@@ -280,6 +308,110 @@ class ArmyManagerTests(unittest.TestCase):
             emergency=None, critical=[])
         self.assertFalse(any(o.arguments.get("kind") == "attack" for o in orders))
         self.assertTrue(any(j.get("event") == "recall_cleared" for j in journal))
+
+    def test_recall_not_reissued_while_guard_in_queue(self):
+        # The fix3 series re-issued the same guard every step: the queue
+        # check must suppress the duplicate while the order is live.
+        far = [_combat(10, 3000, 3000)]
+        snap = self._base_snapshot(far=far)
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
+        mgr = ArmyManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        first, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                                   arbiter=Arbiter(), plan_id="v2p-1", tick=100,
+                                   catalog=MANAGER_CATALOG, base_zone="w",
+                                   emergency=None, critical=[])
+        self.assertTrue(first)
+        queues = {10: {"primary": [{"kind": "Guard", "target": 1}], "secondary": []}}
+        second, journal = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor,
+                                          queues=queues, arbiter=Arbiter(), plan_id="v2p-1",
+                                          tick=220, catalog=MANAGER_CATALOG, base_zone="w",
+                                          emergency=None, critical=[])
+        self.assertEqual(second, [])
+        self.assertTrue(any(j.get("event") == "recall" and j.get("skipped_duplicate") == [10]
+                            for j in journal))
+
+    def test_recall_not_reissued_while_executing_without_queue_entry(self):
+        # OA consumes a guard order once the unit starts marching, so the
+        # next observation's queue is empty although the recall is live.
+        # Issued-state memory (not the queue) must suppress the duplicate.
+        far = [_combat(10, 3000, 3000)]
+        snap = self._base_snapshot(far=far)
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
+        mgr = ArmyManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        first, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                                   arbiter=Arbiter(), plan_id="v2p-1", tick=100,
+                                   catalog=MANAGER_CATALOG, base_zone="w", emergency=None, critical=[])
+        self.assertTrue(first)
+        orders, journal = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                                          arbiter=Arbiter(), plan_id="v2p-1", tick=220,
+                                          catalog=MANAGER_CATALOG, base_zone="w",
+                                          emergency=None, critical=[])
+        self.assertEqual(orders, [])  # executing: no re-issue despite empty queue
+        self.assertTrue(any(j.get("event") == "recall" and j.get("skipped_duplicate") == [10]
+                            for j in journal))
+
+    def test_recall_suppressed_while_unit_makes_progress(self):
+        # A unit closing on the base (distance shrinking) is never
+        # re-ordered, however long the march takes.
+        snap_far = self._base_snapshot(far=[_combat(10, 3000, 3000)])
+        snap_closer = self._base_snapshot(far=[_combat(10, 2000, 2000)])
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
+        mgr = ArmyManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        mgr.plan_orders(snapshot=snap_far, plan=plan, executor=executor, queues={},
+                        arbiter=Arbiter(), plan_id="v2p-1", tick=100,
+                        catalog=MANAGER_CATALOG, base_zone="w", emergency=None, critical=[])
+        orders, _ = mgr.plan_orders(snapshot=snap_closer, plan=plan, executor=executor, queues={},
+                                    arbiter=Arbiter(), plan_id="v2p-1", tick=100 + 2400,
+                                    catalog=MANAGER_CATALOG, base_zone="w",
+                                    emergency=None, critical=[])
+        self.assertEqual(orders, [])  # progress refreshes the window
+
+    def test_recall_stuck_reissue_is_throttled(self):
+        far = [_combat(10, 3000, 3000)]
+        snap = self._base_snapshot(far=far)
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 90, "allow_counterattack": False})
+        mgr = ArmyManager()
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        queues = {10: {"primary": [{"kind": "Guard", "target": 1}], "secondary": []}}
+        mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues={},
+                        arbiter=Arbiter(), plan_id="v2p-1", tick=100,
+                        catalog=MANAGER_CATALOG, base_zone="w", emergency=None, critical=[])
+        # Unit never moved, order still queued: after the stuck window one
+        # re-issue is allowed, the next step is suppressed again.
+        orders, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues=queues,
+                                    arbiter=Arbiter(), plan_id="v2p-1", tick=100 + 1200,
+                                    catalog=MANAGER_CATALOG, base_zone="w",
+                                    emergency=None, critical=[])
+        self.assertTrue(orders)
+        self.assertEqual(orders[0].meta["issue_reasons"]["10"], "recall_stuck")
+        orders, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues=queues,
+                                    arbiter=Arbiter(), plan_id="v2p-1", tick=100 + 1200 + 120,
+                                    catalog=MANAGER_CATALOG, base_zone="w",
+                                    emergency=None, critical=[])
+        self.assertEqual(orders, [])
+
+    def test_counterattack_not_reissued_while_attack_in_queue(self):
+        near = [_combat(10, 550, 550)]
+        enemy = {"id": 50, "type": "ARMPW", "owner": 1, "position": [1500, 0, 500]}
+        snap = self._base_snapshot(near=near, enemies=[enemy])
+        plan = _plan(army={"stance": "defensive", "reserve_percent": 0, "allow_counterattack": True})
+        mgr = ArmyManager()
+        mgr._recalled[10] = 50
+        executor = FakeExecutor()
+        executor.base = (500, 500)
+        queues = {10: {"primary": [{"kind": "Attack", "target": 50}], "secondary": []}}
+        orders, _ = mgr.plan_orders(snapshot=snap, plan=plan, executor=executor, queues=queues,
+                                    arbiter=Arbiter(), plan_id="v2p-1", tick=200,
+                                    catalog=MANAGER_CATALOG, base_zone="w",
+                                    emergency=None, critical=[])
+        self.assertFalse(any(o.arguments.get("kind") == "attack" for o in orders))
 
     def test_distant_threat_does_not_recall(self):
         # A threat far from the base zone must not recall the army home.
