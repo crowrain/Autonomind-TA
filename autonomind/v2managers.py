@@ -520,6 +520,369 @@ class ArmyManager:
         return orders, journal
 
 
+#: CommanderManager (C.3) modes.  The LLM states a preference
+#: (``commander.mode`` protected|mobile, ``allow_expansion``, phase and army
+#: stance); the manager derives one of these modes from that preference plus
+#: the local snapshot -- damage and visible threats override the preference
+#: immediately, without waiting for the next LLM answer.
+COMMANDER_MODES = ("development", "expansion", "protected", "combat",
+                   "retreat", "recovery", "emergency")
+#: Health fractions of the maximum health seen this match (ARMCOM starts at
+#: 3000): at or below CRITICAL the commander is in emergency, at or below
+#: RETREAT he retreats, and recovery only exits at RECOVERY_EXIT.
+COMMANDER_CRITICAL_FRACTION = 0.5
+COMMANDER_RETREAT_FRACTION = 0.67
+COMMANDER_RECOVERY_EXIT_FRACTION = 0.95
+#: Visible enemy inside this radius of the commander is a near threat.
+COMMANDER_THREAT_RADIUS_SQ = 900 ** 2
+#: The v1 home radius: remote work beyond this is limited in protected mode.
+COMMANDER_BUILD_RANGE_SQ = 1024 ** 2
+#: Safe-zone offsets are tried up to this distance from the base.
+SAFE_ZONE_OFFSET = 512
+#: How long a threat must be absent before retreat/recovery can stand down.
+THREAT_CLEAR_TICKS = 240
+ESCORT_MAX_UNITS = 3
+ESCORT_RADIUS_SQ = 900 ** 2
+REPAIR_RADIUS_SQ = 900 ** 2
+
+
+class CommanderManager:
+    """Executes the plan's commander preferences locally (C.3).
+
+    Single owner of commander-affecting orders: escort guards, retreat /
+    safe-zone moves and repair requests are proposed here (no side effects);
+    ``merge_orders`` gives every unit one owner per step, with defensive
+    retreat moves preempting a v1 build order and journalled.  Only visible
+    data is used -- visible enemies, snapshot threats, health and positions.
+    It never attacks and never waits for the LLM: damage and near threats
+    change the mode on the same step.
+    """
+
+    def __init__(self) -> None:
+        self.mode: str | None = None
+        # ARMCOM maximum health (game data); raised if a larger value is
+        # ever observed.  A floor matters: the first observation of a
+        # match may already be damaged (a resume), and fractions must be
+        # judged against the full-health scale, not against that first hit.
+        self._max_health: float | None = 3000.0
+        self._prev_health: float | None = None
+        self._threat_clear_since: int | None = None
+        # unit_id -> issued-state for escort guards (duplicate suppression).
+        self._escort_state: dict[int, dict[str, Any]] = {}
+        # unit_id -> issued-state for commander safe-zone moves.
+        self._move_state: dict[int, dict[str, Any]] = {}
+        # builder_id -> (tick, commander health at issue) for repair dedup.
+        self._repair_state: dict[int, tuple[int, float]] = {}
+
+    # ------------------------------------------------------------------ modes
+    def _desired_mode(self, *, plan: dict[str, Any], health: float,
+                      threat_near: bool, damaged_recent: bool,
+                      emergency: dict[str, Any] | None) -> tuple[str, str]:
+        max_health = self._max_health or health or 1.0
+        fraction = health / max_health if max_health > 0 else 1.0
+        if fraction <= COMMANDER_CRITICAL_FRACTION or (
+                emergency and emergency.get("trigger") == "commander_critical_health"):
+            return "emergency", "commander_critical_health"
+        if fraction <= COMMANDER_RETREAT_FRACTION or (damaged_recent and threat_near):
+            return "retreat", "commander_damaged_under_threat" if damaged_recent else "commander_low_health"
+        if self.mode in ("retreat", "emergency") and not threat_near:
+            return "recovery", "threat_passed_after_retreat"
+        if fraction < COMMANDER_RECOVERY_EXIT_FRACTION and self.mode == "recovery" and not threat_near:
+            return "recovery", "repair_in_progress"
+        if fraction < 1.0 and self.mode == "recovery":
+            return "recovery", "repair_in_progress"
+        if threat_near:
+            return "protected", "threat_near_commander"
+        commander = plan.get("commander") or {}
+        phase = plan.get("phase") or ""
+        stance = ((plan.get("army") or {}).get("stance") or "")
+        if commander.get("mode") == "mobile" and commander.get("allow_expansion"):
+            if phase == "offense" and stance == "aggressive":
+                return "combat", "plan_mobile_aggressive_offense"
+            if phase in ("development", "expand", "offense"):
+                return "expansion", "plan_mobile_allow_expansion"
+        if phase == "development":
+            return "development", "plan_development"
+        if commander.get("mode") == "protected":
+            return "protected", "plan_commander_protected"
+        return "protected", "default_protected"
+
+    def _safe_point(self, *, commander_pos, base, visible_enemies) -> tuple[float, float]:
+        """Base zone, shifted away from visible enemies when threatened.
+
+        Candidates stay within the commander build range of the base (the
+        v1 home radius) and use only visible enemy positions; the winner
+        maximises the distance to the nearest visible enemy, tie-broken by
+        closeness to the base.
+        """
+        if base is None:
+            return commander_pos
+        if not visible_enemies:
+            return base
+        centroid = (sum(pos[0] for pos in visible_enemies) / len(visible_enemies),
+                    sum(pos[1] for pos in visible_enemies) / len(visible_enemies))
+        away = (base[0] - centroid[0], base[1] - centroid[1])
+        norm = (away[0] ** 2 + away[1] ** 2) ** 0.5 or 1.0
+        candidates = [base]
+        for offset in (SAFE_ZONE_OFFSET, SAFE_ZONE_OFFSET // 2):
+            point = (base[0] + away[0] / norm * offset,
+                     base[1] + away[1] / norm * offset)
+            if _dist_sq(point, base) <= COMMANDER_BUILD_RANGE_SQ:
+                candidates.append(point)
+        def score(point):
+            nearest = min(_dist_sq(point, enemy) for enemy in visible_enemies)
+            return (nearest, -_dist_sq(point, base))
+        return max(candidates, key=score)
+
+    # ------------------------------------------------------------------ orders
+    def plan_orders(self, *, snapshot: dict[str, Any], plan: dict[str, Any],
+                    executor: Any, queues: dict[int, Any], arbiter: Any,
+                    plan_id: str, tick: int, catalog: dict[str, Any] | None,
+                    base_zone: str | None, emergency: dict[str, Any] | None,
+                    critical: list[str], already_claimed: set[int] | None = None
+                    ) -> tuple[list[ManagerOrder], list[dict[str, Any]], bool]:
+        """Return ``(orders, journal, restrict_remote)`` for this step."""
+        orders: list[ManagerOrder] = []
+        journal: list[dict[str, Any]] = []
+        already_claimed = already_claimed or set()
+        commander = snapshot.get("commander") or {}
+        health = commander.get("health")
+        commander_pos = _point(commander.get("position"))
+        if not isinstance(health, (int, float)) or commander_pos is None or commander.get("id") is None:
+            return orders, journal, False
+        commander_id = int(commander["id"])
+        if self._max_health is None or health > self._max_health:
+            self._max_health = float(health)
+        damaged_recent = ("commander_damaged" in critical
+                          or (self._prev_health is not None and health < self._prev_health))
+        self._prev_health = float(health)
+        visible_enemies = []
+        for rec in (snapshot.get("enemies") or {}).values():
+            if rec.get("status") != "visible":
+                continue
+            pos = _point(rec.get("position"))
+            if pos is not None:
+                visible_enemies.append(pos)
+        threat_near = any(_dist_sq(pos, commander_pos) <= COMMANDER_THREAT_RADIUS_SQ
+                          for pos in visible_enemies)
+        if not threat_near:
+            if self._threat_clear_since is None:
+                self._threat_clear_since = tick
+        else:
+            self._threat_clear_since = None
+        desired, reason = self._desired_mode(plan=plan, health=float(health),
+                                             threat_near=threat_near,
+                                             damaged_recent=damaged_recent,
+                                             emergency=emergency)
+        # Hysteresis: retreat/emergency stand down only through recovery once
+        # the threat has been clear for THREAT_CLEAR_TICKS; recovery stands
+        # down only at full repair.  _desired_mode already routes damaged
+        # retreats to recovery; the clear-tick gate holds retreat while the
+        # threat is fresh.
+        if self.mode in ("retreat", "emergency") and desired not in ("retreat", "emergency", "recovery"):
+            if (self._threat_clear_since is None
+                    or tick - self._threat_clear_since < THREAT_CLEAR_TICKS
+                    or float(health) / (self._max_health or health) < COMMANDER_RECOVERY_EXIT_FRACTION):
+                desired, reason = "recovery", "holding_recovery_until_threat_clear_and_repaired"
+        restrict_remote = desired in ("retreat", "recovery", "emergency") or threat_near
+        base = _point(getattr(executor, "base", None)) or commander_pos
+        safe_point = self._safe_point(commander_pos=commander_pos, base=base,
+                                      visible_enemies=visible_enemies)
+        if desired != self.mode:
+            journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
+                            "event": "mode_change", "from_mode": self.mode, "mode": desired,
+                            "reason": reason, "plan_commander_mode": (plan.get("commander") or {}).get("mode"),
+                            "allow_expansion": (plan.get("commander") or {}).get("allow_expansion"),
+                            "phase": plan.get("phase"), "health": health,
+                            "max_health": self._max_health, "threat_near": threat_near,
+                            "safe_point": list(safe_point), "base_zone": base_zone,
+                            "restrict_remote": restrict_remote})
+            self.mode = desired
+        # Escort: idle combat units near the commander guard him in the
+        # protective modes; in combat/expansion only under a near threat.
+        want_escort = desired in ("protected", "retreat", "recovery", "emergency") or threat_near
+        if want_escort:
+            orders.extend(self._escort_orders(snapshot, commander_id, commander_pos,
+                                              catalog, queues, arbiter, plan_id, tick,
+                                              already_claimed, journal, defensive=desired != "development"))
+        # Safe-zone / retreat moves (defensive: preempt a v1 build order).
+        move = self._commander_move(commander_id, commander_pos, safe_point, base,
+                                    desired, plan, health, threat_near, queues,
+                                    arbiter, plan_id, tick, journal)
+        if move is not None:
+            orders.append(move)
+        # Repair by a nearest idle constructor while damaged.
+        if float(health) < (self._max_health or float(health)) and desired in (
+                "protected", "retreat", "recovery", "emergency"):
+            repair = self._repair_order(snapshot, commander_id, commander_pos,
+                                        catalog, queues, arbiter, plan_id, tick,
+                                        already_claimed, journal)
+            if repair is not None:
+                orders.append(repair)
+        return orders, journal, restrict_remote
+
+    def _escort_orders(self, snapshot, commander_id, commander_pos, catalog,
+                       queues, arbiter, plan_id, tick, already_claimed, journal,
+                       defensive: bool) -> list[ManagerOrder]:
+        own = snapshot.get("own") or {}
+        candidates = []
+        for rec in own.values():
+            if rec.get("status") != "active" or rec.get("build") != 100:
+                continue
+            typ = str(rec.get("type", "")).upper()
+            if typ == "ARMCOM" or int(rec.get("id", -1)) == commander_id:
+                continue
+            if catalog is not None:
+                record = catalog.get(typ)
+                if not isinstance(record, dict) or record.get("speed", 0) == 0:
+                    continue
+                if typ in constructor_types(catalog):
+                    continue
+            elif typ.endswith(("COM", "CK")):
+                continue
+            pos = _point(rec.get("position"))
+            if pos is None or rec.get("id") is None or int(rec["id"]) in already_claimed:
+                continue
+            if _dist_sq(pos, commander_pos) > ESCORT_RADIUS_SQ or _engaged(queues, int(rec["id"])):
+                continue
+            if any(str(order.get("kind", "")).lower() == "build" for order in _queue_orders(queues, int(rec["id"]))):
+                continue
+            candidates.append((int(rec["id"]), pos))
+        candidates.sort(key=lambda item: (_dist_sq(item[1], commander_pos), item[0]))
+        picked = []
+        for unit_id, pos in candidates[:ESCORT_MAX_UNITS]:
+            state = self._escort_state.get(unit_id)
+            if state is not None and state.get("target_key") == ("guard", commander_id):
+                if state["best_dist_sq"] > _dist_sq(pos, commander_pos) + RECALL_PROGRESS_SQ:
+                    state["best_dist_sq"] = _dist_sq(pos, commander_pos)
+                    state["progress_tick"] = tick
+                stuck = (tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
+                         and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS)
+                if not stuck:
+                    continue
+                picked.append((unit_id, "escort_stuck"))
+                continue
+            if _has_target(queues, unit_id, commander_id, ("guard",)):
+                continue
+            picked.append((unit_id, "first"))
+        if not picked:
+            return []
+        batch = tuple(uid for uid, _ in picked)
+        for unit_id, issue_reason in picked:
+            arbiter.claim("unit", str(unit_id), f"plan:{plan_id}:escort")
+            previous = self._escort_state.get(unit_id) or {}
+            self._escort_state[unit_id] = {
+                "target_key": ("guard", commander_id), "best_dist_sq": previous.get("best_dist_sq", 0.0),
+                "progress_tick": tick,
+                "reissue_tick": tick if issue_reason == "escort_stuck" else previous.get("reissue_tick", 0)}
+        journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
+                        "event": "escort", "mode": self.mode, "units": list(batch),
+                        "target": commander_id,
+                        "issue_reasons": {str(uid): r for uid, r in picked}})
+        return [ManagerOrder(direction="commander", target=f"escort commander {commander_id}",
+                             arguments={"units": list(batch), "kind": "guard",
+                                        "target": commander_id, "append": False},
+                             reason=f"commander {self.mode}: escort guards commander",
+                             units=batch, defensive=defensive,
+                             meta={"mode": self.mode})]
+
+    def _commander_move(self, commander_id, commander_pos, safe_point, base,
+                        mode, plan, health, threat_near, queues, arbiter,
+                        plan_id, tick, journal) -> ManagerOrder | None:
+        want = False
+        reason = None
+        if mode in ("emergency", "retreat"):
+            want = threat_near or _dist_sq(commander_pos, safe_point) > 256 ** 2
+            reason = "commander_emergency_retreat" if mode == "emergency" else "commander_retreat"
+        elif mode == "recovery":
+            want = _dist_sq(commander_pos, safe_point) > 384 ** 2
+            reason = "commander_recovery_hold_safe_zone"
+        elif mode == "protected":
+            if threat_near and _dist_sq(commander_pos, safe_point) > 256 ** 2:
+                want, reason = True, "commander_protected_safe_zone"
+            elif not (plan.get("commander") or {}).get("allow_expansion") \
+                    and _dist_sq(commander_pos, base) > COMMANDER_BUILD_RANGE_SQ:
+                want, reason = True, "commander_remote_build_limited"
+        if not want:
+            return None
+        state = self._move_state.get(commander_id)
+        if state is not None and state.get("target_key") == ("move", safe_point):
+            if state["best_dist_sq"] > _dist_sq(commander_pos, safe_point) + RECALL_PROGRESS_SQ:
+                state["best_dist_sq"] = _dist_sq(commander_pos, safe_point)
+                state["progress_tick"] = tick
+            stuck = (tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
+                     and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS)
+            if not stuck:
+                return None
+            issue_reason = "commander_move_stuck"
+        elif _recall_in_queue(queues, commander_id, ("move", safe_point)):
+            return None
+        else:
+            issue_reason = "first"
+        arbiter.claim("unit", str(commander_id), f"plan:{plan_id}:commander")
+        previous = self._move_state.get(commander_id) or {}
+        self._move_state[commander_id] = {
+            "target_key": ("move", safe_point),
+            "best_dist_sq": min(previous.get("best_dist_sq", _dist_sq(commander_pos, safe_point)),
+                                _dist_sq(commander_pos, safe_point)),
+            "progress_tick": tick,
+            "reissue_tick": tick if issue_reason == "commander_move_stuck" else previous.get("reissue_tick", 0)}
+        journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
+                        "event": "move", "mode": mode, "units": [commander_id],
+                        "safe_point": list(safe_point), "reason": reason,
+                        "issue_reason": issue_reason, "threat_near": threat_near})
+        return ManagerOrder(direction="commander", target=f"commander safe zone {safe_point}",
+                            arguments={"units": [commander_id], "kind": "move",
+                                       "point": list(safe_point), "append": False},
+                            reason=f"commander {mode}: move to safe zone",
+                            units=(commander_id,), defensive=True,
+                            meta={"mode": mode, "safe_point": list(safe_point)})
+
+    def _repair_order(self, snapshot, commander_id, commander_pos, catalog,
+                      queues, arbiter, plan_id, tick, already_claimed, journal
+                      ) -> ManagerOrder | None:
+        health = (snapshot.get("commander") or {}).get("health")
+        builders = []
+        for rec in (snapshot.get("own") or {}).values():
+            if rec.get("status") != "active" or rec.get("build") != 100 or rec.get("id") is None:
+                continue
+            typ = str(rec.get("type", "")).upper()
+            if int(rec["id"]) == commander_id or int(rec["id"]) in already_claimed:
+                continue
+            if catalog is not None:
+                if typ not in constructor_types(catalog):
+                    continue
+            elif not typ.endswith(("COM", "CK")):
+                continue
+            pos = _point(rec.get("position"))
+            if pos is None or _dist_sq(pos, commander_pos) > REPAIR_RADIUS_SQ:
+                continue
+            if _queue_orders(queues, int(rec["id"])):
+                continue  # busy: v1 keeps the builder (one owner per unit)
+            builders.append((int(rec["id"]), pos))
+        if not builders:
+            return None
+        builders.sort(key=lambda item: (_dist_sq(item[1], commander_pos), item[0]))
+        builder_id = builders[0][0]
+        previous = self._repair_state.get(builder_id)
+        if _has_target(queues, builder_id, commander_id, ("repair",)):
+            return None
+        if previous is not None and tick - previous[0] < RECALL_STUCK_TICKS \
+                and isinstance(health, (int, float)) and health <= previous[1]:
+            return None  # already repairing, no progress yet -- do not duplicate
+        self._repair_state[builder_id] = (tick, float(health) if isinstance(health, (int, float)) else 0.0)
+        arbiter.claim("unit", str(builder_id), f"plan:{plan_id}:commander_repair")
+        journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
+                        "event": "repair", "mode": self.mode, "units": [builder_id],
+                        "target": commander_id, "health": health})
+        return ManagerOrder(direction="commander", target=f"repair commander {commander_id}",
+                            arguments={"units": [builder_id], "kind": "repair",
+                                       "target": commander_id, "append": False},
+                            reason=f"commander {self.mode}: repair commander",
+                            units=(builder_id,), defensive=False,
+                            meta={"mode": self.mode})
+
+
 # --------------------------------------------------------------------- army helpers
 
 def _recall_in_queue(queues: dict[int, Any], unit_id: int, target_key: Any) -> bool:

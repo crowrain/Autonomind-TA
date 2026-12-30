@@ -46,7 +46,12 @@ from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
 #: plans rejected whole because the schema still read ``count`` as a per-entry
 #: new-work limit.  Additive and backwards compatible: readers of older
 #: contexts keep working (the fields simply are not there).
-CONTEXT_SCHEMA_VERSION = 4
+#: 5 adds ``planner_feedback`` (D.1): the engine's last rejection (reason,
+#: new-work vs budget, builders) so the next request can fix the specific
+#: mistake instead of repeating it -- the fix5 series re-rejected the same
+#: ``insufficient_builders`` mistake 21 times across three battles.  Additive:
+#: absent when no rejection has happened yet.
+CONTEXT_SCHEMA_VERSION = 5
 
 #: Hard serialization budget for the context (characters). The v1 LLM plan
 #: request serialises its state compactly; 12k chars is a comparable bound
@@ -194,7 +199,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                    build_targets: dict[str, str] | None = None,
                    coverage: Any = None,
                    site_facts: dict[str, Any] | None = None,
-                   build_failures: dict[str, Any] | None = None) -> dict[str, Any]:
+                   build_failures: dict[str, Any] | None = None,
+                   planner_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
@@ -345,6 +351,9 @@ def build_context(snapshot: dict[str, Any], *, style: str,
         "v1_projection": ({key: current_v1.get(key) for key in _V1_FIELDS}
                           if isinstance(current_v1, dict) else None),
         "plan_history": plan_history[:3],
+        # D.1 rejection feedback: only when the engine has a rejection to
+        # report; absent (not null) keeps older readers and budgets intact.
+        **({"planner_feedback": planner_feedback} if isinstance(planner_feedback, dict) and planner_feedback else {}),
         "knowledge": _knowledge_section(snapshot, style, phase, catalog, knowledge_enabled),
         "limits": {"max_chars": max_chars, "truncated": False},
     }

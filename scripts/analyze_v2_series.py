@@ -67,6 +67,7 @@ def analyze(path: Path) -> dict:
         "fallback_plans": [],
         "v2_steps": 0,
         "steps_by_source": Counter(),
+        "steps_by_plan_class": Counter(),  # fresh_llm | llm_extension | fixed | fallback
         "tick_intervals_by_source": Counter(),  # real ticks elapsed, by source of the step that started the interval
         "step_ticks": [],
         "orders": {
@@ -128,6 +129,7 @@ def analyze(path: Path) -> dict:
                 out["v2_steps"] += 1
                 source = data.get("plan_source") or "unknown"
                 out["steps_by_source"][source] += 1
+                out["steps_by_plan_class"][data.get("plan_class") or "unknown"] += 1
                 tick = data.get("tick")
                 if type(tick) is int:
                     if previous_step_tick is not None and type(previous_step_tick) is int:
