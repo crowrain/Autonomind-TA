@@ -37,7 +37,7 @@ from typing import Any, Callable
 from .llm import LLMError, request as llm_request, validate_profile
 from .policy import BuildTask
 from .v2context import AVAILABLE_ZONES, build_context, serialize_context
-from .v2managers import ArmyManager, ProductionManager, merge_orders
+from .v2managers import ArmyManager, CommanderManager, ProductionManager, merge_orders
 from .v2plan import (COMMANDER_CRITICAL_HEALTH, Arbiter, ConstructionCoverage,
                      PlanError, arbitrate_construction, construction_new_work,
                      fixed_plan, normalize_catalog, plan_to_v1_config,
@@ -73,6 +73,12 @@ V2_INSTRUCTION = (
     "construction_options.max_new_count, the capacity of the known builders -- exceeding it "
     "rejects the plan (insufficient_builders); a count above 32 rejects "
     "(construction_count_out_of_range) and a count of 0 rejects (construction_count_zero); "
+    "entries for the SAME type in different zones share ONE target total: their counts are "
+    "checked against the same covered count in plan order, so requesting 14 in one zone and "
+    "16 in another for a type with 10 covered charges 20 units of new work, not 4 and 6; "
+    "keep the summed new work for a type within max_new_count across all its entries; "
+    "when planner_feedback.last_rejection is present, fix exactly that mistake (usually "
+    "lower the summed new work or merge same-type entries) instead of repeating it; "
     "when situation.economy_saturated is true the reserves are full: extra extractors/solar "
     "add almost nothing, prefer defense and military within the budget), "
     "construction_options.zone_facts shows where the executor can actually place (metal deposits, "
@@ -98,6 +104,12 @@ V2_INSTRUCTION = (
     "the base after a threat passes — a threat to the commander or base recalls available "
     "groups home regardless of these fields; the commander fields are recorded for planning "
     "continuity. Calibrate the levers that change execution. "
+    "commander.mode protected means the local CommanderManager escorts the commander, "
+    "keeps him in the safe base zone and limits remote construction while threatened; "
+    "commander.mode mobile with allow_expansion true lets the manager treat him as "
+    "expansion/combat and leave him to the executor's build work when no threat is "
+    "visible; a damaged or threatened commander is retreated/recovered locally "
+    "regardless of this preference (immediate defense never waits for the LLM). "
     "A plan that is impossible or contradictory is rejected whole. /no_think"
 )
 
@@ -127,6 +139,31 @@ FAILURE_MEMORY_CAP = 8
 #: pending tasks that starved into ``no_available_site``; the backlog is
 #: bounded here so a plan's deficit is worked through, not queued forever.
 INJECTED_TASKS_PER_BUILDER = 2
+
+#: D.1 predictive replanning.  The fix5 control series lost 11 of 38
+#: rejections to ``expired_on_arrival`` because a ~6 s wall-clock answer
+#: advanced 5-7.4k game ticks while ``valid_ticks`` was 3600, and requests
+#: were only started when no plan was valid, so a valid fixed plan suppressed
+#: the LLM for its whole validity.  The engine now (a) starts a request when
+#: the remaining validity falls to the predicted tick latency, (b) adapts the
+#: arrival window to the measured tick latency, and (c) retries rejections on
+#: a bounded backoff while keeping the still-valid plan.  All measurements are
+#: in game ticks, never wall time, so they replay from the journal.
+LATENCY_HISTORY_CAP = 8
+LATENCY_SAFETY_FACTOR = 1.25
+LEAD_MIN_TICKS = 240
+LEAD_MAX_FACTOR = 3.0          # lead never exceeds 3 x valid_ticks
+ARRIVAL_WINDOW_MAX_FACTOR = 3.0
+REJECTION_BACKOFF_BASE_TICKS = 240
+REJECTION_BACKOFF_MAX_TICKS = 1440
+MIN_REQUEST_GAP_TICKS = 240
+#: Construction-only rejection reasons for which the other, independent
+#: sections of a plan may be salvaged (D.1 sectional check).  The merged plan
+#: is always re-validated whole against the current world; a schema,
+#: consistency or feasibility failure of any other section still rejects.
+SALVAGEABLE_CONSTRUCTION_REASONS = frozenset({
+    "insufficient_builders", "construction_count_zero",
+    "construction_count_out_of_range", "too_many_construction_entries"})
 #: Radius (squared) inside which an enemy hold or a hazard makes a metal
 #: site contested -- the v1 executor's own contested radius.
 _CONTESTED_RADIUS_SQ = 192 ** 2
@@ -240,6 +277,15 @@ class V2Engine:
         # runner merges them with the v1 executor's actions (one owner/unit).
         self.production_manager = ProductionManager()
         self.army_manager = ArmyManager()
+        self.commander_manager = CommanderManager()
+        # D.1 latency/rejection state (game ticks only).
+        self._latency_ticks_history: list[int] = []
+        self._rejection_streak = 0
+        self._last_rejection: dict[str, Any] | None = None
+        self._active_plan_applied_tick: int | None = None
+        self._last_llm_construction: list[dict[str, Any]] | None = None
+        self._retry_pending = False
+        self._commander_restrict_remote = False
 
     # ------------------------------------------------------------------ public
     def close(self) -> None:
@@ -418,8 +464,9 @@ class V2Engine:
         # them with the v1 executor's actions (one owner per unit).
         manager_orders: list = []
         prod_active = False
+        self._commander_restrict_remote = False
         if plan is not None and not self._game_over:
-            manager_orders, manager_records, prod_active = self._plan_manager_orders(
+            manager_orders, manager_records, prod_active, self._commander_restrict_remote = self._plan_manager_orders(
                 plan, plan_id, snapshot, emergency, critical, queues or {}, arbitration)
             records.extend(manager_records)
 
@@ -427,16 +474,27 @@ class V2Engine:
                                         "tasks_cancelled": [], "production_targets": []}
         if plan is not None and not self._game_over:
             apply_result = self._apply(plan, plan_id, snapshot, arbitration, emergency,
-                                       prod_active=prod_active)
+                                       prod_active=prod_active,
+                                       restrict_remote=self._commander_restrict_remote)
             records.extend(apply_result.pop("records", []))
 
         self._last_snapshot = snapshot
+        applied_tick = self._active_plan_applied_tick
+        age = snapshot["tick"] - applied_tick if type(applied_tick) is int else None
+        if source == "llm":
+            plan_class = "fresh_llm" if age == 0 else "llm_extension"
+        elif source == "fallback_fixed":
+            plan_class = "fallback"
+        else:
+            plan_class = "fixed"
         step_record = {
             "tick": snapshot["tick"], "seq": snapshot["seq"],
             "plan_id": plan_id, "plan_source": source,
+            "plan_class": plan_class, "plan_age_ticks": age,
             "phase": (plan or {}).get("phase"), "objective": (plan or {}).get("objective"),
             "stance": ((plan or {}).get("army") or {}).get("stance"),
             "emergency": emergency is not None,
+            "commander_mode": self.commander_manager.mode,
             "config": apply_result.get("config"), "risk": apply_result.get("risk"),
             "tasks_created": apply_result.get("tasks_created"),
             "tasks_cancelled": apply_result.get("tasks_cancelled"),
@@ -459,8 +517,12 @@ class V2Engine:
     def _plan_manager_orders(self, plan: dict[str, Any], plan_id: str | None,
                              snapshot: dict[str, Any], emergency: dict[str, Any] | None,
                              critical: list[str], queues: dict[int, Any],
-                             arbitration: dict[str, Any]) -> tuple[list, list[dict[str, Any]], bool]:
-        """Run the production and army managers; return (orders, records, prod_active).
+                             arbitration: dict[str, Any]) -> tuple[list, list[dict[str, Any]], bool, bool]:
+        """Run the production, army and commander managers.
+
+        Returns ``(orders, records, prod_active, restrict_remote)``.
+        ``restrict_remote`` limits plan-injected construction outside the base
+        zone (retreat/recovery/emergency or a threat near the commander).
 
         ``prod_active`` is True when the production manager took the factory
         queues: the engine then zeroes the ``factory_queue`` knob so the v1
@@ -469,7 +531,7 @@ class V2Engine:
         records: list[dict[str, Any]] = []
         orders: list = []
         if plan is None or plan_id is None:
-            return orders, records, False
+            return orders, records, False, False
         config = plan_to_v1_config(plan)
         prod_orders, prod_journal, prod_active = self.production_manager.plan_orders(
             snapshot=snapshot, plan=plan, catalog=self.catalog, executor=self.executor,
@@ -493,7 +555,19 @@ class V2Engine:
                                                            "plan_source": self._plan_source,
                                                            **entry}})
         orders.extend(army_orders)
-        return orders, records, prod_active
+        claimed_units = {unit for order in orders for unit in order.units}
+        commander_orders, commander_journal, restrict_remote = self.commander_manager.plan_orders(
+            snapshot=snapshot, plan=plan, executor=self.executor, queues=queues,
+            arbiter=self.arbiter, plan_id=plan_id, tick=snapshot["tick"],
+            catalog=self.catalog, base_zone=base_zone, emergency=emergency,
+            critical=critical, already_claimed=claimed_units)
+        for entry in commander_journal:
+            records.append({"kind": "v2_manager", "data": {"tick": snapshot["tick"],
+                                                            "plan_id": plan_id,
+                                                            "plan_source": self._plan_source,
+                                                            **entry}})
+        orders.extend(commander_orders)
+        return orders, records, prod_active, restrict_remote
 
     def merge_manager_orders(self, v1_actions: list, manager_orders: list,
                              tick: int | None = None) -> tuple[list, list[dict[str, Any]]]:
@@ -546,6 +620,68 @@ class V2Engine:
         return None
 
     # ------------------------------------------------------------------ planning
+    def _predicted_latency_ticks(self) -> int:
+        """Expected request-to-arrival latency in game ticks (D.1).
+
+        Mean of observed arrival latencies with a safety margin; before any
+        observation the plan validity is the only scale, so the first lead
+        is the whole validity (request as early as possible).  Tick-based,
+        never wall time, so the same journal replays to the same prediction.
+        """
+        valid_ticks = (self.profile or {}).get("valid_ticks", 3600) if self.profile else 3600
+        if not self._latency_ticks_history:
+            return valid_ticks
+        mean = sum(self._latency_ticks_history) / len(self._latency_ticks_history)
+        return max(LEAD_MIN_TICKS, int(mean * LATENCY_SAFETY_FACTOR) + LEAD_MIN_TICKS)
+
+    def _arrival_window_ticks(self) -> int:
+        """Longest arrival latency (ticks) still accepted as applicable.
+
+        At least ``valid_ticks`` (the historical strict rule, preserved
+        before any latency history); afterwards the measured latency band,
+        capped at ARRIVAL_WINDOW_MAX_FACTOR x validity.  Pace correction,
+        not a plan extension: an accepted plan still expires ``valid_ticks``
+        after arrival, and critical-change / re-validation checks still
+        reject a response whose world has moved on.
+        """
+        valid_ticks = (self.profile or {}).get("valid_ticks", 3600) if self.profile else 3600
+        if not self._latency_ticks_history:
+            return valid_ticks
+        predicted = int(sum(self._latency_ticks_history) / len(self._latency_ticks_history)
+                        * LATENCY_SAFETY_FACTOR) + LEAD_MIN_TICKS
+        return max(valid_ticks, min(int(valid_ticks * ARRIVAL_WINDOW_MAX_FACTOR), predicted))
+
+    def _rejection_backoff_ticks(self) -> int:
+        """Bounded retry delay after a rejection: the still-valid plan keeps
+        executing; only the next request is delayed by this backoff."""
+        return min(REJECTION_BACKOFF_MAX_TICKS,
+                   REJECTION_BACKOFF_BASE_TICKS * (2 ** max(0, self._rejection_streak - 1)))
+
+    def _record_rejection(self, *, reason: str, tick: int, plan_id: str | None,
+                          details: dict[str, Any] | None = None) -> int:
+        """Remember a rejection for the next context; return the retry tick."""
+        self._rejection_streak += 1
+        feedback: dict[str, Any] = {"reason": reason, "tick": tick, "plan_id": plan_id}
+        if details:
+            feedback["new_work_total"] = details.get("new_work_total")
+            feedback["budget"] = details.get("budget")
+            feedback["builders"] = details.get("builders")
+            feedback["new_work"] = details.get("new_work")
+            feedback["target_total"] = details.get("target_total")
+            if isinstance(details.get("covered"), dict):
+                feedback["covered_by_type"] = details["covered"].get("by_type")
+        if reason == "insufficient_builders":
+            feedback["hint"] = ("Reduce the summed NEW work across ALL construction "
+                                "entries (same type in several zones shares one "
+                                "covered count) to at most budget, or drop entries.")
+        elif reason in SALVAGEABLE_CONSTRUCTION_REASONS:
+            feedback["hint"] = ("Fix the construction entries only; the other "
+                                "sections were kept. Re-check counts against "
+                                "construction_options.covered_by_type.")
+        self._last_rejection = feedback
+        self._retry_pending = True
+        return tick + self._rejection_backoff_ticks()
+
     def _plan_lifecycle(self, snapshot: dict[str, Any], critical: list[str],
                         records: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str, str | None]:
         tick = snapshot["tick"]
@@ -554,14 +690,24 @@ class V2Engine:
             self._collect_response(snapshot, records)
             self._in_flight = None
             self._in_flight_meta = None
-        # 2. Replan need: no valid plan, expiry, or an honoured trigger.
+        # 2. Replan need (D.1 predictive): no plan, expiry, an honoured
+        #    critical trigger, or remaining validity has fallen to the
+        #    predicted latency -- start early so a fresh plan arrives before
+        #    the current one expires instead of falling back first.  Critical
+        #    triggers bypass the request rate limit; predictive requests
+        #    respect it.
+        lead = min(self._predicted_latency_ticks(),
+                   int((self.profile or {}).get("valid_ticks", 3600) * LEAD_MAX_FACTOR))
+        critical_trigger = bool(set(critical) & (MANDATORY_TRIGGERS
+                                                 | set((self._active_plan or {}).get("replan_on") or [])))
         needs_replan = (self._active_plan is None
                         or self._valid_until_tick <= tick
-                        or bool(set(critical) & (MANDATORY_TRIGGERS
-                                                 | set((self._active_plan or {}).get("replan_on") or []))))
+                        or critical_trigger
+                        or self._retry_pending
+                        or self._valid_until_tick - tick <= lead)
         if (self.planner == "llm" and needs_replan and not self._game_over
                 and self._in_flight is None
-                and snapshot["tick"] >= self._next_request_tick):
+                and (critical_trigger or tick >= self._next_request_tick)):
             self._start_request(snapshot, records)
         # 3. Use the active plan while it is valid.
         if self._active_plan is not None and self._valid_until_tick > tick:
@@ -596,7 +742,11 @@ class V2Engine:
 
     def _start_request(self, snapshot: dict[str, Any], records: list[dict[str, Any]]) -> None:
         tick = snapshot["tick"]
-        self._next_request_tick = tick + (self.profile or {}).get("interval_ticks", 1800)
+        self._retry_pending = False
+        # D.1: the profile interval is an upper bound on calm spacing, not a
+        # gate -- the predictive lead in _plan_lifecycle decides when the
+        # next request is due; here only a minimum gap prevents a storm.
+        self._next_request_tick = tick + MIN_REQUEST_GAP_TICKS
         self._plan_counter += 1
         plan_id = f"v2p-{self._plan_counter:04d}"
         context = build_context(snapshot, style=self.style, plan_history=self._plan_history,
@@ -605,7 +755,8 @@ class V2Engine:
                                 build_targets=self._build_targets(),
                                 coverage=self._coverage(snapshot),
                                 site_facts=self._site_facts_by_zone(snapshot),
-                                build_failures=self._recent_build_failures(snapshot["tick"]))
+                                build_failures=self._recent_build_failures(snapshot["tick"]),
+                                planner_feedback=self._last_rejection)
         serialized = serialize_context(context)
         self.context_chars_last = len(serialized)
         context_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
@@ -627,7 +778,9 @@ class V2Engine:
         self._in_flight_meta = {"plan_id": plan_id, "requested_at_tick": tick,
                                 "profile_version": profile.get("version"),
                                 "profile_model": profile.get("model"),
-                                "builders_at_request": self.world.builders_available()}
+                                "builders_at_request": self.world.builders_available(),
+                                "arrival_window_ticks": self._arrival_window_ticks(),
+                                "predicted_latency_ticks": self._predicted_latency_ticks()}
         self._in_flight = self._pool.submit(self.request_fn, profile, context)
         self.logger(f"v2: plan request {plan_id} @ tick {tick}")
 
@@ -636,45 +789,58 @@ class V2Engine:
         tick = snapshot["tick"]
         meta = self._in_flight_meta or {}
         plan_id = meta.get("plan_id")
+        requested_at = meta.get("requested_at_tick")
+        arrival_latency = (tick - requested_at) if type(requested_at) is int else None
+
+        def reject(reason: str, **extra: Any) -> None:
+            """Record a rejection, keep any still-valid plan, schedule retry."""
+            retry_at = self._record_rejection(reason=reason, tick=tick,
+                                              plan_id=plan_id,
+                                              details=extra.pop("deficit", None))
+            data: dict[str, Any] = {"tick": tick, "plan_id": plan_id,
+                                    "status": "rejected", "reason": reason,
+                                    "arrival_latency_ticks": arrival_latency,
+                                    "retry_at_tick": retry_at,
+                                    "kept_plan_id": self._active_plan_id,
+                                    "kept_valid_until": self._valid_until_tick
+                                    if self._active_plan is not None else None,
+                                    **extra}
+            # A rejection never evicts a still-valid plan: it keeps
+            # executing (kept_plan_id/kept_valid_until) until its own expiry.
+            self._next_request_tick = retry_at
+            records.append({"kind": "v2_plan_decision", "data": data})
+            self.logger(f"v2: plan {plan_id} rejected ({reason})")
+
         try:
             raw, metrics = self._in_flight.result()
         except Exception as error:  # LLMError and transport failures: keep the match alive
-            records.append({"kind": "v2_plan_decision",
-                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": "llm_error", "error": f"{type(error).__name__}: {error}"[:300],
-                                     "metrics": None}})
-            self.logger(f"v2: plan {plan_id} rejected (llm_error): {error}")
+            reject("llm_error", error=f"{type(error).__name__}: {error}"[:300], metrics=None)
             return
+        if arrival_latency is not None:
+            self._latency_ticks_history.append(arrival_latency)
+            del self._latency_ticks_history[:-LATENCY_HISTORY_CAP]
         # Profile change: the response no longer belongs to this match's profile.
         current_version = (self.profile or {}).get("version")
         if (meta.get("profile_version") != current_version
                 or meta.get("profile_model") != (self.profile or {}).get("model")):
-            records.append({"kind": "v2_plan_decision",
-                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": "profile_changed",
-                                     "expected": meta.get("profile_version"),
-                                     "actual": current_version, "metrics": metrics}})
-            self.logger(f"v2: plan {plan_id} rejected (profile_changed)")
+            reject("profile_changed", expected=meta.get("profile_version"),
+                   actual=current_version, metrics=metrics)
             return
         # A critical change after the request invalidates the stale answer.
-        if meta.get("requested_at_tick", -1) < self._critical_tick:
-            records.append({"kind": "v2_plan_decision",
-                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": "stale_critical_change", "metrics": metrics}})
-            self.logger(f"v2: plan {plan_id} rejected (stale_critical_change)")
+        if type(requested_at) is int and requested_at < self._critical_tick:
+            reject("stale_critical_change", metrics=metrics)
             return
-        # Expired on arrival.
+        # Expired on arrival -- against the pace-adaptive arrival window
+        # recorded at request time, not a fixed valid_ticks when the game
+        # tick pace has been measured (see _arrival_window_ticks).  Without
+        # latency history the window is exactly valid_ticks (strict).
         valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
-        if tick > meta.get("requested_at_tick", tick) + valid_ticks:
-            requested_at = meta.get("requested_at_tick")
-            records.append({"kind": "v2_plan_decision",
-                            "data": {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                     "reason": "expired_on_arrival",
-                                     "arrival_latency_ticks": (tick - requested_at
-                                                               if type(requested_at) is int else None),
-                                     "valid_ticks": valid_ticks,
-                                     "metrics": metrics}})
-            self.logger(f"v2: plan {plan_id} rejected (expired_on_arrival)")
+        arrival_window = meta.get("arrival_window_ticks") or valid_ticks
+        if type(requested_at) is int and tick > requested_at + arrival_window:
+            reject("expired_on_arrival", valid_ticks=valid_ticks,
+                   arrival_window_ticks=arrival_window,
+                   predicted_latency_ticks=meta.get("predicted_latency_ticks"),
+                   metrics=metrics)
             return
         try:
             coverage = self._coverage(snapshot)
@@ -684,30 +850,114 @@ class V2Engine:
                                  ready_combat=self.world.ready_combat_units(),
                                  coverage=coverage)
         except PlanError as error:
-            data: dict[str, Any] = {"tick": tick, "plan_id": plan_id, "status": "rejected",
-                                    "reason": error.reason, "error": str(error)[:300],
+            # D.1 sectional salvage: a construction-only failure may keep
+            # the plan's independent sections (priorities/production/army/
+            # commander/phase) if -- and only if -- swapping in the
+            # currently executing plan's construction re-validates whole
+            # against the current world.  Any other failure rejects whole.
+            if error.reason in SALVAGEABLE_CONSTRUCTION_REASONS and isinstance(raw, dict):
+                salvaged = self._try_construction_salvage(
+                    raw, coverage, tick, plan_id, records, error, metrics, meta)
+                if salvaged:
+                    return
+            data: dict[str, Any] = {"tick": tick, "plan_id": plan_id,
+                                    "status": "rejected", "reason": error.reason,
+                                    "error": str(error)[:300],
                                     "proposal": _proposal_excerpt(raw),
-                                    "metrics": metrics}
+                                    "metrics": metrics,
+                                    "arrival_latency_ticks": arrival_latency}
             if error.details:
-                # The deficit detail (what was asked, what the world already
-                # covered, what was charged) so the journal alone tells model
-                # over-budgeting apart from the world changing in between.
                 data["deficit"] = error.details
             if error.reason == "insufficient_builders":
-                # Distinguish "the model over-budgeted" from "the world changed
-                # after the request": the two need different follow-up.
                 data["builders_at_request"] = meta.get("builders_at_request")
                 data["builders_now"] = self.world.builders_available()
+            # _record_rejection via reject() would lose proposal/deficit
+            # ordering; record here then journal the enriched data.
+            retry_at = self._record_rejection(reason=error.reason, tick=tick,
+                                              plan_id=plan_id,
+                                              details=error.details)
+            self._next_request_tick = retry_at
+            data["retry_at_tick"] = retry_at
+            data["kept_plan_id"] = self._active_plan_id
+            data["kept_valid_until"] = (self._valid_until_tick
+                                        if self._active_plan is not None else None)
             records.append({"kind": "v2_plan_decision", "data": data})
             self.logger(f"v2: plan {plan_id} rejected ({error.reason})")
             return
+        self._rejection_streak = 0
+        self._last_rejection = None
+        self._retry_pending = False
+        self._last_llm_construction = plan.get("construction")
         self._register_plan(plan, "llm", plan_id=plan_id, tick=tick,
                             valid_until=tick + valid_ticks, records=records)
         records.append({"kind": "v2_plan_decision",
                         "data": {"tick": tick, "plan_id": plan_id, "status": "accepted",
                                  "plan": plan, "valid_until": self._valid_until_tick,
+                                 "arrival_latency_ticks": arrival_latency,
                                  "metrics": metrics}})
         self.logger(f"v2: plan {plan_id} accepted @ tick {tick}")
+
+    def _try_construction_salvage(self, raw: dict[str, Any],
+                                  coverage: Any, tick: int, plan_id: str | None,
+                                  records: list[dict[str, Any]], original: PlanError,
+                                  metrics: dict[str, Any] | None,
+                                  meta: dict[str, Any]) -> bool:
+        """Accept a plan whose only fault is its construction section.
+
+        Donor construction, in order: the currently executing plan's
+        construction (by definition applicable a moment ago), then a fresh
+        fixed plan for this snapshot.  The merged plan must pass the full
+        validator against the current world -- sections are independent
+        levers, but compatibility (phase/commander/army consistency, builder
+        budget) is re-proven, never assumed.  Returns True when accepted.
+        """
+        # Only a previously ACCEPTED LLM plan is a donor: salvaging from
+        # the initial/fixed plan would silently turn the first LLM answer
+        # into fixed construction and mask the model's budget mistake.
+        donors: list[tuple[str, Any]] = []
+        if self._last_llm_construction is not None:
+            donors.append(("previous_llm_plan", self._last_llm_construction))
+        seen: set[str] = set()
+        for source, construction in donors:
+            key = json.dumps(construction, sort_keys=True, default=str)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged = dict(raw)
+            merged["construction"] = construction
+            try:
+                plan = validate_plan(merged, catalog=self.catalog, zones=self.zones,
+                                     builders_available=self.world.builders_available(),
+                                     side=self.side,
+                                     ready_combat=self.world.ready_combat_units(),
+                                     coverage=coverage)
+            except PlanError:
+                continue
+            self._rejection_streak = 0
+            self._last_rejection = None
+            self._retry_pending = False
+            self._last_llm_construction = plan.get("construction")
+            valid_ticks = (self.profile or {}).get("valid_ticks", 3600)
+            self._register_plan(plan, "llm", plan_id=plan_id, tick=tick,
+                                valid_until=tick + valid_ticks, records=records)
+            salvage_data: dict[str, Any] = {"tick": tick, "plan_id": plan_id,
+                                     "status": "accepted", "plan": plan,
+                                     "valid_until": self._valid_until_tick,
+                                     "metrics": metrics,
+                                     "salvaged_construction": True,
+                                     "salvage_reason": original.reason,
+                                     "salvage_error": str(original)[:300],
+                                     "construction_source": source,
+                                     "rejected_proposal": _proposal_excerpt(raw)}
+            if original.details:
+                salvage_data["deficit"] = original.details
+            if original.reason == "insufficient_builders":
+                salvage_data["builders_at_request"] = meta.get("builders_at_request")
+                salvage_data["builders_now"] = self.world.builders_available()
+            records.append({"kind": "v2_plan_decision", "data": salvage_data})
+            self.logger(f"v2: plan {plan_id} accepted with salvaged construction ({source})")
+            return True
+        return False
 
     def _register_plan(self, plan: dict[str, Any], source: str, *, tick: int,
                        valid_until: int, plan_id: str | None = None,
@@ -742,6 +992,7 @@ class V2Engine:
         self._active_plan_id = plan_id
         self._plan_source = source
         self._valid_until_tick = valid_until
+        self._active_plan_applied_tick = tick
         self._plan_history.insert(0, {"plan_id": plan_id, "tick": tick,
                                       "phase": plan["phase"], "objective": plan["objective"],
                                       "priorities": plan["priorities"], "source": source,
@@ -897,7 +1148,7 @@ class V2Engine:
     # ------------------------------------------------------------------ execution
     def _apply(self, plan: dict[str, Any], plan_id: str, snapshot: dict[str, Any],
                arbitration: dict[str, Any], emergency: dict[str, Any] | None,
-               prod_active: bool = False) -> dict[str, Any]:
+               prod_active: bool = False, restrict_remote: bool = False) -> dict[str, Any]:
         records: list[dict[str, Any]] = []
         # The coverage and the new-work total are computed once and shared:
         # the validator charged them, the arbiter reserved them, the executor
@@ -938,7 +1189,10 @@ class V2Engine:
             self.executor.allow_risky_actions = risk
             (tasks_created, production_targets, deduped_existing,
              zone_outcomes, suppressed_types) = self._apply_construction(
-                plan, snapshot, accepted_keys, plan_id, coverage=coverage)
+                plan, snapshot, accepted_keys, plan_id, coverage=coverage,
+                restrict_remote=restrict_remote,
+                base_zone=(self.world.zone_of(self.executor.base)
+                           if getattr(self.executor, "base", None) else None))
         apply_result = {"config": config, "risk": risk, "tasks_created": tasks_created,
                         "tasks_cancelled": tasks_cancelled,
                         "production_targets": production_targets,
@@ -971,7 +1225,9 @@ class V2Engine:
 
     def _apply_construction(self, plan: dict[str, Any], snapshot: dict[str, Any],
                             accepted_keys: set[str], plan_id: str,
-                            coverage: ConstructionCoverage | None = None) -> tuple[list[str], list[str], dict[str, int], list[dict[str, Any]], dict[str, Any]]:
+                            coverage: ConstructionCoverage | None = None,
+                            restrict_remote: bool = False,
+                            base_zone: str | None = None) -> tuple[list[str], list[str], dict[str, int], list[dict[str, Any]], dict[str, Any]]:
         """Inject plan-directed construction tasks into the v1 task system.
 
         Only entries the arbiter accepted are injected.  The plan's ``count``
@@ -1095,6 +1351,13 @@ class V2Engine:
                                        "new_work": entry_new_work, "injected": 0,
                                        "suppressed": None}
             zone_outcomes.append(outcome)
+            if restrict_remote and base_zone is not None and entry["zone"] != base_zone:
+                # C.3: while the commander is retreating/recovering or a
+                # threat is near him, plan-injected work outside the base
+                # zone is not started -- reported, never silently moved.
+                outcome["blocked_reason"] = "remote_build_limited_by_commander"
+                outcome["commander_mode"] = self.commander_manager.mode
+                continue
             role = role_by_type.get(typ)
             if role is None:
                 if not roles_known:
@@ -1193,6 +1456,7 @@ class V2Engine:
                 "plan_id": self._active_plan_id, "plan_source": self._plan_source,
                 "valid_until": self._valid_until_tick,
                 "in_flight": self._in_flight is not None,
+                "commander_mode": self.commander_manager.mode,
                 "arbitration": self.arbiter.summary()}
 
 

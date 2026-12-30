@@ -9,7 +9,7 @@ separate.
 import json
 import unittest
 
-from autonomind.v2context import (AVAILABLE_ZONES, ContextError, build_context,
+from autonomind.v2context import (AVAILABLE_ZONES, DEFAULT_MAX_CHARS, ContextError, build_context,
                                   serialize_context, situation)
 from autonomind.worldmodel import WorldModel
 
@@ -381,3 +381,57 @@ class BuildableTypesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContextBudgetLongMatchTests(unittest.TestCase):
+    """Regression: d1c3fix Barrier Reef 4242 died at tick 285120 with
+    'Context exceeds its budget even after trimming' once many factories
+    made production_queues huge.  The last-resort shrink steps must fit
+    even a bloated snapshot instead of raising."""
+
+    def test_bloated_long_match_snapshot_still_fits(self):
+        from tests.test_v2engine import CATALOG
+        own = {1: {"id": 1, "type": "ARMCOM", "status": "active", "build": 100,
+                   "health": 3000, "position": [500, 500]}}
+        queues = {}
+        for factory in range(60):
+            queues[str(100 + factory)] = [{"build": "ARMPW", "count": 2}] * 8
+        snapshot = {
+            "tick": 285120, "run_id": "long-match", "model_version": 2,
+            "player": 0,
+            "commander": {"id": 1, "type": "ARMCOM", "health": 3000,
+                          "position": [500, 500], "status": "active",
+                          "damage_window": []},
+            "own": own,
+            "enemies": {str(200 + i): {"id": 200 + i, "type": "CORRAID",
+                                       "status": "visible", "health": 200,
+                                       "position": [900 + i * 10, 500],
+                                       "last_seen_tick": 285000}
+                        for i in range(40)},
+            "radar": [{"x": 1000, "z": 1000}] * 64,
+            "economy": {"metal": {"amount": 100.0, "storage": 3000.0,
+                                  "income": 10.0, "expense": 12.0},
+                        "energy": {"amount": 100.0, "storage": 3000.0,
+                                   "income": 40.0, "expense": 20.0}},
+            "threats": [{"sector": "11", "zone": "center", "direction": "here",
+                         "threat": 90.0, "confidence": 1.0,
+                         "last_contact_tick": 285000,
+                         "active_ticks_since_contact": 120, "sources": {"sight": 5},
+                         "distance_cells": 3.0} for _ in range(5)],
+            "sectors": {}, "losses": {"ARMPW": 30}, "damage_without_visible_source": 3,
+            "construction": {"complete": {"ARMLAB": 12, "ARMLLT": 8},
+                             "in_progress": []},
+            "production_queues": queues,
+            "events_recent": [],
+        }
+        context = build_context(snapshot, style="offense", catalog=CATALOG,
+                                side="ARM",
+                                build_targets={"metal": "ARMEX", "energy": "ARMSOLAR",
+                                               "factory": "ARMLAB", "defense": "ARMLLT"},
+                                site_facts={zone: {"metal_sites": 3, "blocked_sites": 1,
+                                                   "hazard_sites": 0, "contested_sites": 1,
+                                                   "realized": 2, "available": True,
+                                                   "note": None}
+                                            for zone in AVAILABLE_ZONES})
+        self.assertLessEqual(len(serialize_context(context)), DEFAULT_MAX_CHARS)
+        self.assertTrue(context["limits"]["truncated"])

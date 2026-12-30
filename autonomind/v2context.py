@@ -46,7 +46,12 @@ from .worldmodel import (ZONE_NAMES, is_constructor_type, is_structure_type,
 #: plans rejected whole because the schema still read ``count`` as a per-entry
 #: new-work limit.  Additive and backwards compatible: readers of older
 #: contexts keep working (the fields simply are not there).
-CONTEXT_SCHEMA_VERSION = 4
+#: 5 adds ``planner_feedback`` (D.1): the engine's last rejection (reason,
+#: new-work vs budget, builders) so the next request can fix the specific
+#: mistake instead of repeating it -- the fix5 series re-rejected the same
+#: ``insufficient_builders`` mistake 21 times across three battles.  Additive:
+#: absent when no rejection has happened yet.
+CONTEXT_SCHEMA_VERSION = 5
 
 #: Hard serialization budget for the context (characters). The v1 LLM plan
 #: request serialises its state compactly; 12k chars is a comparable bound
@@ -60,7 +65,14 @@ _V1_FIELDS = ("attack_group", "factory_queue", "max_builders", "risk")
 
 # Deterministic shrink ladder: each step drops detail until the context fits.
 _SHRINK_STEPS = ("trim_history_and_threats", "knowledge_ids_only", "drop_knowledge",
-                 "drop_enemies_stale", "drop_zones", "drop_history", "drop_v1_projection")
+                 "drop_enemies_stale", "drop_zones", "drop_history", "drop_v1_projection",
+                 # Last-resort steps for long matches (d1c3fix Barrier Reef
+                 # 4242 died at tick 285120: production_queues grows with
+                 # every factory and the full catalogue list never shrinks).
+                 # Detail is dropped only; the planner keeps the decision
+                 # anchors, coverage and budget facts.
+                 "drop_production_queues", "trim_construction_types",
+                 "drop_zone_facts_and_failures")
 
 
 class ContextError(ValueError):
@@ -194,7 +206,8 @@ def build_context(snapshot: dict[str, Any], *, style: str,
                    build_targets: dict[str, str] | None = None,
                    coverage: Any = None,
                    site_facts: dict[str, Any] | None = None,
-                   build_failures: dict[str, Any] | None = None) -> dict[str, Any]:
+                   build_failures: dict[str, Any] | None = None,
+                   planner_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
     """Assemble the bounded strategic context for one snapshot.
 
     ``plan_history`` carries previously applied plans (newest first):
@@ -345,6 +358,9 @@ def build_context(snapshot: dict[str, Any], *, style: str,
         "v1_projection": ({key: current_v1.get(key) for key in _V1_FIELDS}
                           if isinstance(current_v1, dict) else None),
         "plan_history": plan_history[:3],
+        # D.1 rejection feedback: only when the engine has a rejection to
+        # report; absent (not null) keeps older readers and budgets intact.
+        **({"planner_feedback": planner_feedback} if isinstance(planner_feedback, dict) and planner_feedback else {}),
         "knowledge": _knowledge_section(snapshot, style, phase, catalog, knowledge_enabled),
         "limits": {"max_chars": max_chars, "truncated": False},
     }
@@ -377,6 +393,21 @@ def build_context(snapshot: dict[str, Any], *, style: str,
             context.pop("plan_history", None)
         elif step == "drop_v1_projection":
             context.pop("v1_projection", None)
+        elif step == "drop_production_queues":
+            base = context.get("base")
+            if isinstance(base, dict):
+                base["production_queues"] = {}
+        elif step == "trim_construction_types":
+            options = context.get("construction_options")
+            if isinstance(options, dict) and isinstance(options.get("buildable_types"), list) \
+                    and options.get("buildable_types"):
+                options["types"] = sorted(options["buildable_types"])
+                options["types_note"] = "trimmed to buildable_types for context budget"
+        elif step == "drop_zone_facts_and_failures":
+            options = context.get("construction_options")
+            if isinstance(options, dict):
+                for key in ("zone_facts", "unavailable_zones", "recent_build_failures"):
+                    options.pop(key, None)
     if len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))) > max_chars:
         raise ContextError("Context exceeds its budget even after trimming")
     del trimmed_history, trimmed_threats
