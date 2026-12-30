@@ -30,6 +30,8 @@ reason (architecture: «У каждого юнита один владелец �
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -400,10 +402,14 @@ class ArmyManager:
                 recall_reason = None
         if recall_ids:
             target = _guard_target(snapshot, executor, base, commander_pos)
+            # The move target is the integer wire point actually sent:
+            # a float base (e.g. 2352.0) is refused by OA, and the
+            # de-duplication state must key on the sent point.
+            wire_base = _oa_point(base, extent=_map_extent(executor))
             target_key: Any = (("guard", target["id"])
                                if target is not None and target.get("kind") == "guard"
                                and commander_id is not None
-                               else ("move", base))
+                               else ("move", wire_base))
             by_id = {unit["id"]: unit for unit in far}
             issue: list[tuple[int, str]] = []       # (unit_id, issue_reason)
             skipped_duplicate: list[int] = []
@@ -443,9 +449,11 @@ class ArmyManager:
                     if target is not None and target.get("kind") == "guard":
                         arguments = {"units": list(batch), "kind": "guard", "target": target["id"],
                                      "append": False}
+                    elif wire_base is not None:
+                        arguments = {"units": list(batch), "kind": "move",
+                                     "point": list(wire_base), "append": False}
                     else:
-                        arguments = {"units": list(batch), "kind": "move", "point": list(base),
-                                     "append": False}
+                        continue  # no usable integer point: send nothing
                     for unit_id, issue_reason in chunk:
                         self._recalled[unit_id] = tick
                         arbiter.claim("unit", str(unit_id), f"plan:{plan_id}:recall")
@@ -607,28 +615,51 @@ class CommanderManager:
             return "protected", "plan_commander_protected"
         return "protected", "default_protected"
 
-    def _safe_point(self, *, commander_pos, base, visible_enemies) -> tuple[float, float]:
-        """Base zone, shifted away from visible enemies when threatened.
+    def _safe_point(self, *, commander_pos, base, visible_enemies,
+                    executor: Any = None) -> tuple[int, int]:
+        """Safe-zone point in OA wire format: two whole numbers.
 
         Candidates stay within the commander build range of the base (the
-        v1 home radius) and use only visible enemy positions; the winner
+        v1 home radius) and use only visible enemy positions.  Every
+        candidate is normalised with :func:`_oa_point` (integer, clamped to
+        the map) and checked for reachability *after* rounding; the winner
         maximises the distance to the nearest visible enemy, tie-broken by
-        closeness to the base.
+        closeness to the base.  The returned tuple is exactly what the
+        order carries, so de-duplication and queue checks compare against
+        the point actually sent -- never against a float original.
         """
+        extent = _map_extent(executor)
         if base is None:
-            return commander_pos
+            point = _oa_point(commander_pos, extent=extent)
+            return point if point is not None else (0, 0)
         if not visible_enemies:
-            return base
+            point = _oa_point(base, extent=extent)
+            if point is not None and _reachable_point(executor, point, extent):
+                return point
+            fallback = _oa_point(commander_pos, extent=extent)
+            return point if point is not None else (fallback if fallback is not None else (0, 0))
         centroid = (sum(pos[0] for pos in visible_enemies) / len(visible_enemies),
                     sum(pos[1] for pos in visible_enemies) / len(visible_enemies))
         away = (base[0] - centroid[0], base[1] - centroid[1])
         norm = (away[0] ** 2 + away[1] ** 2) ** 0.5 or 1.0
-        candidates = [base]
+        raw_candidates = [base]
         for offset in (SAFE_ZONE_OFFSET, SAFE_ZONE_OFFSET // 2):
             point = (base[0] + away[0] / norm * offset,
                      base[1] + away[1] / norm * offset)
             if _dist_sq(point, base) <= COMMANDER_BUILD_RANGE_SQ:
+                raw_candidates.append(point)
+        candidates: list[tuple[int, int]] = []
+        for raw in raw_candidates:
+            point = _oa_point(raw, extent=extent)
+            if point is not None and _reachable_point(executor, point, extent) \
+                    and point not in candidates:
                 candidates.append(point)
+        if not candidates:
+            # No reachable candidate: fall back to the normalised base
+            # (bounds-checked) rather than sending a float or nothing.
+            point = _oa_point(base, extent=extent)
+            return point if point is not None else (0, 0)
+
         def score(point):
             nearest = min(_dist_sq(point, enemy) for enemy in visible_enemies)
             return (nearest, -_dist_sq(point, base))
@@ -687,7 +718,8 @@ class CommanderManager:
         restrict_remote = desired in ("retreat", "recovery", "emergency") or threat_near
         base = _point(getattr(executor, "base", None)) or commander_pos
         safe_point = self._safe_point(commander_pos=commander_pos, base=base,
-                                      visible_enemies=visible_enemies)
+                                      visible_enemies=visible_enemies,
+                                      executor=executor)
         if desired != self.mode:
             journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
                             "event": "mode_change", "from_mode": self.mode, "mode": desired,
@@ -810,11 +842,22 @@ class CommanderManager:
             if state["best_dist_sq"] > _dist_sq(commander_pos, safe_point) + RECALL_PROGRESS_SQ:
                 state["best_dist_sq"] = _dist_sq(commander_pos, safe_point)
                 state["progress_tick"] = tick
-            stuck = (tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
-                     and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS)
-            if not stuck:
+            # Refusal accounting: an order OA refused (or dropped) never
+            # enters the queue and the unit makes no progress.  That is
+            # distinguishable from an executing order (queue entry present
+            # or distance improving), so re-issue promptly -- once per
+            # 240-tick window -- instead of waiting for the stuck window.
+            # A genuinely stuck executing order still waits 1200 ticks.
+            in_queue = _recall_in_queue(queues, commander_id, ("move", safe_point))
+            no_progress = tick - state.get("progress_tick", tick) >= 240
+            if no_progress and not in_queue \
+                    and tick - state.get("reissue_tick", -10 ** 9) >= 240:
+                issue_reason = "commander_move_no_progress"
+            elif (tick - state.get("progress_tick", tick) >= RECALL_STUCK_TICKS
+                  and tick - state.get("reissue_tick", -10 ** 9) >= RECALL_STUCK_TICKS):
+                issue_reason = "commander_move_stuck"
+            else:
                 return None
-            issue_reason = "commander_move_stuck"
         elif _recall_in_queue(queues, commander_id, ("move", safe_point)):
             return None
         else:
@@ -826,7 +869,7 @@ class CommanderManager:
             "best_dist_sq": min(previous.get("best_dist_sq", _dist_sq(commander_pos, safe_point)),
                                 _dist_sq(commander_pos, safe_point)),
             "progress_tick": tick,
-            "reissue_tick": tick if issue_reason == "commander_move_stuck" else previous.get("reissue_tick", 0)}
+            "reissue_tick": tick if issue_reason in ("commander_move_stuck", "commander_move_no_progress") else previous.get("reissue_tick", 0)}
         journal.append({"tick": tick, "plan_id": plan_id, "direction": "commander",
                         "event": "move", "mode": mode, "units": [commander_id],
                         "safe_point": list(safe_point), "reason": reason,
@@ -899,9 +942,20 @@ def _recall_in_queue(queues: dict[int, Any], unit_id: int, target_key: Any) -> b
                 return True
         elif isinstance(target_key, tuple) and len(target_key) == 2:
             if "move" in kind or "patrol" in kind:
-                point = _point(order.get("point"))
-                if point is not None and _dist_sq(point, target_key[1]) <= _HOME_POINT_TOLERANCE_SQ:
-                    return True
+                # Compare against the point actually sent (integer wire
+                # format): an order OA accepted carries the rounded point,
+                # so exact equality after normalisation is the primary
+                # test; the old tolerance remains only for queue points
+                # that do not normalise (foreign orders).
+                sent = _oa_point(order.get("point"))
+                wanted = _oa_point(target_key[1])
+                if sent is not None and wanted is not None:
+                    if sent == wanted:
+                        return True
+                elif isinstance(target_key[1], (list, tuple)):
+                    point = _point(order.get("point"))
+                    if point is not None and _dist_sq(point, target_key[1]) <= _HOME_POINT_TOLERANCE_SQ:
+                        return True
     return False
 
 
@@ -919,6 +973,74 @@ def _point(pos: Any) -> tuple[float, float] | None:
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _map_extent(executor: Any) -> tuple[int, int] | None:
+    """Map extent (width, height) in world units from the executor terrain.
+
+    ``SurvivalPolicy.terrain_map`` carries ``cells_x`` / ``cells_z`` / ``cell``
+    from ``map.info``; absent or malformed data yields None (bounds unknown,
+    never guessed).
+    """
+    info = getattr(executor, "terrain_map", None)
+    if not isinstance(info, dict):
+        return None
+    nx, nz, cell = info.get("cells_x"), info.get("cells_z"), info.get("cell")
+    if type(nx) is int and type(nz) is int and type(cell) is int and nx > 0 and nz > 0 and cell > 0:
+        return nx * cell, nz * cell
+    return None
+
+
+def _oa_point(point: Any, *, extent: tuple[int, int] | None = None) -> tuple[int, int] | None:
+    """Normalise a world point to OA's wire format: two whole numbers.
+
+    ``orders.issue`` refuses any other shape -- ``"a point is two or three
+    whole numbers"`` -- and that includes whole-number *floats* such as
+    ``2352.0`` (the D.1/C.3 control series rejected 152/152 CommanderManager
+    safe-zone moves for exactly this).  Coordinates are rounded to the
+    nearest integer and clamped into the map bounds when the extent is
+    known.  Returns None for non-finite or unusable input; callers must
+    not send such a point.
+    """
+    if not isinstance(point, (list, tuple)) or len(point) < 2:
+        return None
+    try:
+        x_raw, z_raw = float(point[0]), float(point[-1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x_raw) and math.isfinite(z_raw)):
+        return None
+    x = int(math.floor(x_raw + 0.5))
+    z = int(math.floor(z_raw + 0.5))
+    if extent is not None:
+        x = min(max(x, 0), max(0, extent[0] - 1))
+        z = min(max(z, 0), max(0, extent[1] - 1))
+    return x, z
+
+
+def _reachable_point(executor: Any, point: tuple[int, int],
+                     extent: tuple[int, int] | None) -> bool:
+    """Whether a rounded point is on reachable ground, when knowable.
+
+    Uses the executor's own reachable-cell flood (``SurvivalPolicy``) when
+    available; with no terrain data the bounds check is the only evidence
+    and the point is accepted -- reachability is never guessed, and an
+    unknown terrain never blocks an order on its own.
+    """
+    if extent is not None and not (0 <= point[0] < extent[0] and 0 <= point[1] < extent[1]):
+        return False
+    info = getattr(executor, "terrain_map", None)
+    cell = info.get("cell") if isinstance(info, dict) else None
+    reachable = getattr(executor, "_reachable_cells", None)
+    if type(cell) is not int or cell <= 0 or not callable(reachable):
+        return True
+    try:
+        cells = reachable()
+    except Exception:
+        return True
+    if not cells:
+        return True
+    return (point[0] // cell, point[1] // cell) in cells
 
 
 def _dist_sq(a: tuple[float, float], b: tuple[float, float]) -> float:

@@ -268,3 +268,115 @@ class EngineIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PointNormalizationTests(unittest.TestCase):
+    """Regression for the 152/152 rejected safe-zone moves: OA requires
+    'a point is two or three whole numbers' and refuses floats, including
+    whole-number floats such as [2352.0, 8256.0]."""
+
+    def test_oa_point_whole_floats_become_ints(self):
+        from autonomind.v2managers import _oa_point
+        point = _oa_point([2352.0, 8256.0])
+        self.assertEqual(point, (2352, 8256))
+        self.assertTrue(all(type(v) is int for v in point))
+
+    def test_oa_point_fractional_rounds_to_nearest(self):
+        from autonomind.v2managers import _oa_point
+        # The exact fractional point rejected in the d1c3 series.
+        self.assertEqual(_oa_point([2514.3769359276644, 7770.430508908618]),
+                         (2514, 7770))
+        self.assertEqual(_oa_point((100.5, 200.4)), (101, 200))
+
+    def test_oa_point_xyz_form_and_clamping(self):
+        from autonomind.v2managers import _oa_point
+        self.assertEqual(_oa_point([100.2, 170, 200.8]), (100, 201))
+        self.assertEqual(_oa_point([-5.0, 99999.0], extent=(4096, 4096)),
+                         (0, 4095))
+        self.assertIsNone(_oa_point([float("nan"), 1.0]))
+        self.assertIsNone(_oa_point([float("inf"), 1.0]))
+        self.assertIsNone(_oa_point(None))
+
+    def test_commander_move_with_fractional_base_sends_ints(self):
+        executor = StubExecutor(base=(2514.3769359276644, 7770.430508908618))
+        _, orders, journal, _ = run_manager(
+            snapshot(0, health=1200, commander_pos=(2352, 8256)),
+            plan(commander={"mode": "mobile", "allow_expansion": True}),
+            executor=executor)
+        moves = [o for o in orders if o.arguments["kind"] == "move"]
+        self.assertEqual(len(moves), 1)
+        point = moves[0].arguments["point"]
+        self.assertEqual(point, [2514, 7770])
+        self.assertTrue(all(type(v) is int for v in point))
+
+    def test_commander_move_with_whole_float_base_sends_ints(self):
+        executor = StubExecutor(base=(2352.0, 8256.0))
+        _, orders, _, _ = run_manager(
+            snapshot(0, health=1200, commander_pos=(3000, 8256)),
+            plan(commander={"mode": "mobile", "allow_expansion": True}),
+            executor=executor)
+        moves = [o for o in orders if o.arguments["kind"] == "move"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0].arguments["point"], [2352, 8256])
+        self.assertTrue(all(type(v) is int for v in moves[0].arguments["point"]))
+
+    def test_safe_point_checked_for_reachability_after_rounding(self):
+        class TerrainExecutor(StubExecutor):
+            terrain_map = {"cells_x": 64, "cells_z": 64, "cell": 64}
+            def _reachable_cells(self):
+                return {(7, 6)}  # only x in [448,512), z in [384,448)
+        executor = TerrainExecutor(base=(500.4, 650.4))
+        manager = CommanderManager()
+        point = manager._safe_point(commander_pos=(500.0, 650.0),
+                                    base=(500.4, 650.4),
+                                    visible_enemies=[(500.0, 1100.0)],
+                                    executor=executor)
+        # Offset 256 north from the fractional base rounds to (501, 394)
+        # -- inside the only reachable cell; the base itself (500, 650)
+        # is not reachable.
+        self.assertEqual(point, (501, 394))
+        self.assertTrue(all(type(v) is int for v in point))
+
+    def test_no_progress_reissues_refused_move_promptly(self):
+        executor = StubExecutor(base=(500, 500))
+        manager = CommanderManager()
+        damaged = plan(commander={"mode": "mobile", "allow_expansion": True})
+        _, orders1, _, _ = run_manager(
+            snapshot(0, health=1200, commander_pos=(2000, 500)), damaged,
+            executor=executor, manager=manager)
+        self.assertTrue(any(o.arguments["kind"] == "move" for o in orders1))
+        # 240 ticks later: no queue entry and no progress -- the order was
+        # refused or dropped, so it is re-issued (not held for 1200 ticks).
+        _, orders2, journal2, _ = run_manager(
+            snapshot(240, health=1200, commander_pos=(2000, 500)), damaged,
+            executor=executor, manager=manager)
+        moves2 = [o for o in orders2 if o.arguments["kind"] == "move"]
+        self.assertEqual(len(moves2), 1)
+        self.assertEqual([j for j in journal2 if j.get("event") == "move"][0]["issue_reason"],
+                         "commander_move_no_progress")
+        # And immediately again it is suppressed.
+        _, orders3, _, _ = run_manager(
+            snapshot(360, health=1200, commander_pos=(2000, 500)), damaged,
+            executor=executor, manager=manager)
+        self.assertEqual([o for o in orders3 if o.arguments["kind"] == "move"], [])
+
+
+class ArmyManagerPointTests(unittest.TestCase):
+    def test_recall_move_sends_integer_point(self):
+        from autonomind.v2managers import ArmyManager
+        snap = {"tick": 0,
+                "own": {10: {"id": 10, "type": "ARMPW", "status": "active",
+                             "build": 100, "health": 400,
+                             "position": [3500, 8300]}},
+                "enemies": {99: {"id": 99, "type": "CORRAID", "status": "visible",
+                                 "health": 200, "position": [2400, 8300]}},
+                "threats": [], "economy": {}}
+        executor = StubExecutor(base=(2352.0, 8256.0))
+        orders, journal = ArmyManager().plan_orders(
+            snapshot=snap, plan=plan(), executor=executor, queues={},
+            arbiter=Arbiter(), plan_id="v2p-0001", tick=0,
+            catalog=CATALOG, base_zone="center", emergency=None, critical=[])
+        moves = [o for o in orders if o.arguments["kind"] == "move"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0].arguments["point"], [2352, 8256])
+        self.assertTrue(all(type(v) is int for v in moves[0].arguments["point"]))
