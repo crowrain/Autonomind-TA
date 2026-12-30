@@ -65,7 +65,14 @@ _V1_FIELDS = ("attack_group", "factory_queue", "max_builders", "risk")
 
 # Deterministic shrink ladder: each step drops detail until the context fits.
 _SHRINK_STEPS = ("trim_history_and_threats", "knowledge_ids_only", "drop_knowledge",
-                 "drop_enemies_stale", "drop_zones", "drop_history", "drop_v1_projection")
+                 "drop_enemies_stale", "drop_zones", "drop_history", "drop_v1_projection",
+                 # Last-resort steps for long matches (d1c3fix Barrier Reef
+                 # 4242 died at tick 285120: production_queues grows with
+                 # every factory and the full catalogue list never shrinks).
+                 # Detail is dropped only; the planner keeps the decision
+                 # anchors, coverage and budget facts.
+                 "drop_production_queues", "trim_construction_types",
+                 "drop_zone_facts_and_failures")
 
 
 class ContextError(ValueError):
@@ -386,6 +393,21 @@ def build_context(snapshot: dict[str, Any], *, style: str,
             context.pop("plan_history", None)
         elif step == "drop_v1_projection":
             context.pop("v1_projection", None)
+        elif step == "drop_production_queues":
+            base = context.get("base")
+            if isinstance(base, dict):
+                base["production_queues"] = {}
+        elif step == "trim_construction_types":
+            options = context.get("construction_options")
+            if isinstance(options, dict) and isinstance(options.get("buildable_types"), list) \
+                    and options.get("buildable_types"):
+                options["types"] = sorted(options["buildable_types"])
+                options["types_note"] = "trimmed to buildable_types for context budget"
+        elif step == "drop_zone_facts_and_failures":
+            options = context.get("construction_options")
+            if isinstance(options, dict):
+                for key in ("zone_facts", "unavailable_zones", "recent_build_failures"):
+                    options.pop(key, None)
     if len(json.dumps(context, ensure_ascii=False, separators=(",", ":"))) > max_chars:
         raise ContextError("Context exceeds its budget even after trimming")
     del trimmed_history, trimmed_threats
